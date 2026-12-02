@@ -226,6 +226,8 @@ describe("engram use log and trace", () => {
       const again = bank.recordUse({ ids: [ids[1]!, ids[0]!], sessionKey: "s1", now: at(0, 14) });
       expect(again.alreadyThisSession).toEqual([ids[1]!, ids[0]!]);
       expect(again.linksFormed).toBe(0);
+      expect(bank.linksOf(ids[0]!, 1)[0]!.weight).toBeCloseTo(0.3, 10);
+      bank.recordUse({ ids: [ids[1]!, ids[0]!], sessionKey: "s2", now: at(0, 15) });
       const links = bank.linksOf(ids[0]!, 3);
       expect(links.length).toBe(3);
       expect(links[0]!.weight).toBeCloseTo(0.4, 10);
@@ -267,6 +269,51 @@ describe("engram use log and trace", () => {
       );
     } finally {
       bank.close();
+    }
+  });
+
+  test("repeating a use call inside one session never inflates a co-activation link", () => {
+    const bank = new ExperienceBank({ dbPath: ":memory:" });
+    try {
+      const [a, b, c] = ["inflate a", "inflate b", "inflate c"].map((condition) => engram(bank, { condition }));
+      bank.recordUse({ ids: [a!], sessionKey: "s1", now: at(0, 13) });
+      expect(bank.recordUse({ ids: [a!, b!], sessionKey: "s1", now: at(0, 14) }).linksFormed).toBe(1);
+      for (let i = 0; i < 5; i += 1) {
+        bank.recordUse({ ids: [a!, b!], sessionKey: "s1", now: at(0, 15 + i * 0.1) });
+        bank.recordUse({ ids: [b!, a!, c!], sessionKey: "s1", now: at(0, 16 + i * 0.1) });
+      }
+      const weight = (x: string, y: string) =>
+        bank.linksOf(x, 10).find((l) => l.sourceId === y || l.targetId === y)!.weight;
+      expect(weight(a!, b!)).toBeCloseTo(0.3, 10);
+      expect(weight(a!, c!)).toBeCloseTo(0.3, 10);
+      expect(weight(b!, c!)).toBeCloseTo(0.3, 10);
+      bank.recordUse({ ids: [a!, b!], sessionKey: "s2", now: at(1) });
+      bank.recordUse({ ids: [a!, b!], sessionKey: "s2", now: at(1, 1) });
+      expect(weight(a!, b!)).toBeCloseTo(0.4, 10);
+    } finally {
+      bank.close();
+    }
+  });
+
+  test("the lexical query consumes FTS rank order, so per-row link counts run only for returned rows", () => {
+    const db = openMemtRegistryDb(":memory:");
+    const bank = new ExperienceBank({ db });
+    try {
+      engram(bank, { condition: "plan probe" });
+      bank.searchExperiences({ query: "plan probe", sensitivityCeiling: "work", domain: "ops", scopeKey: "plan probe" });
+      const cached = (bank as unknown as { ftsStmtCache: Map<string, { toString(): string }> }).ftsStmtCache;
+      expect(cached.size).toBeGreaterThan(0);
+      for (const stmt of cached.values()) {
+        const plan = db
+          .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${stmt.toString()}`)
+          .all()
+          .map((r) => r.detail);
+        expect(plan.some((d) => d.includes("CORRELATED SCALAR SUBQUERY"))).toBe(true);
+        expect(plan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
+      }
+    } finally {
+      bank.close();
+      db.close();
     }
   });
 
@@ -445,7 +492,7 @@ describe("trace cache", () => {
         db.query("SELECT * FROM engram_trace ORDER BY experience_id").all();
       const maintained = snapshot();
       expect(maintained.length).toBe(6);
-      const result = bank.rebuildTraces(at(19, 23));
+      const result = bank.rebuildTraces();
       expect(result.rebuilt).toBe(6);
       expect(snapshot()).toEqual(maintained);
 
@@ -468,6 +515,48 @@ describe("trace cache", () => {
       );
     } finally {
       bank.close();
+      db.close();
+    }
+  });
+
+  test("a bank with its own dynamics writes the cache that rebuildTraces derives under them", () => {
+    const custom = { useStrengthGain: 0.2, decayRate: 0.03, stabilityGainBase: 0.02, useAccessibility: 0.9 };
+    const db = openMemtRegistryDb(":memory:");
+    const bank = new ExperienceBank({ db, engramParams: custom });
+    const plain = new ExperienceBank({ dbPath: ":memory:" });
+    try {
+      expect(bank.engramParams).toMatchObject(custom);
+      expect(() => new ExperienceBank({ dbPath: ":memory:", engramParams: { decayRat: 1 } as never })).toThrow();
+      const ids = Array.from({ length: 4 }, (_, i) => engram(bank, { condition: `custom ${i}` }, i));
+      const twin = engram(plain, { condition: "custom 0" }, 0);
+      for (let day = 4; day < 16; day += 1) {
+        bank.recordUse({ ids: ids.filter((_, i) => (day + i) % 2 === 0), sessionKey: `s${day}`, now: at(day) });
+        if (day % 2 === 0) plain.recordUse({ ids: [twin], sessionKey: `s${day}`, now: at(day) });
+      }
+      bank.markVerified(ids[3]!, { now: at(16).toISOString() });
+      plain.recordUse({ ids: [twin], sessionKey: "x", now: at(16) });
+
+      const snapshot = () => db.query("SELECT * FROM engram_trace ORDER BY experience_id").all();
+      const maintained = snapshot();
+      expect(bank.getTrace(ids[0]!, at(16))!.strength).not.toBeCloseTo(plain.getTrace(twin, at(16))!.strength, 3);
+
+      expect(bank.rebuildTraces().rebuilt).toBe(4);
+      expect(snapshot()).toEqual(maintained);
+      bank.rebuildTraces({ engramParams: DEFAULT_ENGRAM_PARAMS });
+      expect(snapshot()).not.toEqual(maintained);
+      bank.rebuildTraces();
+      expect(snapshot()).toEqual(maintained);
+
+      const lived = count(db, "SELECT count(*) AS n FROM engram_lived_days");
+      bank.rebuildTraces();
+      expect(count(db, "SELECT count(*) AS n FROM engram_lived_days")).toBe(lived);
+
+      const hit = bank.searchExperiences({ query: "custom", sensitivityCeiling: "work", now: at(16) })
+        .find((h) => h.experience.id === ids[0]!)!;
+      expect(hit.trace).toEqual(bank.getTrace(ids[0]!, at(16))!);
+    } finally {
+      bank.close();
+      plain.close();
       db.close();
     }
   });
@@ -578,7 +667,108 @@ function createOriginMainRegistry(path: string): void {
   db.close();
 }
 
+const STAGE_ONE_ENGRAM_DDL = `
+ALTER TABLE experiences ADD COLUMN standing INTEGER NOT NULL DEFAULT 0 CHECK (standing IN (0, 1));
+CREATE TABLE IF NOT EXISTS engram_lived_days (
+  day TEXT PRIMARY KEY CHECK (length(day) = 10)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS engram_uses (
+  experience_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  session_key TEXT NOT NULL,
+  used_at TEXT NOT NULL,
+  PRIMARY KEY (experience_id, session_key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_engram_uses_order ON engram_uses(experience_id, used_at);
+CREATE TABLE IF NOT EXISTS engram_trace (
+  experience_id TEXT PRIMARY KEY REFERENCES experiences(id) ON DELETE CASCADE,
+  strength REAL NOT NULL CHECK (strength >= 0.0 AND strength <= 1.0),
+  stability REAL NOT NULL CHECK (stability >= 0.0 AND stability <= 1.0),
+  accessibility REAL NOT NULL CHECK (accessibility >= 0.0 AND accessibility <= 1.0),
+  as_of_lived_hours REAL NOT NULL CHECK (as_of_lived_hours >= 0.0),
+  use_count INTEGER NOT NULL CHECK (use_count >= 1),
+  last_used_at TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS engram_links (
+  source_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  target_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  relation TEXT NOT NULL CHECK (
+    relation IN ('co_activated', 'distilled_into', 'supports', 'contradicts')
+  ),
+  weight REAL NOT NULL CHECK (weight > 0.0 AND weight <= 1.0),
+  formed_at TEXT NOT NULL,
+  formed_by TEXT NOT NULL,
+  PRIMARY KEY (source_id, target_id, relation),
+  CHECK (source_id != target_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_engram_links_target ON engram_links(target_id);
+`;
+
+/** A registry as stage 1 (commit d8af86ae4) left it: engram tables and `standing`, no questions, lessons or cursor. */
+function createStageOneRegistry(path: string): void {
+  createOriginMainRegistry(path);
+  const db = new Database(path);
+  db.exec(STAGE_ONE_ENGRAM_DDL);
+  const created = at(0).toISOString();
+  db.query(
+    `INSERT INTO experiences (id, domain, scope_key, sensitivity, condition, recommendation,
+       verification, outcome, citations_json, confidence, use_count, internalized_in_snapshot,
+       embedding, dedup_key, created_at, updated_at, standing)
+     VALUES ('exp_partner', 'ops', 'legacy', 'work', 'Partner engram for the pool', 'Watch the pool',
+       '', 'observed', '[]', 0.6, 1, NULL, NULL, 'k2', ?, ?, 1)`,
+  ).run(created, created);
+  db.exec("INSERT INTO engram_lived_days (day) VALUES ('2026-01-01'), ('2026-01-02')");
+  db.query("INSERT INTO engram_uses VALUES ('exp_legacy', 's1', ?), ('exp_partner', 's1', ?)").run(
+    at(1).toISOString(),
+    at(1).toISOString(),
+  );
+  db.query(
+    "INSERT INTO engram_trace VALUES ('exp_legacy', 0.55, 0.11, 0.8, 36, 1, ?), ('exp_partner', 0.55, 0.11, 0.8, 36, 1, ?)",
+  ).run(at(1).toISOString(), at(1).toISOString());
+  db.query(
+    "INSERT INTO engram_links VALUES ('exp_legacy', 'exp_partner', 'co_activated', 0.3, ?, 'used')",
+  ).run(at(1).toISOString());
+  db.close();
+}
+
 describe("schema", () => {
+  test("a stage 1 registry upgrades in place, keeps its trace, uses and links, and gains questions and lessons", () => {
+    const path = join(tempRoot, "stage-one-upgrade.sqlite");
+    createStageOneRegistry(path);
+    const before = new Database(path, { readonly: true });
+    try {
+      expect(hasEngramSchema(before)).toBe(false);
+      const bank = new ExperienceBank({ db: before });
+      expect(bank.briefing({ sensitivityCeiling: "work" }).text).toBe("");
+      expect(bank.openQuestions({ sensitivityCeiling: "work" })).toEqual([]);
+    } finally {
+      before.close();
+    }
+
+    for (let open = 0; open < 2; open += 1) {
+      const db = openMemtRegistryDb(path);
+      try {
+        expect(hasEngramSchema(db)).toBe(true);
+        expect(count(db, "SELECT count(*) AS n FROM engram_trace")).toBe(2);
+        expect(count(db, "SELECT count(*) AS n FROM engram_uses")).toBe(2);
+        expect(count(db, "SELECT count(*) AS n FROM engram_links")).toBe(1);
+        expect(count(db, "SELECT count(*) AS n FROM experiences WHERE is_lesson = 0 AND examined_at IS NULL")).toBe(2);
+        expect(count(db, "SELECT count(*) AS n FROM sqlite_master WHERE name = 'idx_experiences_examined'")).toBe(1);
+      } finally {
+        db.close();
+      }
+    }
+
+    const bank = new ExperienceBank({ dbPath: path });
+    try {
+      expect(bank.getTrace("exp_legacy", at(1))).toMatchObject({ useCount: 1, linkCount: 1, isLesson: false });
+      expect(bank.briefing({ sensitivityCeiling: "work", now: at(1) }).standing.map((e) => e.id)).toEqual(["exp_partner"]);
+      expect(bank.consolidate({ now: at(1) }).examined).toBe(2);
+    } finally {
+      bank.close();
+    }
+  });
+
+
   test("a read-only handle on an origin/main registry reads traces as creation defaults", () => {
     const path = join(tempRoot, "legacy-readonly.sqlite");
     createOriginMainRegistry(path);
@@ -615,6 +805,8 @@ describe("schema", () => {
           .get();
         expect(standingCols?.n).toBe(1);
         expect(count(db, "SELECT standing AS n FROM experiences WHERE id = 'exp_legacy'")).toBe(0);
+        expect(count(db, "SELECT is_lesson AS n FROM experiences WHERE id = 'exp_legacy'")).toBe(0);
+        expect(count(db, "SELECT count(*) AS n FROM engram_questions")).toBe(0);
       } finally {
         db.close();
       }
@@ -652,6 +844,14 @@ describe("schema", () => {
       expect(bank.getTrace(id, at(0, 13))).toMatchObject({ useCount: 0, state: "active" });
       expect(count(db, "SELECT count(*) AS n FROM engram_lived_days")).toBe(1);
       expect(count(db, "SELECT count(*) AS n FROM engram_trace")).toBe(0);
+      expect(count(db, "SELECT count(*) AS n FROM engram_questions")).toBe(0);
+      expect(bank.consolidate({ now: at(5) })).toEqual({
+        examined: 1,
+        linksFormed: 0,
+        questionsQueued: 0,
+        questionsRetired: 0,
+      });
+      expect(bank.briefing({ sensitivityCeiling: "work", now: at(5) }).recent.map((e) => e.id)).toEqual([id]);
     } finally {
       db.close();
     }

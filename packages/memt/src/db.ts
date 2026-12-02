@@ -234,6 +234,29 @@ CREATE TABLE IF NOT EXISTS engram_links (
 CREATE INDEX IF NOT EXISTS idx_engram_links_target
   ON engram_links(target_id);
 
+CREATE INDEX IF NOT EXISTS idx_engram_trace_last_used
+  ON engram_trace(last_used_at);
+
+CREATE INDEX IF NOT EXISTS idx_experiences_created
+  ON experiences(created_at);
+
+CREATE TABLE IF NOT EXISTS engram_questions (
+  id TEXT PRIMARY KEY,
+  experience_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('lesson', 'fact')),
+  status TEXT NOT NULL CHECK (status IN ('open', 'answered', 'retired', 'skipped')),
+  asked_at TEXT NOT NULL,
+  surfaced_count INTEGER NOT NULL DEFAULT 0 CHECK (surfaced_count >= 0),
+  answered_at TEXT,
+  verdict TEXT CHECK (
+    verdict IS NULL OR verdict IN ('still_true', 'changed', 'no_longer_true', 'unsure', 'skip')
+  ),
+  UNIQUE (experience_id, kind)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_engram_questions_open
+  ON engram_questions(status, asked_at, id);
+
 CREATE TABLE IF NOT EXISTS collaboration_records (
   id TEXT PRIMARY KEY,
   person_id TEXT NOT NULL,
@@ -359,7 +382,21 @@ CREATE TABLE IF NOT EXISTS collaboration_progress (
 /** Columns added to `experiences` after its first release; fresh and old registries both gain them here. */
 const EXPERIENCE_ADDED_COLUMNS = [
   "standing INTEGER NOT NULL DEFAULT 0 CHECK (standing IN (0, 1))",
+  "is_lesson INTEGER NOT NULL DEFAULT 0 CHECK (is_lesson IN (0, 1))",
+  "examined_at TEXT",
 ] as const;
+
+/** Indexes over added columns; they can only be created once the columns exist. */
+const EXPERIENCE_ADDED_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_experiences_examined
+  ON experiences(examined_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_experiences_standing
+  ON experiences(updated_at) WHERE standing = 1;
+
+CREATE INDEX IF NOT EXISTS idx_experiences_lessons
+  ON experiences(created_at) WHERE is_lesson = 1;
+`;
 
 function addMissingColumns(db: Database, table: string, ddls: readonly string[]): void {
   const existing = new Set(
@@ -380,17 +417,17 @@ export function hasEngramSchema(db: Database): boolean {
   const tables = db
     .query<{ n: number }, []>(
       `SELECT count(*) AS n FROM sqlite_master WHERE type = 'table'
-         AND name IN ('engram_lived_days', 'engram_uses', 'engram_trace', 'engram_links')`,
+         AND name IN ('engram_lived_days', 'engram_uses', 'engram_trace', 'engram_links', 'engram_questions')`,
     )
     .get();
-  if (tables?.n !== 4) return false;
-  return (
-    db
-      .query<{ ok: number }, []>(
-        "SELECT 1 AS ok FROM pragma_table_info('experiences') WHERE name = 'standing'",
-      )
-      .get() !== null
-  );
+  if (tables?.n !== 5) return false;
+  const columns = db
+    .query<{ n: number }, []>(
+      `SELECT count(*) AS n FROM pragma_table_info('experiences')
+         WHERE name IN ('standing', 'is_lesson', 'examined_at')`,
+    )
+    .get();
+  return columns?.n === 3;
 }
 
 function enforceFileMode0600(filePath: string): void {
@@ -485,6 +522,7 @@ export function openMemtRegistryDb(
     }
     db.exec(REGISTRY_SCHEMA_SQL);
     addMissingColumns(db, "experiences", EXPERIENCE_ADDED_COLUMNS);
+    db.exec(EXPERIENCE_ADDED_INDEXES_SQL);
     backfillExperienceSourcesIfNeeded(db);
     enforceFileMode0600(dbPath);
     return db;

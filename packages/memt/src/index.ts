@@ -129,7 +129,10 @@ export type {
 } from "./engram";
 
 export {
+  ENGRAM_ANSWER_VERDICTS,
   ENGRAM_LINK_RELATIONS,
+  ENGRAM_QUESTION_KINDS,
+  ENGRAM_QUESTION_STATUSES,
   EXPERIENCE_OUTCOMES,
   ExperienceBank,
   cosineSimilarity,
@@ -139,8 +142,17 @@ export {
 export type {
   AddLinkInput,
   AddLinkResult,
+  AnswerQuestionInput,
+  AnswerQuestionResult,
+  ConsolidatePassInput,
+  ConsolidatePassReport,
+  EngramAnswerVerdict,
+  EngramBriefingInput,
   EngramLink,
   EngramLinkRelation,
+  EngramQuestion,
+  EngramQuestionKind,
+  EngramQuestionStatus,
   ExperienceBankOptions,
   ExperienceCountStats,
   ExperienceOutcome,
@@ -151,10 +163,16 @@ export type {
   RecordExperienceInput,
   RecordExperienceResult,
   RecordUseInput,
+  OpenQuestionsInput,
   RecordUseResult,
   SearchExperiencesInput,
+  SpreadActivationInput,
+  SurfaceQuestionInput,
   UninternalizedExperiencesFilter,
 } from "./experience";
+
+export { renderEngramBriefing } from "./briefing";
+export type { BriefingEngram, BriefingSections, EngramBriefing } from "./briefing";
 
 export {
   MemtEngine,
@@ -163,6 +181,8 @@ export {
   loadMemtConfig,
 } from "./hybrid";
 export type {
+  ConsolidateInput,
+  ConsolidateReport,
   FuseHybridRecallInput,
   HybridRecallItem,
   HybridRecallResult,

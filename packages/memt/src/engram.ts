@@ -44,6 +44,14 @@ export interface EngramParams {
   readonly observedWeight: number;
   readonly failedWeight: number;
   readonly supersededWeight: number;
+  /** Spreading activation: each hop multiplies the arrival by this decay. */
+  readonly spreadHopDecay: number;
+  readonly spreadSupportsWeight: number;
+  readonly spreadDistilledWeight: number;
+  readonly spreadCoActivatedWeight: number;
+  readonly spreadContradictsWeight: number;
+  /** Neighbours whose summed activation stays below this are dropped. */
+  readonly spreadMinActivation: number;
 }
 
 export const DEFAULT_ENGRAM_PARAMS: EngramParams = Object.freeze({
@@ -77,13 +85,21 @@ export const DEFAULT_ENGRAM_PARAMS: EngramParams = Object.freeze({
   observedWeight: 1.0,
   failedWeight: 0.4,
   supersededWeight: 0.2,
+  spreadHopDecay: 0.5,
+  spreadSupportsWeight: 1.0,
+  spreadDistilledWeight: 0.9,
+  spreadCoActivatedWeight: 0.6,
+  spreadContradictsWeight: 0.5,
+  spreadMinActivation: 0.05,
 });
 
+/** Applies `override` on top of `base`, which must itself be a resolved params object. */
 export function resolveEngramParams(
   override?: Partial<EngramParams>,
+  base: EngramParams = DEFAULT_ENGRAM_PARAMS,
 ): EngramParams {
-  if (override === undefined) return DEFAULT_ENGRAM_PARAMS;
-  const merged: Record<string, number> = { ...DEFAULT_ENGRAM_PARAMS };
+  if (override === undefined) return base;
+  const merged: Record<string, number> = { ...base };
   for (const [key, value] of Object.entries(override)) {
     if (!Object.prototype.hasOwnProperty.call(DEFAULT_ENGRAM_PARAMS, key)) {
       throw new RangeError(`unknown engram param: ${key}`);
@@ -174,6 +190,7 @@ export interface EngramTrace {
   readonly lastUsedAt: string | null;
   readonly state: EngramState;
   readonly standing: boolean;
+  readonly isLesson: boolean;
   readonly linkCount: number;
 }
 
@@ -282,6 +299,7 @@ export function projectTrace(input: ProjectTraceInput): EngramTrace {
     lastUsedAt: base.lastUsedAt,
     state: engramState(accessibility, params),
     standing: input.standing,
+    isLesson: input.isLesson === true,
     linkCount: input.linkCount,
   };
 }
