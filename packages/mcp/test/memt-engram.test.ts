@@ -1,0 +1,483 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createMemtEngine, defaultMemtRegistryPath } from "@kizuki/memt";
+import type { MemtEngine, MemtSensitivity } from "@kizuki/memt";
+import { createServer } from "../src/server";
+import { call, errorOf } from "./client";
+import type { ToolCallResult } from "./client";
+import { mcpFixture } from "./helpers";
+import type { McpFixture } from "./helpers";
+
+setDefaultTimeout(60_000);
+
+const HOUR = 3_600_000;
+
+let fixture: McpFixture | null = null;
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  for (const fn of cleanups.splice(0)) await fn();
+  fixture?.dispose();
+  fixture = null;
+});
+
+/** Engrams fade within hours and have no grace period, so seeded engrams a few lived days old are fading. */
+function liveWithEngine(): { running: McpFixture; engine: MemtEngine } {
+  fixture = mcpFixture();
+  const engine = createMemtEngine(fixture.vaultPath, {
+    env: {},
+    engramParams: { decayRate: 1, graceLivedHours: 0 },
+  });
+  cleanups.push(() => engine.close());
+  return { running: fixture, engine };
+}
+
+async function connect(ctx: ReturnType<McpFixture["owner"]>, engine: MemtEngine): Promise<Client> {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const server = createServer(ctx, { memtEngine: engine });
+  const client = new Client({ name: "engram-test-client", version: "1.0.0" });
+  await server.connect(serverSide);
+  await client.connect(clientSide);
+  await client.listTools();
+  cleanups.unshift(async () => {
+    await client.close();
+    await server.close();
+  });
+  return client;
+}
+
+function ok(result: ToolCallResult): Record<string, unknown> {
+  expect(result.isError).toBeUndefined();
+  return JSON.parse(result.content[0]?.text ?? "{}") as Record<string, unknown>;
+}
+
+function refusal(result: ToolCallResult): { error?: string; message?: string } {
+  expect(result.isError).toBe(true);
+  const payload = JSON.parse(result.content[0]?.text ?? "{}") as Record<string, unknown>;
+  expect(Object.keys(payload).sort()).toEqual(["error", "message", "retry_after_seconds"]);
+  return payload as { error?: string; message?: string };
+}
+
+async function engram(client: Client, fields: Record<string, unknown>): Promise<string> {
+  const recorded = ok(await call(client, "memt_experience", { action: "record", ...fields }));
+  return (recorded["experience"] as { id: string }).id;
+}
+
+/**
+ * Records an engram 40 hours back in the shared "archive" scope, then marks
+ * 30 later hours of that scope lived through one standing engram, so the
+ * engram is old in lived time and, under the fast test dynamics, fading.
+ */
+function seedOld(
+  engine: MemtEngine,
+  fields: { condition: string; recommendation: string; outcome: "verified" | "observed"; sensitivity: MemtSensitivity; domain: string },
+): string {
+  const hoursAgo = (hours: number) => new Date(Date.now() - hours * HOUR);
+  const id = engine.experiences.recordExperience({
+    scope_key: "archive",
+    confidence: 0.9,
+    now: hoursAgo(40).toISOString(),
+    ...fields,
+  }).experience.id;
+  const tick = engine.experiences.recordExperience({
+    domain: "clock",
+    scope_key: "archive",
+    sensitivity: "public",
+    condition: "lived clock tick",
+    recommendation: "keep the lived clock moving",
+    now: hoursAgo(40).toISOString(),
+  }).experience.id;
+  for (let hours = 39; hours >= 10; hours -= 1) engine.experiences.setStanding(tick, true, hoursAgo(hours));
+  return id;
+}
+
+type Trace = { strength: number; accessibility: number; state: string; use_count: number; standing: boolean; is_lesson: boolean };
+type Link = { source_id: string; target_id: string; relation: string };
+type Question = { id: string; engram_id: string; kind: string; status: string; surfaced_count: number; verdict?: string };
+
+async function traceOf(client: Client, id: string): Promise<{ trace: Trace; links: Link[] }> {
+  const read = ok(await call(client, "memt_experience", { action: "trace", id }));
+  return { trace: read["trace"] as Trace, links: read["links"] as Link[] };
+}
+
+/** `PRAGMA data_version` moves on this connection whenever any other connection commits to the file. */
+function watchCommits(path: string): { version(): number; close(): void } {
+  const db = new Database(path, { readonly: true });
+  return {
+    version: () => db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version,
+    close: () => db.close(),
+  };
+}
+
+describe("engrams over memt_experience, memt_recall and context_packet", () => {
+  test("an agent records, recalls, uses, links, consolidates and answers engrams end to end", async () => {
+    const { running, engine } = liveWithEngine();
+    const agent = await connect(running.agent("reader-personal"), engine);
+
+    const a = await engram(agent, {
+      domain: "kettle",
+      scope_key: "brew",
+      sensitivity: "personal",
+      condition: "kettle whistles before the water boils",
+      recommendation: "clear the kettle spout before brewing",
+      outcome: "verified",
+      confidence: 0.9,
+    });
+    const b = await engram(agent, {
+      domain: "kettle",
+      scope_key: "pour",
+      sensitivity: "personal",
+      condition: "kettle lid rattles while pouring",
+      recommendation: "press the kettle lid down with a cloth",
+      outcome: "observed",
+      confidence: 0.8,
+    });
+
+    const recalled = ok(await call(agent, "memt_recall", { query: "kettle", limit: 10 }));
+    expect(recalled["next"]).toBe(
+      'Report the engram_id of each engram you actually acted on with memt_experience action "used"; being shown an engram is not a use.',
+    );
+    const items = recalled["items"] as { source: string; engram_id?: string; trace?: Trace }[];
+    const hitA = items.find((item) => item.engram_id === a);
+    expect(hitA?.source).toBe("experience");
+    expect(hitA?.trace).toMatchObject({ use_count: 0, state: "active", standing: false, is_lesson: false });
+    for (const item of items.filter((i) => i.source === "system2")) expect("trace" in item).toBe(false);
+
+    const used = ok(await call(agent, "memt_experience", { action: "used", ids: [a, b] }));
+    expect(used).toMatchObject({ reinforced: [a, b], already_this_session: [], unknown: [], links_formed: 1 });
+
+    const afterUse = await traceOf(agent, a);
+    expect(afterUse.trace.use_count).toBe(1);
+    expect(afterUse.trace.accessibility).toBeGreaterThan(hitA!.trace!.accessibility);
+    expect(afterUse.links).toContainEqual(
+      expect.objectContaining({ relation: "co_activated", source_id: a < b ? a : b, target_id: a < b ? b : a }),
+    );
+
+    const again = ok(await call(agent, "memt_experience", { action: "used", ids: [a] }));
+    expect(again).toMatchObject({ reinforced: [], already_this_session: [a], links_formed: 0 });
+    expect((await traceOf(agent, a)).trace.use_count).toBe(1);
+    const explicitSession = ok(await call(agent, "memt_experience", { action: "used", ids: [a], session: "next-task" }));
+    expect(explicitSession["reinforced"]).toEqual([a]);
+    expect((await traceOf(agent, a)).trace.use_count).toBe(2);
+
+    const otherConnection = await connect(running.agent("reader-personal"), engine);
+    const fromOther = ok(await call(otherConnection, "memt_experience", { action: "used", ids: [b] }));
+    expect(fromOther["reinforced"]).toEqual([b]);
+
+    const standing = ok(await call(agent, "memt_experience", { action: "standing", id: a, standing: true }));
+    expect((standing["trace"] as Trace).standing).toBe(true);
+
+    const linked = ok(await call(agent, "memt_experience", { action: "link", source: b, target: a, relation: "supports" }));
+    expect(linked).toMatchObject({ created: true, link: { source_id: b, target_id: a, relation: "supports", formed_by: "link" } });
+    expect((await traceOf(agent, a)).links.map((l) => l.relation).sort()).toEqual(["co_activated", "supports"]);
+
+    const lessonSource = seedOld(engine, {
+      condition: "grinder jams on oily beans",
+      recommendation: "run rice through the grinder",
+      outcome: "observed",
+      sensitivity: "personal",
+      domain: "grinder",
+    });
+    const facts = [
+      ["filter paper tears when wet", "rinse the filter paper first", "filter"],
+      ["scale drifts after moving it", "tare the scale on a level counter", "scale"],
+      ["milk froth collapses quickly", "use cold whole milk", "milk"],
+      ["timer beeps twice at the end", "ignore the second timer beep", "timer"],
+    ].map(([condition, recommendation, domain]) =>
+      seedOld(engine, { condition: condition!, recommendation: recommendation!, outcome: "verified", sensitivity: "personal", domain: domain! }),
+    );
+
+    let queued = 0;
+    for (let pass = 0; pass < 4 && queued < 5; pass += 1) {
+      const report = ok(await call(agent, "memt_experience", { action: "consolidate" }));
+      expect(report["ceiling"]).toBe("personal");
+      expect(Object.keys(report).sort()).toEqual(
+        ["action", "ceiling", "examined", "links_formed", "questions_queued", "questions_retired", "schema"],
+      );
+      queued += report["questions_queued"] as number;
+    }
+    expect(queued).toBe(5);
+
+    const listed = ok(await call(agent, "memt_experience", { action: "questions", limit: 20 }));
+    expect(listed["surfaced"]).toBe(true);
+    const questions = listed["questions"] as Question[];
+    expect(questions).toHaveLength(5);
+    for (const q of questions) expect(q.surfaced_count).toBe(1);
+    const questionFor = (id: string): Question => questions.find((q) => q.engram_id === id)!;
+    expect(questionFor(lessonSource).kind).toBe("lesson");
+
+    const lesson = ok(await call(agent, "memt_experience", {
+      action: "answer",
+      id: questionFor(lessonSource).id,
+      answer: "Descale the grinder burrs monthly with rice tablets",
+    }));
+    const lessonId = (lesson["lesson"] as { id: string }).id;
+    expect((lesson["question"] as Question).status).toBe("answered");
+    const lessonRecall = ok(await call(agent, "memt_recall", { query: "descale burrs", limit: 10 }));
+    const lessonHit = (lessonRecall["items"] as { engram_id?: string; trace?: Trace }[]).find((i) => i.engram_id === lessonId);
+    expect(lessonHit?.trace?.is_lesson).toBe(true);
+
+    const [stillTrue, changed, gone, unsure] = facts as [string, string, string, string];
+    const useBefore = (await traceOf(agent, stillTrue)).trace.use_count;
+    const kept = ok(await call(agent, "memt_experience", { action: "answer", id: questionFor(stillTrue).id, verdict: "still_true" }));
+    expect(kept).toMatchObject({ question: { status: "answered", verdict: "still_true" } });
+    expect("superseded_id" in kept).toBe(false);
+    expect((await traceOf(agent, stillTrue)).trace.use_count).toBe(useBefore + 1);
+
+    const replaced = ok(await call(agent, "memt_experience", {
+      action: "answer",
+      id: questionFor(changed).id,
+      verdict: "changed",
+      recommendation: "tare the scale after every move",
+    }));
+    expect(replaced["superseded_id"]).toBe(changed);
+    expect((replaced["replacement"] as { recommendation: string }).recommendation).toBe("tare the scale after every move");
+
+    const retired = ok(await call(agent, "memt_experience", { action: "answer", id: questionFor(gone).id, verdict: "no_longer_true" }));
+    expect(retired["superseded_id"]).toBe(gone);
+    expect("replacement" in retired).toBe(false);
+
+    const unsureAnswer = ok(await call(agent, "memt_experience", { action: "answer", id: questionFor(unsure).id, verdict: "unsure" }));
+    expect(unsureAnswer).toMatchObject({ question: { status: "answered", verdict: "unsure" } });
+    expect("superseded_id" in unsureAnswer).toBe(false);
+
+    const twice = refusal(await call(agent, "memt_experience", { action: "answer", id: questionFor(unsure).id, verdict: "unsure" }));
+    expect(twice.error).toBe("not_found");
+    const closed = refusal(await call(agent, "memt_experience", { action: "answer", id: questionFor(stillTrue).id, verdict: "changed" }));
+    expect(closed.error).toBe("not_found");
+
+    const packet = ok(await call(agent, "context_packet", { purpose: "session", query: "kettle", budget_tokens: 2000 }));
+    const packetMd = (packet["data"] as { result: { data: { packetMd: string } } }).result.data.packetMd;
+    expect(packetMd).toContain("## Engrams (MemT-1.0)");
+    expect(packetMd).not.toContain("## Procedural Memory");
+    expect(packetMd).toContain("### Standing");
+    expect(packetMd).toContain(JSON.stringify(a));
+    expect(packetMd).toContain("### Lessons");
+    expect(packetMd.match(/## Engrams/g)).toHaveLength(1);
+  });
+
+  test("every engram write fails closed without the write grant, while reads stay open to search", async () => {
+    const { running, engine } = liveWithEngine();
+    const owner = await connect(running.owner(), engine);
+    const reader = await connect(running.agent("search-only"), engine);
+    const id = await engram(owner, {
+      domain: "ops",
+      sensitivity: "public",
+      condition: "printer jams on thick paper",
+      recommendation: "feed thick paper through the manual tray",
+      outcome: "verified",
+    });
+    const other = await engram(owner, {
+      domain: "ops",
+      scope_key: "scanner",
+      sensitivity: "public",
+      condition: "scanner glass streaks",
+      recommendation: "wipe the scanner glass with alcohol",
+    });
+    const before = (await traceOf(owner, id)).trace;
+
+    for (const args of [
+      { action: "used", ids: [id] },
+      { action: "standing", id, standing: true },
+      { action: "answer", id: "q_any", verdict: "still_true" },
+      { action: "link", source: id, target: other, relation: "supports" },
+      { action: "consolidate" },
+    ]) {
+      const refused = refusal(await call(reader, "memt_experience", args));
+      expect(refused.error).toBe("tool_not_granted");
+      expect(refused.message).toBe("tool not granted");
+    }
+    const after = await traceOf(owner, id);
+    expect(after.trace).toMatchObject({ use_count: before.use_count, standing: false });
+    expect(after.links).toEqual([]);
+
+    const read = ok(await call(reader, "memt_experience", { action: "trace", id }));
+    expect((read["trace"] as Trace).use_count).toBe(0);
+    const listed = ok(await call(reader, "memt_experience", { action: "questions" }));
+    expect(listed).toMatchObject({ surfaced: false, questions: [] });
+  });
+
+  test("an engram above the caller's ceiling is indistinguishable from a missing one in every action", async () => {
+    const { running, engine } = liveWithEngine();
+    const owner = await connect(running.owner(), engine);
+    const agent = await connect(running.agent("reader-personal"), engine);
+
+    const visible = await engram(owner, {
+      domain: "boiler",
+      sensitivity: "personal",
+      condition: "boiler display flickers",
+      recommendation: "reseat the boiler display cable",
+    });
+    const hidden = await engram(owner, {
+      domain: "boiler",
+      sensitivity: "private",
+      condition: "boiler pressure valve sticks",
+      recommendation: "tap the boiler pressure valve gently",
+    });
+    const hiddenTwin = await engram(owner, {
+      domain: "boiler",
+      sensitivity: "private",
+      condition: "boiler pressure valve leaks",
+      recommendation: "tighten the boiler pressure valve nut",
+    });
+    const hiddenOld = seedOld(engine, {
+      condition: "boiler flue whistles in wind",
+      recommendation: "fit the boiler flue cowl",
+      outcome: "verified",
+      sensitivity: "private",
+      domain: "flue",
+    });
+    const missing = "exp_does_not_exist";
+
+    const usedHidden = ok(await call(agent, "memt_experience", { action: "used", ids: [hidden] }));
+    const usedMissing = ok(await call(agent, "memt_experience", { action: "used", ids: [missing] }));
+    expect(usedHidden).toEqual({ ...usedMissing, unknown: [hidden] });
+    expect((await traceOf(owner, hidden)).trace.use_count).toBe(0);
+
+    for (const action of [
+      (id: string) => ({ action: "standing", id, standing: true }),
+      (id: string) => ({ action: "trace", id }),
+      (id: string) => ({ action: "verify", id }),
+      (id: string) => ({ action: "link", source: visible, target: id, relation: "contradicts" }),
+      (id: string) => ({ action: "link", source: id, target: visible, relation: "supports" }),
+    ]) {
+      const forHidden = refusal(await call(agent, "memt_experience", action(hidden)));
+      const forMissing = refusal(await call(agent, "memt_experience", action(missing)));
+      expect(forHidden).toEqual(forMissing);
+      expect(forHidden).toMatchObject({ error: "not_found", message: "engram not found" });
+    }
+    expect((await traceOf(owner, hidden)).trace.standing).toBe(false);
+    expect((await traceOf(owner, visible)).links).toEqual([]);
+
+    const personalPass = ok(await call(agent, "memt_experience", { action: "consolidate" }));
+    expect(personalPass["questions_queued"]).toBe(0);
+    expect((await traceOf(owner, hidden)).links).toEqual([]);
+    ok(await call(owner, "memt_experience", { action: "consolidate" }));
+    expect((await traceOf(owner, hidden)).links).toContainEqual(
+      expect.objectContaining({ relation: "co_activated", source_id: hidden < hiddenTwin ? hidden : hiddenTwin }),
+    );
+
+    ok(await call(owner, "memt_experience", { action: "link", source: visible, target: hidden, relation: "supports" }));
+    expect((await traceOf(owner, visible)).links.map((l) => l.target_id)).toEqual([hidden]);
+    expect((await traceOf(agent, visible)).links).toEqual([]);
+
+    const ownerQuestions = ok(await call(owner, "memt_experience", { action: "questions", limit: 20 }));
+    const hiddenQuestion = (ownerQuestions["questions"] as Question[]).find((q) => q.engram_id === hiddenOld)!;
+    expect(hiddenQuestion.kind).toBe("fact");
+    expect(ok(await call(agent, "memt_experience", { action: "questions", limit: 20 }))["questions"]).toEqual([]);
+    const answerHidden = refusal(await call(agent, "memt_experience", { action: "answer", id: hiddenQuestion.id, verdict: "no_longer_true" }));
+    const answerMissing = refusal(await call(agent, "memt_experience", { action: "answer", id: "q_missing", verdict: "no_longer_true" }));
+    expect(answerHidden).toEqual(answerMissing);
+    expect(answerHidden.error).toBe("not_found");
+
+    const recalled = ok(await call(agent, "memt_recall", { query: "boiler", limit: 20 }));
+    const ids = (recalled["items"] as { engram_id?: string; lit_by?: string[] }[]).flatMap((i) => [i.engram_id, ...(i.lit_by ?? [])]);
+    expect(ids).toContain(visible);
+    for (const id of [hidden, hiddenTwin, hiddenOld]) expect(ids).not.toContain(id);
+
+    const packet = ok(await call(agent, "context_packet", { purpose: "session", query: "boiler", budget_tokens: 2000 }));
+    const packetMd = (packet["data"] as { result: { data: { packetMd: string } } }).result.data.packetMd;
+    expect(packetMd).toContain(JSON.stringify(visible));
+    for (const id of [hidden, hiddenTwin, hiddenOld, hiddenQuestion.id]) expect(packetMd).not.toContain(id);
+  });
+
+  test("memt_recall and context_packet never write the registry, even while showing an open question", async () => {
+    const { running, engine } = liveWithEngine();
+    const owner = await connect(running.owner(), engine);
+    const agent = await connect(running.agent("reader-personal"), engine);
+    const a = await engram(owner, {
+      domain: "kettle",
+      sensitivity: "personal",
+      condition: "kettle base light stays off",
+      recommendation: "reseat the kettle on its base",
+    });
+    const b = await engram(owner, {
+      domain: "kettle",
+      scope_key: "cord",
+      sensitivity: "personal",
+      condition: "kettle cord frays near the plug",
+      recommendation: "replace the kettle cord",
+    });
+    ok(await call(owner, "memt_experience", { action: "used", ids: [a, b] }));
+    const old = seedOld(engine, {
+      condition: "kettle limescale flakes",
+      recommendation: "boil vinegar water in the kettle",
+      outcome: "observed",
+      sensitivity: "personal",
+      domain: "limescale",
+    });
+    ok(await call(owner, "memt_experience", { action: "consolidate" }));
+
+    const watcher = watchCommits(defaultMemtRegistryPath(running.vaultPath));
+    cleanups.push(async () => watcher.close());
+    const version = watcher.version();
+
+    const recalled = ok(await call(agent, "memt_recall", { query: "kettle", limit: 10 }));
+    expect((recalled["items"] as { engram_id?: string }[]).some((i) => i.engram_id === a)).toBe(true);
+    const packet = ok(await call(agent, "context_packet", { purpose: "session", query: "kettle", budget_tokens: 2000 }));
+    const packetMd = (packet["data"] as { result: { data: { packetMd: string } } }).result.data.packetMd;
+    expect(packetMd).toContain("### Open question");
+    expect(packetMd).toContain(JSON.stringify(old));
+    ok(await call(agent, "context_packet", { purpose: "session", query: "kettle", budget_tokens: 2000 }));
+    expect(watcher.version()).toBe(version);
+
+    const shown = ok(await call(owner, "memt_experience", { action: "questions" }));
+    expect((shown["questions"] as Question[]).map((q) => [q.engram_id, q.surfaced_count])).toEqual([[old, 1]]);
+    expect(watcher.version()).not.toBe(version);
+  });
+
+  test("the tool list and annotations are unchanged and the input schema refuses unknown actions and malformed arguments", async () => {
+    const { running, engine } = liveWithEngine();
+    const owner = await connect(running.owner(), engine);
+    const listed = await owner.listTools();
+    const memt = listed.tools.filter((tool) => tool.name.startsWith("memt_"));
+    expect(memt.map((tool) => [tool.name, tool.annotations?.readOnlyHint])).toEqual([
+      ["memt_status", true],
+      ["memt_recall", true],
+      ["memt_experience", false],
+      ["memt_snapshot", false],
+    ]);
+    const experience = memt.find((tool) => tool.name === "memt_experience")!;
+    expect(experience.title).toBe("MemT engrams");
+    const action = (experience.inputSchema as { properties: Record<string, { enum?: string[] }> }).properties["action"];
+    expect(action?.enum).toEqual([
+      "record", "search", "verify", "record_facet", "handoff", "undo_handoff", "progress",
+      "used", "standing", "questions", "answer", "link", "consolidate", "trace",
+    ]);
+
+    for (const args of [
+      { action: "forget", id: "exp_x" },
+      { action: "used", ids: "exp_x" },
+      { action: "used", ids: [""] },
+      { action: "used", ids: ["exp_x"], session: "" },
+      { action: "standing", id: "exp_x", standing: "yes" },
+      { action: "answer", id: "q_x", verdict: "maybe" },
+      { action: "answer", id: "q_x", answer: "short" },
+      { action: "link", source: "exp_a", target: "exp_b", relation: "co_activated" },
+      { action: "trace", id: "exp_x", depth: 2 },
+    ]) {
+      const result = await call(owner, "memt_experience", args);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain("Input validation error");
+    }
+
+    for (const [args, message] of [
+      [{ action: "used" }, "invalid arguments: ids are required for used"],
+      [{ action: "standing", id: "exp_x" }, "engram not found"],
+      [{ action: "trace" }, "invalid arguments: id is required for trace"],
+      [{ action: "answer", verdict: "unsure" }, "invalid arguments: id is required for answer"],
+      [{ action: "link", source: "exp_a", target: "exp_b" }, "invalid arguments: relation"],
+    ] as const) {
+      expect(refusal(await call(owner, "memt_experience", args)).message).toBe(message);
+    }
+    const id = await engram(owner, { domain: "ops", sensitivity: "public", condition: "fan hums", recommendation: "oil the fan" });
+    expect(refusal(await call(owner, "memt_experience", { action: "standing", id })).message).toBe(
+      "invalid arguments: standing is required for standing",
+    );
+    expect(refusal(await call(owner, "memt_experience", { action: "link", source: id, target: id, relation: "supports" })).message).toBe(
+      "invalid arguments: source and target must differ",
+    );
+  });
+});
