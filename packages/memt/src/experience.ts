@@ -5,6 +5,7 @@ import {
   allowedSensitivitiesForCeiling,
   canonicalSourceRef,
   defaultMemtRegistryPath,
+  hasEngramSchema,
   isMemtSensitivity,
   maxSensitivity,
   normalizeSourceRefVariants,
@@ -13,6 +14,20 @@ import {
   withinSensitivityCeiling,
 } from "./db";
 import type { MemtSensitivity } from "./db";
+import {
+  DEFAULT_ENGRAM_PARAMS,
+  EMPTY_LIVED_CLOCK,
+  createLivedClock,
+  initialTrace,
+  livedHoursAt,
+  projectTrace,
+  reinforceTrace,
+  replayTrace,
+  resolveEngramParams,
+  traceFactor,
+  utcDay,
+} from "./engram";
+import type { EngramParams, EngramTrace, LivedClock, TraceState } from "./engram";
 
 export const EXPERIENCE_OUTCOMES = [
   "verified",
@@ -74,6 +89,7 @@ export interface SearchExperiencesInput {
   readonly rrfK?: number;
   readonly diversityLambda?: number;
   readonly now?: Date;
+  readonly engramParams?: Partial<EngramParams>;
 }
 
 export interface ExperienceSearchHit {
@@ -82,14 +98,64 @@ export interface ExperienceSearchHit {
   readonly bm25Rank: number | null;
   readonly vectorRank: number | null;
   readonly cosineSimilarity: number | null;
+  readonly trace: EngramTrace;
 }
 
 export interface MarkOutcomeOptions {
   readonly confidence?: number;
   readonly verification?: string;
   readonly addCitations?: readonly string[];
+  /** Counts as a use of the engram, once per engram per `sessionKey`. */
   readonly incrementUseCount?: boolean;
+  /** Defaults to `verify:<UTC date>`, so a verification counts at most once per engram per day. */
+  readonly sessionKey?: string;
   readonly now?: string;
+}
+
+export const ENGRAM_LINK_RELATIONS = [
+  "co_activated",
+  "distilled_into",
+  "supports",
+  "contradicts",
+] as const;
+export type EngramLinkRelation = (typeof ENGRAM_LINK_RELATIONS)[number];
+
+export interface EngramLink {
+  readonly sourceId: string;
+  readonly targetId: string;
+  readonly relation: EngramLinkRelation;
+  readonly weight: number;
+  readonly formedAt: string;
+  readonly formedBy: string;
+}
+
+export interface RecordUseInput {
+  readonly ids: readonly string[];
+  readonly sessionKey: string;
+  readonly now?: Date;
+  /** Engrams above this ceiling are reported as unknown and left untouched. */
+  readonly sensitivityCeiling?: MemtSensitivity;
+}
+
+export interface RecordUseResult {
+  readonly reinforced: readonly string[];
+  readonly alreadyThisSession: readonly string[];
+  readonly unknown: readonly string[];
+  readonly linksFormed: number;
+}
+
+export interface AddLinkInput {
+  readonly sourceId: string;
+  readonly targetId: string;
+  readonly relation: EngramLinkRelation;
+  readonly weight?: number;
+  readonly formedBy: string;
+  readonly now?: Date;
+}
+
+export interface AddLinkResult {
+  readonly link: EngramLink;
+  readonly created: boolean;
 }
 
 export interface UninternalizedExperiencesFilter {
@@ -158,14 +224,35 @@ interface ScopeCandidateRow {
   embedding: Uint8Array | null;
 }
 
-interface VectorCacheRow {
+interface EngramFactsRow {
+  created_at: string;
+  standing: number;
+  trace_strength: number | null;
+  trace_stability: number | null;
+  trace_accessibility: number | null;
+  trace_as_of: number | null;
+  trace_use_count: number | null;
+  trace_last_used_at: string | null;
+  link_count: number;
+}
+
+type ExperienceHitRow = ExperienceMetaRow & EngramFactsRow;
+
+/** What the trace projection needs about one engram, independent of the clock. */
+interface EngramFacts {
+  readonly createdAtMs: number;
+  readonly standing: boolean;
+  readonly linkCount: number;
+  readonly trace: TraceState | null;
+}
+
+interface VectorCacheRow extends EngramFactsRow {
   id: string;
   domain: string;
   scope_key: string;
   sensitivity: string;
   outcome: string;
   confidence: number;
-  use_count: number;
   updated_at: string;
   embedding: Uint8Array;
 }
@@ -181,8 +268,8 @@ interface VectorBucket {
   sensitivityRanks: Uint8Array;
   outcomeBits: Uint8Array;
   confidences: Float32Array;
-  useCounts: Uint32Array;
   updatedAtMs: Float64Array;
+  facts: EngramFacts[];
   readonly indexById: Map<string, number>;
 }
 
@@ -200,6 +287,22 @@ const EXPERIENCE_META_COLS = `e.id, e.domain, e.scope_key, e.sensitivity, e.cond
   e.internalized_in_snapshot,
   (e.embedding IS NOT NULL AND length(e.embedding) > 0) AS has_embedding,
   e.created_at, e.updated_at`;
+
+const ENGRAM_FACT_COLS = `e.standing AS standing,
+  t.strength AS trace_strength, t.stability AS trace_stability,
+  t.accessibility AS trace_accessibility, t.as_of_lived_hours AS trace_as_of,
+  t.use_count AS trace_use_count, t.last_used_at AS trace_last_used_at,
+  (SELECT count(*) FROM engram_links l WHERE l.source_id = e.id)
+    + (SELECT count(*) FROM engram_links l WHERE l.target_id = e.id) AS link_count`;
+const ENGRAM_FACT_JOIN = "LEFT JOIN engram_trace t ON t.experience_id = e.id";
+const LEGACY_FACT_COLS = `0 AS standing, NULL AS trace_strength, NULL AS trace_stability,
+  NULL AS trace_accessibility, NULL AS trace_as_of, NULL AS trace_use_count,
+  NULL AS trace_last_used_at, 0 AS link_count`;
+
+const MAX_USE_IDS_PER_CALL = 100;
+const MAX_SESSION_KEY_LENGTH = 200;
+const MAX_LINKS_OF = 100;
+const FORMED_BY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 
 const IS_LITTLE_ENDIAN =
   new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
@@ -752,43 +855,159 @@ function computeLexicalCoverage(
   };
 }
 
-function outcomeWeight(outcome: ExperienceOutcome): number {
+function outcomeWeight(outcome: string, params: EngramParams): number {
   switch (outcome) {
     case "verified":
-      return 1.2;
+      return params.verifiedWeight;
     case "observed":
-      return 1.0;
+      return params.observedWeight;
     case "failed":
-      return 0.4;
-    case "superseded":
-      return 0.2;
+      return params.failedWeight;
+    default:
+      return params.supersededWeight;
   }
 }
 
-function recencyFactorFromMs(parsedMs: number, nowMs: number): number {
-  if (!Number.isFinite(parsedMs)) return 0.85;
-  const ageDays = Math.max(0, (nowMs - parsedMs) / 86_400_000);
-  const decay = Math.exp((-Math.LN2 * ageDays) / 90);
-  return 0.75 + 0.25 * decay;
-}
-
-function recencyFactor(updatedAt: string, now: Date): number {
-  return recencyFactorFromMs(Date.parse(updatedAt), now.getTime());
-}
-
-function outcomeWeightFromBit(bit: number): number {
+function outcomeFromBit(bit: number): ExperienceOutcome {
   switch (bit) {
     case 1:
-      return 1.2;
+      return "verified";
     case 2:
-      return 1.0;
+      return "observed";
     case 4:
-      return 0.4;
-    case 8:
-      return 0.2;
+      return "failed";
     default:
-      return 0.2;
+      return "superseded";
   }
+}
+
+/** Lexical and vector evidence fused by reciprocal rank; either side may be absent. */
+function fusedRelevance(
+  bm25Rank: number | null,
+  coverage: number,
+  vectorRank: number | null,
+  cosine: number | null,
+  rrfK: number,
+): number {
+  let relevance = 0;
+  if (bm25Rank !== null) {
+    const lexFactor =
+      coverage >= 0.55 ? 0.85 + 0.3 * coverage : 0.16 + 1.25 * coverage;
+    relevance += (1 / (rrfK + bm25Rank)) * lexFactor;
+  }
+  if (vectorRank !== null) {
+    const clampedCos = Math.max(0, Math.min(1, cosine ?? 0));
+    relevance +=
+      (1 / (rrfK + vectorRank)) * (0.45 + 0.55 * clampedCos) +
+      0.022 * clampedCos * clampedCos;
+  }
+  if (
+    bm25Rank !== null &&
+    vectorRank !== null &&
+    coverage >= 0.4 &&
+    (cosine ?? 0) >= 0.35
+  ) {
+    relevance *= 1.12;
+  }
+  return relevance;
+}
+
+/** The one per-hit score: relevance weighted by confidence, outcome and the bounded engram trace. */
+function scoreHit(
+  relevance: number,
+  confidence: number,
+  outcome: string,
+  trace: EngramTrace,
+  params: EngramParams,
+): number {
+  return (
+    relevance *
+    (params.confidenceFloor + (1 - params.confidenceFloor) * confidence) *
+    outcomeWeight(outcome, params) *
+    traceFactor(trace.accessibility, trace.strength, params)
+  );
+}
+
+function factsFromRow(row: EngramFactsRow): EngramFacts {
+  return {
+    createdAtMs: Date.parse(row.created_at),
+    standing: row.standing === 1,
+    linkCount: row.link_count,
+    trace:
+      row.trace_strength === null
+        ? null
+        : {
+            strength: row.trace_strength,
+            stability: row.trace_stability ?? 0,
+            accessibility: row.trace_accessibility ?? 0,
+            asOfLivedHours: row.trace_as_of ?? 0,
+            useCount: row.trace_use_count ?? 0,
+            lastUsedAt: row.trace_last_used_at,
+          },
+  };
+}
+
+function projectFacts(
+  facts: EngramFacts,
+  clock: LivedClock,
+  nowLivedHours: number,
+  params: EngramParams,
+): EngramTrace {
+  return projectTrace({
+    trace: facts.trace,
+    createdLivedHours: livedHoursAt(clock, facts.createdAtMs),
+    nowLivedHours,
+    linkCount: facts.linkCount,
+    standing: facts.standing,
+    params,
+  });
+}
+
+function timestampMs(iso: string): number {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : Date.now();
+}
+
+function normalizeSessionKey(raw: string): string {
+  const key = raw.trim();
+  if (key.length === 0 || key.length > MAX_SESSION_KEY_LENGTH) {
+    throw new RangeError(
+      `sessionKey must be 1 to ${MAX_SESSION_KEY_LENGTH} characters`,
+    );
+  }
+  return key;
+}
+
+function requireValidDate(now: Date): Date {
+  if (!Number.isFinite(now.getTime())) throw new RangeError("invalid now timestamp");
+  return now;
+}
+
+function isEngramLinkRelation(value: unknown): value is EngramLinkRelation {
+  return (
+    typeof value === "string" &&
+    (ENGRAM_LINK_RELATIONS as readonly string[]).includes(value)
+  );
+}
+
+interface LinkRow {
+  source_id: string;
+  target_id: string;
+  relation: string;
+  weight: number;
+  formed_at: string;
+  formed_by: string;
+}
+
+function linkFromRow(row: LinkRow): EngramLink {
+  return Object.freeze({
+    sourceId: row.source_id,
+    targetId: row.target_id,
+    relation: isEngramLinkRelation(row.relation) ? row.relation : "co_activated",
+    weight: row.weight,
+    formedAt: row.formed_at,
+    formedBy: row.formed_by,
+  });
 }
 
 function mergeOutcomes(
@@ -812,8 +1031,8 @@ function createVectorBucket(dim: number, initialCapacity = 64): VectorBucket {
     sensitivityRanks: new Uint8Array(initialCapacity),
     outcomeBits: new Uint8Array(initialCapacity),
     confidences: new Float32Array(initialCapacity),
-    useCounts: new Uint32Array(initialCapacity),
     updatedAtMs: new Float64Array(initialCapacity),
+    facts: new Array<EngramFacts>(initialCapacity),
     indexById: new Map<string, number>(),
   };
 }
@@ -830,16 +1049,14 @@ function ensureBucketCapacity(bucket: VectorBucket, needed: number): void {
   nextOut.set(bucket.outcomeBits.subarray(0, bucket.count));
   const nextConf = new Float32Array(nextCap);
   nextConf.set(bucket.confidences.subarray(0, bucket.count));
-  const nextUses = new Uint32Array(nextCap);
-  nextUses.set(bucket.useCounts.subarray(0, bucket.count));
   const nextUpdated = new Float64Array(nextCap);
   nextUpdated.set(bucket.updatedAtMs.subarray(0, bucket.count));
   bucket.data = nextData;
   bucket.sensitivityRanks = nextSens;
   bucket.outcomeBits = nextOut;
   bucket.confidences = nextConf;
-  bucket.useCounts = nextUses;
   bucket.updatedAtMs = nextUpdated;
+  bucket.facts.length = nextCap;
   bucket.ids.length = nextCap;
   bucket.domains.length = nextCap;
   bucket.scopeKeys.length = nextCap;
@@ -868,13 +1085,18 @@ export class ExperienceBank {
   private readonly stmtScopeCandidates: Statement<ScopeCandidateRow, [string, string]>;
   private readonly stmtLoadVectors: Statement<VectorCacheRow, []>;
   private readonly stmtCheckSourcesTable: Statement<{ ok: number }, []>;
+  private readonly stmtFactsById: Statement<EngramFactsRow, [string]>;
+  private readonly stmtLivedDays: Statement<{ day: string }, []> | null;
+  private readonly engramSchema: boolean;
+  private readonly factCols: string;
+  private readonly factJoin: string;
   private readonly ftsStmtCache = new Map<
     string,
-    Statement<ExperienceMetaRow, SQLQueryBindings[]>
+    Statement<ExperienceHitRow, SQLQueryBindings[]>
   >();
   private readonly inStmtCache = new Map<
     number,
-    Statement<ExperienceMetaRow, string[]>
+    Statement<ExperienceHitRow, string[]>
   >();
 
   // Lazy write statements (never prepared on read-only DB handles)
@@ -886,6 +1108,16 @@ export class ExperienceBank {
   private stmtDeleteExp: Statement<unknown, [string]> | null = null;
   private stmtUpdateOutcome: Statement<unknown, SQLQueryBindings[]> | null = null;
   private stmtMarkInternalized: Statement<unknown, [string, string, string]> | null = null;
+  private stmtMarkLivedDay: Statement<unknown, [string]> | null = null;
+  private stmtInsertUse: Statement<unknown, [string, string, string]> | null = null;
+  private stmtUsesOf: Statement<{ used_at: string }, [string]> | null = null;
+  private stmtUpsertTrace: Statement<unknown, SQLQueryBindings[]> | null = null;
+  private stmtIncrementUseCount: Statement<unknown, [string]> | null = null;
+  private stmtGetLink: Statement<LinkRow, [string, string, string]> | null = null;
+  private stmtInsertLink: Statement<unknown, SQLQueryBindings[]> | null = null;
+  private stmtReinforceLink: Statement<unknown, SQLQueryBindings[]> | null = null;
+  private stmtSetStanding: Statement<unknown, [number, string]> | null = null;
+  private stmtNeighbours: Statement<{ id: string }, [string, string]> | null = null;
   private txInsertExp: ((
     id: string,
     domain: string,
@@ -924,6 +1156,7 @@ export class ExperienceBank {
   private vectorCacheDataVersion = -1;
   private readonly vectorBuckets = new Map<number, VectorBucket>();
   private readonly vectorDimById = new Map<string, number>();
+  private livedClockCache: { readonly dataVersion: number; readonly clock: LivedClock } | null = null;
 
   // Per-(domain, scope_key) dedup cache synced with PRAGMA data_version
   private dedupCacheDataVersion = -1;
@@ -965,12 +1198,48 @@ export class ExperienceBank {
        ORDER BY updated_at DESC
        LIMIT ${MAX_DEDUP_ENTRIES_PER_SCOPE}`,
     );
+    this.engramSchema = hasEngramSchema(this.db);
+    this.factCols = this.engramSchema ? ENGRAM_FACT_COLS : LEGACY_FACT_COLS;
+    this.factJoin = this.engramSchema ? ENGRAM_FACT_JOIN : "";
     this.stmtLoadVectors = this.db.query<VectorCacheRow, []>(
-      "SELECT id, domain, scope_key, sensitivity, outcome, confidence, use_count, updated_at, embedding FROM experiences WHERE embedding IS NOT NULL",
+      `SELECT e.id, e.domain, e.scope_key, e.sensitivity, e.outcome, e.confidence,
+              e.updated_at, e.created_at, e.embedding, ${this.factCols}
+       FROM experiences e ${this.factJoin}
+       WHERE e.embedding IS NOT NULL`,
     );
     this.stmtCheckSourcesTable = this.db.query<{ ok: number }, []>(
       "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='experience_sources' LIMIT 1",
     );
+    this.stmtFactsById = this.db.query<EngramFactsRow, [string]>(
+      `SELECT e.created_at, ${this.factCols} FROM experiences e ${this.factJoin} WHERE e.id = ?`,
+    );
+    this.stmtLivedDays = this.engramSchema
+      ? this.db.query<{ day: string }, []>("SELECT day FROM engram_lived_days ORDER BY day")
+      : null;
+  }
+
+  private loadLivedClock(): LivedClock {
+    return this.stmtLivedDays === null
+      ? EMPTY_LIVED_CLOCK
+      : createLivedClock(this.stmtLivedDays.all().map((row) => row.day));
+  }
+
+  /** Read-path clock, reloaded when another connection commits or this one marks a new day. */
+  private livedClock(): LivedClock {
+    const dataVersion = this.readDataVersion();
+    if (this.livedClockCache?.dataVersion === dataVersion) {
+      return this.livedClockCache.clock;
+    }
+    const clock = this.loadLivedClock();
+    this.livedClockCache = { dataVersion, clock };
+    return clock;
+  }
+
+  /** Must run inside the write transaction it belongs to. */
+  private markLivedDay(iso: string): void {
+    if (this.stmtMarkLivedDay!.run(utcDay(timestampMs(iso))).changes > 0) {
+      this.livedClockCache = null;
+    }
   }
 
   private readDataVersion(): number {
@@ -1017,12 +1286,55 @@ export class ExperienceBank {
            confidence = ?,
            verification = ?,
            citations_json = ?,
-           use_count = ?,
            updated_at = ?
        WHERE id = ?`,
     );
     this.stmtMarkInternalized = this.db.query(
       "UPDATE experiences SET internalized_in_snapshot = ?, updated_at = ? WHERE id = ?",
+    );
+    this.stmtMarkLivedDay = this.db.query(
+      "INSERT OR IGNORE INTO engram_lived_days (day) VALUES (?)",
+    );
+    this.stmtInsertUse = this.db.query(
+      "INSERT OR IGNORE INTO engram_uses (experience_id, session_key, used_at) VALUES (?, ?, ?)",
+    );
+    this.stmtUsesOf = this.db.query(
+      "SELECT used_at FROM engram_uses WHERE experience_id = ? ORDER BY used_at",
+    );
+    this.stmtUpsertTrace = this.db.query(
+      `INSERT INTO engram_trace (
+         experience_id, strength, stability, accessibility,
+         as_of_lived_hours, use_count, last_used_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (experience_id) DO UPDATE SET
+         strength = excluded.strength,
+         stability = excluded.stability,
+         accessibility = excluded.accessibility,
+         as_of_lived_hours = excluded.as_of_lived_hours,
+         use_count = excluded.use_count,
+         last_used_at = excluded.last_used_at`,
+    );
+    this.stmtIncrementUseCount = this.db.query(
+      "UPDATE experiences SET use_count = use_count + 1 WHERE id = ?",
+    );
+    this.stmtGetLink = this.db.query(
+      `SELECT source_id, target_id, relation, weight, formed_at, formed_by
+       FROM engram_links WHERE source_id = ? AND target_id = ? AND relation = ?`,
+    );
+    this.stmtInsertLink = this.db.query(
+      `INSERT INTO engram_links (source_id, target_id, relation, weight, formed_at, formed_by)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtReinforceLink = this.db.query(
+      `UPDATE engram_links SET weight = min(1.0, weight + ?)
+       WHERE source_id = ? AND target_id = ? AND relation = ?`,
+    );
+    this.stmtSetStanding = this.db.query(
+      "UPDATE experiences SET standing = ? WHERE id = ?",
+    );
+    this.stmtNeighbours = this.db.query(
+      `SELECT target_id AS id FROM engram_links WHERE source_id = ?
+       UNION SELECT source_id AS id FROM engram_links WHERE target_id = ?`,
     );
     if (this.hasSourcesTable()) {
       this.stmtInsertSource = this.db.query(
@@ -1072,6 +1384,7 @@ export class ExperienceBank {
           verification,
         );
         this.indexExperienceSources(id, citations);
+        this.markLivedDay(now);
       },
     );
 
@@ -1113,6 +1426,7 @@ export class ExperienceBank {
           mergedVerification,
         );
         this.indexExperienceSources(dupId, newCitations);
+        this.markLivedDay(now);
       },
     );
   }
@@ -1129,13 +1443,14 @@ export class ExperienceBank {
 
   private getCachedFtsStatement(
     whereClause: string,
-  ): Statement<ExperienceMetaRow, SQLQueryBindings[]> {
+  ): Statement<ExperienceHitRow, SQLQueryBindings[]> {
     const cached = this.ftsStmtCache.get(whereClause);
     if (cached !== undefined) return cached;
-    const stmt = this.db.query<ExperienceMetaRow, SQLQueryBindings[]>(
-      `SELECT ${EXPERIENCE_META_COLS}
+    const stmt = this.db.query<ExperienceHitRow, SQLQueryBindings[]>(
+      `SELECT ${EXPERIENCE_META_COLS}, ${this.factCols}
        FROM experiences_fts f
        JOIN experiences e ON e.id = f.id
+       ${this.factJoin}
        WHERE experiences_fts MATCH ? AND ${whereClause}
        ORDER BY f.rank ASC
        LIMIT ?`,
@@ -1148,13 +1463,9 @@ export class ExperienceBank {
     return stmt;
   }
 
-  private fetchMetaRowsByIds(ids: readonly string[]): ExperienceMetaRow[] {
+  private fetchHitRowsByIds(ids: readonly string[]): ExperienceHitRow[] {
     if (ids.length === 0) return [];
-    if (ids.length === 1) {
-      const row = this.stmtGetByIdMeta.get(ids[0]!);
-      return row === null ? [] : [row];
-    }
-    const out: ExperienceMetaRow[] = [];
+    const out: ExperienceHitRow[] = [];
     const chunkSize = 200;
     for (let i = 0; i < ids.length; i += chunkSize) {
       const slice = ids.slice(i, i + chunkSize);
@@ -1162,8 +1473,10 @@ export class ExperienceBank {
       let stmt = this.inStmtCache.get(n);
       if (stmt === undefined) {
         const placeholders = Array.from({ length: n }, () => "?").join(", ");
-        stmt = this.db.query<ExperienceMetaRow, string[]>(
-          `SELECT ${EXPERIENCE_META_COLS} FROM experiences e WHERE e.id IN (${placeholders})`,
+        stmt = this.db.query<ExperienceHitRow, string[]>(
+          `SELECT ${EXPERIENCE_META_COLS}, ${this.factCols}
+           FROM experiences e ${this.factJoin}
+           WHERE e.id IN (${placeholders})`,
         );
         if (this.inStmtCache.size < 64) {
           this.inStmtCache.set(n, stmt);
@@ -1216,8 +1529,8 @@ export class ExperienceBank {
       bucket.sensitivityRanks[idx] = sensitivityToRank(row.sensitivity);
       bucket.outcomeBits[idx] = outcomeToBit(row.outcome);
       bucket.confidences[idx] = row.confidence;
-      bucket.useCounts[idx] = row.use_count;
       bucket.updatedAtMs[idx] = Date.parse(row.updated_at);
+      bucket.facts[idx] = factsFromRow(row);
       bucket.indexById.set(row.id, idx);
       bucket.count = idx + 1;
       this.vectorDimById.set(row.id, dim);
@@ -1234,7 +1547,6 @@ export class ExperienceBank {
     sensitivity: MemtSensitivity,
     outcome: ExperienceOutcome,
     confidence: number,
-    useCount: number,
     updatedAt: string,
     unitVector: Float32Array | null,
   ): void {
@@ -1254,7 +1566,6 @@ export class ExperienceBank {
           bucket.sensitivityRanks[idx] = MEMT_SENSITIVITY_ORDER[sensitivity];
           bucket.outcomeBits[idx] = OUTCOME_BIT[outcome];
           bucket.confidences[idx] = confidence;
-          bucket.useCounts[idx] = useCount;
           bucket.updatedAtMs[idx] = updatedMs;
         }
       }
@@ -1280,11 +1591,12 @@ export class ExperienceBank {
       bucket.sensitivityRanks[existingIdx] = MEMT_SENSITIVITY_ORDER[sensitivity];
       bucket.outcomeBits[existingIdx] = OUTCOME_BIT[outcome];
       bucket.confidences[existingIdx] = confidence;
-      bucket.useCounts[existingIdx] = useCount;
       bucket.updatedAtMs[existingIdx] = updatedMs;
       return;
     }
 
+    const factsRow = this.stmtFactsById.get(id);
+    if (factsRow === null) return;
     const idx = bucket.count;
     ensureBucketCapacity(bucket, idx + 1);
     bucket.data.set(unitVector, idx * dim);
@@ -1294,8 +1606,8 @@ export class ExperienceBank {
     bucket.sensitivityRanks[idx] = MEMT_SENSITIVITY_ORDER[sensitivity];
     bucket.outcomeBits[idx] = OUTCOME_BIT[outcome];
     bucket.confidences[idx] = confidence;
-    bucket.useCounts[idx] = useCount;
     bucket.updatedAtMs[idx] = updatedMs;
+    bucket.facts[idx] = factsFromRow(factsRow);
     bucket.indexById.set(id, idx);
     bucket.count = idx + 1;
     this.vectorDimById.set(id, dim);
@@ -1322,14 +1634,32 @@ export class ExperienceBank {
       bucket.sensitivityRanks[idx] = bucket.sensitivityRanks[lastIdx]!;
       bucket.outcomeBits[idx] = bucket.outcomeBits[lastIdx]!;
       bucket.confidences[idx] = bucket.confidences[lastIdx]!;
-      bucket.useCounts[idx] = bucket.useCounts[lastIdx]!;
       bucket.updatedAtMs[idx] = bucket.updatedAtMs[lastIdx]!;
+      bucket.facts[idx] = bucket.facts[lastIdx]!;
       bucket.indexById.set(movedId, idx);
     }
     bucket.ids[lastIdx] = "";
     bucket.domains[lastIdx] = "";
     bucket.scopeKeys[lastIdx] = "";
     bucket.count = lastIdx;
+  }
+
+  /** Refreshes the cached engram facts of these ids after this connection changed their trace, links or standing. */
+  private syncEngramFacts(ids: Iterable<string>): void {
+    if (!this.vectorCacheLoaded) return;
+    if (this.readDataVersion() !== this.vectorCacheDataVersion) {
+      this.invalidateVectorCache();
+      return;
+    }
+    for (const id of ids) {
+      const dim = this.vectorDimById.get(id);
+      if (dim === undefined) continue;
+      const bucket = this.vectorBuckets.get(dim);
+      const idx = bucket?.indexById.get(id);
+      if (bucket === undefined || idx === undefined) continue;
+      const row = this.stmtFactsById.get(id);
+      if (row !== null) bucket.facts[idx] = factsFromRow(row);
+    }
   }
 
   private getScopeDedupEntries(domain: string, scopeKey: string): DedupEntry[] {
@@ -1594,7 +1924,6 @@ export class ExperienceBank {
         mergedSensitivity,
         mergedOutcome,
         mergedConfidence,
-        mergedUseCount,
         now,
         mergedUnit,
       );
@@ -1666,7 +1995,6 @@ export class ExperienceBank {
         input.sensitivity,
         outcome,
         confidence,
-        0,
         now,
         incomingUnit,
       );
@@ -1705,6 +2033,11 @@ export class ExperienceBank {
     const limit = Math.max(1, Math.min(100, input.limit ?? 10));
     const rrfK = input.rrfK ?? 60;
     const now = input.now ?? new Date();
+    const params = resolveEngramParams(input.engramParams);
+    const clock = this.livedClock();
+    const nowLivedHours = livedHoursAt(clock, now.getTime());
+    const traceOf = (facts: EngramFacts): EngramTrace =>
+      projectFacts(facts, clock, nowLivedHours, params);
     const ceilingRank = MEMT_SENSITIVITY_ORDER[input.sensitivityCeiling];
     const allowedSens = allowedSensitivitiesForCeiling(input.sensitivityCeiling);
     const allowedOutcomes: readonly ExperienceOutcome[] =
@@ -1746,7 +2079,7 @@ export class ExperienceBank {
 
     const bm25RankById = new Map<string, number>();
     const lexicalCoverageById = new Map<string, number>();
-    const rowById = new Map<string, ExperienceMetaRow>();
+    const rowById = new Map<string, ExperienceHitRow>();
     const terms = analyzeQueryForFts5(input.query);
 
     if (terms.length > 0) {
@@ -1756,7 +2089,7 @@ export class ExperienceBank {
         smartExpr: string,
         fallbackExpr: string,
         cap: number,
-      ): ExperienceMetaRow[] => {
+      ): ExperienceHitRow[] => {
         if (smartExpr.length === 0) return [];
         try {
           return ftsStmt.all(smartExpr, ...baseParams, cap);
@@ -1778,7 +2111,7 @@ export class ExperienceBank {
       );
 
       interface LexicalCandidate {
-        readonly row: ExperienceMetaRow;
+        readonly row: ExperienceHitRow;
         readonly isAndTier: boolean;
         readonly rawOrder: number;
         readonly coverage: number;
@@ -1920,7 +2253,6 @@ export class ExperienceBank {
 
           // Pure-vector fast path: score + MMR 100% in memory, then hydrate ONLY final `limit` rows!
           if (terms.length === 0) {
-            const nowMs = now.getTime();
             const scoredPure: {
               id: string;
               bucketIdx: number;
@@ -1928,25 +2260,22 @@ export class ExperienceBank {
               vectorRank: number;
               cos: number;
               updatedAtMs: number;
+              trace: EngramTrace;
             }[] = [];
             for (let i = 0; i < topIds.length; i += 1) {
               const id = topIds[i]!;
               const bIdx = bucket.indexById.get(id);
               if (bIdx === undefined) continue;
               const cos = topSims[i]!;
-              const clampedCos = cos > 1 ? 1 : cos < 0 ? 0 : cos;
               const vRank = i + 1;
-              const combined =
-                (1 / (rrfK + vRank)) * (0.45 + 0.55 * clampedCos) +
-                0.022 * clampedCos * clampedCos;
-              const confBoost = 0.5 + 0.5 * bucket.confidences[bIdx]!;
-              const useBoost = 1 + Math.min(0.15, Math.log1p(bucket.useCounts[bIdx]!) * 0.04);
-              const score =
-                combined *
-                confBoost *
-                outcomeWeightFromBit(bucket.outcomeBits[bIdx]!) *
-                recencyFactorFromMs(bucket.updatedAtMs[bIdx]!, nowMs) *
-                useBoost;
+              const trace = traceOf(bucket.facts[bIdx]!);
+              const score = scoreHit(
+                fusedRelevance(null, 0, vRank, cos, rrfK),
+                bucket.confidences[bIdx]!,
+                outcomeFromBit(bucket.outcomeBits[bIdx]!),
+                trace,
+                params,
+              );
               scoredPure.push({
                 id,
                 bucketIdx: bIdx,
@@ -1954,6 +2283,7 @@ export class ExperienceBank {
                 vectorRank: vRank,
                 cos,
                 updatedAtMs: bucket.updatedAtMs[bIdx]!,
+                trace,
               });
             }
             scoredPure.sort((a, b) => {
@@ -2014,8 +2344,8 @@ export class ExperienceBank {
               }
             }
 
-            const hydrated = new Map<string, ExperienceMetaRow>();
-            for (const row of this.fetchMetaRowsByIds(chosenPure.map((c) => c.id))) {
+            const hydrated = new Map<string, ExperienceHitRow>();
+            for (const row of this.fetchHitRowsByIds(chosenPure.map((c) => c.id))) {
               if (
                 isMemtSensitivity(row.sensitivity) &&
                 withinSensitivityCeiling(row.sensitivity, input.sensitivityCeiling)
@@ -2034,6 +2364,7 @@ export class ExperienceBank {
                 bm25Rank: null,
                 vectorRank: item.vectorRank,
                 cosineSimilarity: item.cos,
+                trace: item.trace,
               });
             }
             return outHits;
@@ -2051,7 +2382,7 @@ export class ExperienceBank {
           }
 
           if (missingIds.length > 0) {
-            for (const row of this.fetchMetaRowsByIds(missingIds)) {
+            for (const row of this.fetchHitRowsByIds(missingIds)) {
               if (
                 isMemtSensitivity(row.sensitivity) &&
                 withinSensitivityCeiling(row.sensitivity, input.sensitivityCeiling)
@@ -2066,38 +2397,36 @@ export class ExperienceBank {
 
     if (terms.length === 0 && input.queryVector === undefined) {
       const fallbackRows = this.db
-        .query<ExperienceMetaRow, SQLQueryBindings[]>(
-          `SELECT ${EXPERIENCE_META_COLS}
-           FROM experiences e
+        .query<ExperienceHitRow, SQLQueryBindings[]>(
+          `SELECT ${EXPERIENCE_META_COLS}, ${this.factCols}
+           FROM experiences e ${this.factJoin}
            WHERE ${whereClause}
            ORDER BY e.confidence DESC, e.use_count DESC, e.updated_at DESC
            LIMIT ?`,
         )
         .all(...baseParams, limit);
-      return fallbackRows.map((row, index) => {
-        const exp = metaRowToExperience(row);
-        const score =
-          (1 / (rrfK + index + 1)) *
-          (0.5 + 0.5 * exp.confidence) *
-          outcomeWeight(exp.outcome) *
-          recencyFactor(exp.updated_at, now);
-        return {
-          experience: exp,
-          score,
-          bm25Rank: null,
-          vectorRank: null,
-          cosineSimilarity: null,
-        };
-      });
+      return fallbackRows
+        .map((row, index) => {
+          const trace = traceOf(factsFromRow(row));
+          return {
+            experience: metaRowToExperience(row),
+            score: scoreHit(1 / (rrfK + index + 1), row.confidence, row.outcome, trace, params),
+            bm25Rank: null,
+            vectorRank: null,
+            cosineSimilarity: null,
+            trace,
+          };
+        })
+        .sort((a, b) => b.score - a.score);
     }
 
-    const nowMs = now.getTime();
     interface ScoredMetaHit {
-      readonly row: ExperienceMetaRow;
+      readonly row: ExperienceHitRow;
       readonly score: number;
       readonly bm25Rank: number | null;
       readonly vectorRank: number | null;
       readonly cosineSimilarity: number | null;
+      readonly trace: EngramTrace;
     }
 
     const scoredHits: ScoredMetaHit[] = [];
@@ -2112,46 +2441,20 @@ export class ExperienceBank {
       const vectorRank = vectorRankById.get(id) ?? null;
       const cos = cosineById.get(id) ?? null;
       const coverage = lexicalCoverageById.get(id) ?? 0;
-
-      let combinedScore = 0;
-      if (bm25Rank !== null) {
-        const lexFactor =
-          coverage >= 0.55
-            ? 0.85 + 0.3 * coverage
-            : 0.16 + 1.25 * coverage;
-        combinedScore += (1 / (rrfK + bm25Rank)) * lexFactor;
-      }
-      if (vectorRank !== null) {
-        const clampedCos = Math.max(0, Math.min(1, cos ?? 0));
-        combinedScore +=
-          (1 / (rrfK + vectorRank)) * (0.45 + 0.55 * clampedCos) +
-          0.022 * clampedCos * clampedCos;
-      }
-
-      if (
-        bm25Rank !== null &&
-        vectorRank !== null &&
-        coverage >= 0.4 &&
-        (cos ?? 0) >= 0.35
-      ) {
-        combinedScore *= 1.12;
-      }
-
-      const confidenceBoost = 0.5 + 0.5 * row.confidence;
-      const useBoost = 1 + Math.min(0.15, Math.log1p(row.use_count) * 0.04);
-      const finalScore =
-        combinedScore *
-        confidenceBoost *
-        outcomeWeight(row.outcome as ExperienceOutcome) *
-        recencyFactorFromMs(Date.parse(row.updated_at), nowMs) *
-        useBoost;
-
+      const trace = traceOf(factsFromRow(row));
       scoredHits.push({
         row,
-        score: finalScore,
+        score: scoreHit(
+          fusedRelevance(bm25Rank, coverage, vectorRank, cos, rrfK),
+          row.confidence,
+          row.outcome,
+          trace,
+          params,
+        ),
         bm25Rank,
         vectorRank,
         cosineSimilarity: cos,
+        trace,
       });
     }
 
@@ -2176,6 +2479,7 @@ export class ExperienceBank {
       bm25Rank: h.bm25Rank,
       vectorRank: h.vectorRank,
       cosineSimilarity: h.cosineSimilarity,
+      trace: h.trace,
     }));
   }
 
@@ -2309,16 +2613,18 @@ export class ExperienceBank {
             options.addCitations,
           )
         : parseCitationsJson(existing.citations_json);
-    const nextUseCount =
-      existing.use_count + (options.incrementUseCount === true ? 1 : 0);
+    const usedAt = new Date(timestampMs(now)).toISOString();
+    const sessionKey =
+      options.incrementUseCount === true
+        ? normalizeSessionKey(options.sessionKey ?? `verify:${usedAt.slice(0, 10)}`)
+        : null;
 
-    const tx = this.db.transaction(() => {
+    const reinforced = this.db.transaction((): boolean => {
       this.stmtUpdateOutcome!.run(
         outcome,
         nextConfidence,
         nextVerification,
         JSON.stringify(nextCitations),
-        nextUseCount,
         now,
         id,
       );
@@ -2334,8 +2640,13 @@ export class ExperienceBank {
       if (options.addCitations !== undefined && options.addCitations.length > 0) {
         this.indexExperienceSources(id, options.addCitations);
       }
-    });
-    tx();
+      this.markLivedDay(now);
+      return (
+        sessionKey !== null &&
+        this.reinforceInTx(id, existing.created_at, sessionKey, usedAt, this.loadLivedClock())
+      );
+    })();
+    const nextUseCount = existing.use_count + (reinforced ? 1 : 0);
 
     const sens: MemtSensitivity = isMemtSensitivity(existing.sensitivity)
       ? existing.sensitivity
@@ -2347,10 +2658,10 @@ export class ExperienceBank {
       sens,
       outcome,
       nextConfidence,
-      nextUseCount,
       now,
       null,
     );
+    if (reinforced) this.syncEngramFacts([id]);
     if (outcome === "superseded") {
       const scopeKey = `${existing.domain}\0${existing.scope_key}`;
       const scopeEntries = this.dedupScopeCache.get(scopeKey);
@@ -2388,6 +2699,270 @@ export class ExperienceBank {
       ...options,
       incrementUseCount: options.incrementUseCount ?? true,
     });
+  }
+
+  /**
+   * Logs one use and folds it into the cached trace. The use log's primary
+   * key admits one reinforcement per engram per session; returns false when
+   * this session already used the engram.
+   */
+  private reinforceInTx(
+    id: string,
+    createdAt: string,
+    sessionKey: string,
+    usedAt: string,
+    clock: LivedClock,
+  ): boolean {
+    if (this.stmtInsertUse!.run(id, sessionKey, usedAt).changes === 0) return false;
+    const facts = this.stmtFactsById.get(id);
+    const cached = facts === null ? null : factsFromRow(facts).trace;
+    const next =
+      cached !== null && usedAt < cached.lastUsedAt!
+        ? replayTrace({
+            createdAt,
+            uses: this.stmtUsesOf!.all(id).map((row) => row.used_at),
+            clock,
+          })
+        : reinforceTrace(
+            cached ?? initialTrace(livedHoursAt(clock, Date.parse(createdAt)), DEFAULT_ENGRAM_PARAMS),
+            livedHoursAt(clock, Date.parse(usedAt)),
+            usedAt,
+            DEFAULT_ENGRAM_PARAMS,
+          );
+    this.writeTrace(id, next);
+    this.stmtIncrementUseCount!.run(id);
+    return true;
+  }
+
+  private writeTrace(id: string, trace: TraceState): void {
+    this.stmtUpsertTrace!.run(
+      id,
+      trace.strength,
+      trace.stability,
+      trace.accessibility,
+      trace.asOfLivedHours,
+      trace.useCount,
+      trace.lastUsedAt,
+    );
+  }
+
+  /** Inserts the link or, when it exists, adds the reinforcement to its weight. Co-activation is stored in one direction. */
+  private upsertLinkInTx(
+    a: string,
+    b: string,
+    relation: EngramLinkRelation,
+    weight: number,
+    formedAt: string,
+    formedBy: string,
+  ): AddLinkResult {
+    const [sourceId, targetId] =
+      relation === "co_activated" && b < a ? [b, a] : [a, b];
+    const existing = this.stmtGetLink!.get(sourceId, targetId, relation);
+    if (existing === null) {
+      this.stmtInsertLink!.run(sourceId, targetId, relation, weight, formedAt, formedBy);
+    } else {
+      this.stmtReinforceLink!.run(
+        DEFAULT_ENGRAM_PARAMS.linkReinforcement,
+        sourceId,
+        targetId,
+        relation,
+      );
+    }
+    return {
+      link: linkFromRow(this.stmtGetLink!.get(sourceId, targetId, relation)!),
+      created: existing === null,
+    };
+  }
+
+  /**
+   * Records that an agent acted on these engrams in one session: logs each
+   * use, reinforces each engram at most once per session, and links the
+   * first few engrams of the call to each other as co-activated.
+   */
+  recordUse(input: RecordUseInput): RecordUseResult {
+    const sessionKey = normalizeSessionKey(input.sessionKey);
+    const ceiling = input.sensitivityCeiling;
+    if (ceiling !== undefined && !isMemtSensitivity(ceiling)) {
+      throw new Error(`invalid sensitivityCeiling: ${String(ceiling)}`);
+    }
+    const ids = [...new Set(input.ids.map((id) => id.trim()).filter((id) => id.length > 0))];
+    if (ids.length > MAX_USE_IDS_PER_CALL) {
+      throw new RangeError(`at most ${MAX_USE_IDS_PER_CALL} engrams per use call`);
+    }
+    const usedAt = requireValidDate(input.now ?? new Date()).toISOString();
+    this.ensureWriteStatements();
+
+    const reinforced: string[] = [];
+    const alreadyThisSession: string[] = [];
+    const unknown: string[] = [];
+    const present: string[] = [];
+    const linksFormed = this.db.transaction((): number => {
+      const createdAtById = new Map<string, string>();
+      for (const id of ids) {
+        const row = this.stmtGetByIdMeta.get(id);
+        if (
+          row === null ||
+          (ceiling !== undefined &&
+            !(isMemtSensitivity(row.sensitivity) && withinSensitivityCeiling(row.sensitivity, ceiling)))
+        ) {
+          unknown.push(id);
+          continue;
+        }
+        createdAtById.set(id, row.created_at);
+        present.push(id);
+      }
+      if (present.length === 0) return 0;
+      this.markLivedDay(usedAt);
+      const clock = this.loadLivedClock();
+      for (const id of present) {
+        const fresh = this.reinforceInTx(id, createdAtById.get(id)!, sessionKey, usedAt, clock);
+        (fresh ? reinforced : alreadyThisSession).push(id);
+      }
+      const linked = present.slice(0, DEFAULT_ENGRAM_PARAMS.coActivationLimit);
+      let formed = 0;
+      for (let i = 0; i < linked.length; i += 1) {
+        for (let j = i + 1; j < linked.length; j += 1) {
+          const result = this.upsertLinkInTx(
+            linked[i]!,
+            linked[j]!,
+            "co_activated",
+            DEFAULT_ENGRAM_PARAMS.newLinkWeight,
+            usedAt,
+            "used",
+          );
+          if (result.created) formed += 1;
+        }
+      }
+      return formed;
+    })();
+    this.syncEngramFacts(present);
+
+    return {
+      reinforced: Object.freeze(reinforced),
+      alreadyThisSession: Object.freeze(alreadyThisSession),
+      unknown: Object.freeze(unknown),
+      linksFormed,
+    };
+  }
+
+  /** Read-only projection of an engram's trace to `now`; never writes. */
+  getTrace(id: string, now: Date = new Date()): EngramTrace | null {
+    const row = this.stmtFactsById.get(id);
+    if (row === null) return null;
+    const clock = this.livedClock();
+    return projectFacts(
+      factsFromRow(row),
+      clock,
+      livedHoursAt(clock, requireValidDate(now).getTime()),
+      DEFAULT_ENGRAM_PARAMS,
+    );
+  }
+
+  /** Standing engrams never fade below the fading threshold. Returns null when the engram does not exist. */
+  setStanding(id: string, standing: boolean, now: Date = new Date()): EngramTrace | null {
+    const at = requireValidDate(now).toISOString();
+    this.ensureWriteStatements();
+    const found = this.db.transaction((): boolean => {
+      if (this.stmtSetStanding!.run(standing ? 1 : 0, id).changes === 0) return false;
+      this.markLivedDay(at);
+      return true;
+    })();
+    if (!found) return null;
+    this.syncEngramFacts([id]);
+    return this.getTrace(id, now);
+  }
+
+  /** Returns null when either engram does not exist. */
+  addLink(input: AddLinkInput): AddLinkResult | null {
+    if (!isEngramLinkRelation(input.relation)) {
+      throw new Error(`invalid engram link relation: ${String(input.relation)}`);
+    }
+    const sourceId = input.sourceId.trim();
+    const targetId = input.targetId.trim();
+    if (sourceId.length === 0 || targetId.length === 0 || sourceId === targetId) {
+      throw new Error("engram link needs two distinct engram ids");
+    }
+    const weight = input.weight ?? DEFAULT_ENGRAM_PARAMS.newLinkWeight;
+    if (!Number.isFinite(weight) || weight <= 0 || weight > 1) {
+      throw new RangeError("engram link weight must be in (0, 1]");
+    }
+    if (!FORMED_BY_PATTERN.test(input.formedBy)) {
+      throw new Error("formedBy must be a short identifier");
+    }
+    const at = requireValidDate(input.now ?? new Date()).toISOString();
+    this.ensureWriteStatements();
+    const result = this.db.transaction((): AddLinkResult | null => {
+      if (this.stmtGetByIdMeta.get(sourceId) === null || this.stmtGetByIdMeta.get(targetId) === null) {
+        return null;
+      }
+      this.markLivedDay(at);
+      return this.upsertLinkInTx(sourceId, targetId, input.relation, weight, at, input.formedBy);
+    })();
+    if (result !== null) this.syncEngramFacts([sourceId, targetId]);
+    return result;
+  }
+
+  /** Links touching this engram in either direction, strongest first. Neighbours above the ceiling are left out. */
+  linksOf(
+    id: string,
+    limit = 20,
+    sensitivityCeiling?: MemtSensitivity,
+  ): EngramLink[] {
+    if (!this.engramSchema) return [];
+    const cap = Math.max(1, Math.min(MAX_LINKS_OF, Math.floor(limit)));
+    const allowed = allowedSensitivitiesForCeiling(sensitivityCeiling ?? "private");
+    const placeholders = allowed.map(() => "?").join(", ");
+    return this.db
+      .query<LinkRow, SQLQueryBindings[]>(
+        `SELECT l.source_id, l.target_id, l.relation, l.weight, l.formed_at, l.formed_by
+         FROM engram_links l
+         JOIN experiences n ON n.id = CASE WHEN l.source_id = ? THEN l.target_id ELSE l.source_id END
+         WHERE (l.source_id = ? OR l.target_id = ?) AND n.sensitivity IN (${placeholders})
+         ORDER BY l.weight DESC, l.formed_at ASC, l.source_id ASC, l.target_id ASC
+         LIMIT ?`,
+      )
+      .all(id, id, id, ...allowed, cap)
+      .map(linkFromRow);
+  }
+
+  /** Recomputes every cached trace from the use log. */
+  rebuildTraces(now: Date = new Date()): { readonly rebuilt: number } {
+    const at = requireValidDate(now).toISOString();
+    this.ensureWriteStatements();
+    const rebuilt = this.db.transaction((): number => {
+      this.markLivedDay(at);
+      const clock = this.loadLivedClock();
+      this.db.exec("DELETE FROM engram_trace");
+      let count = 0;
+      let currentId: string | null = null;
+      let createdAt = "";
+      let uses: string[] = [];
+      const flush = (): void => {
+        if (currentId === null) return;
+        this.writeTrace(currentId, replayTrace({ createdAt, uses, clock }));
+        count += 1;
+      };
+      const rows = this.db
+        .query<{ experience_id: string; used_at: string; created_at: string }, []>(
+          `SELECT u.experience_id, u.used_at, e.created_at
+           FROM engram_uses u JOIN experiences e ON e.id = u.experience_id
+           ORDER BY u.experience_id, u.used_at`,
+        )
+        .iterate();
+      for (const row of rows) {
+        if (row.experience_id !== currentId) {
+          flush();
+          currentId = row.experience_id;
+          createdAt = row.created_at;
+          uses = [];
+        }
+        uses.push(row.used_at);
+      }
+      flush();
+      return count;
+    })();
+    this.invalidateVectorCache();
+    return { rebuilt };
   }
 
   getUninternalizedExperiences(
@@ -2509,13 +3084,17 @@ export class ExperienceBank {
 
     if (toPurge.length > 0) {
       this.ensureWriteStatements();
+      const neighbours = new Set<string>();
       const tx = this.db.transaction(() => {
         for (const id of toPurge) {
+          for (const row of this.stmtNeighbours!.all(id, id)) neighbours.add(row.id);
           this.stmtDeleteExp!.run(id);
           this.stmtDeleteFts!.run(id);
         }
       });
       tx();
+      for (const id of toPurge) neighbours.delete(id);
+      this.syncEngramFacts(neighbours);
 
       for (const id of toPurge) {
         this.removeVectorCacheEntry(id);

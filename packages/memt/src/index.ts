@@ -5,6 +5,7 @@ export {
   compareSensitivity,
   defaultMemtRegistryPath,
   defaultMemtSnapshotDir,
+  hasEngramSchema,
   isMemtSensitivity,
   maxSensitivity,
   normalizeSourceRefVariants,
@@ -105,6 +106,30 @@ export type {
 } from "./snapshot";
 
 export {
+  DEFAULT_ENGRAM_PARAMS,
+  createLivedClock,
+  engramState,
+  initialTrace,
+  livedHoursAt,
+  livedHoursBetween,
+  projectTrace,
+  reinforceTrace,
+  replayTrace,
+  resolveEngramParams,
+  traceFactor,
+} from "./engram";
+export type {
+  EngramParams,
+  EngramState,
+  EngramTrace,
+  LivedClock,
+  ProjectTraceInput,
+  ReplayTraceInput,
+  TraceState,
+} from "./engram";
+
+export {
+  ENGRAM_LINK_RELATIONS,
   EXPERIENCE_OUTCOMES,
   ExperienceBank,
   cosineSimilarity,
@@ -112,6 +137,10 @@ export {
   encodeFloat32Vector,
 } from "./experience";
 export type {
+  AddLinkInput,
+  AddLinkResult,
+  EngramLink,
+  EngramLinkRelation,
   ExperienceBankOptions,
   ExperienceCountStats,
   ExperienceOutcome,
@@ -121,6 +150,8 @@ export type {
   PurgeExperiencesResult,
   RecordExperienceInput,
   RecordExperienceResult,
+  RecordUseInput,
+  RecordUseResult,
   SearchExperiencesInput,
   UninternalizedExperiencesFilter,
 } from "./experience";

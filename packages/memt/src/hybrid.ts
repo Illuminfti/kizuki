@@ -268,7 +268,7 @@ export interface HybridRecallItem {
 
 export interface FuseHybridRecallInput {
   readonly system2Hits: readonly System2EvidenceHit[];
-  readonly experienceHits: readonly ExperienceSearchHit[];
+  readonly experienceHits: readonly Omit<ExperienceSearchHit, "trace">[];
   readonly sensitivityCeiling: MemtSensitivity;
   readonly memtSynthesis?: MemtLatentSynthesis | null;
   readonly mode?: "native-gpu" | "local-hybrid";
