@@ -34,6 +34,7 @@ import {
   taskTimeMs,
   toUnit,
   unflatten,
+  worldConfigFor,
   worldFingerprint,
 } from "./memt-engram-eval-lib";
 import type {
@@ -85,6 +86,7 @@ interface BankLike {
   recordOutcome(id: string, outcome: string, options: Record<string, unknown>): unknown;
   countExperiences(): { readonly total: number };
   recordUse?: (input: Record<string, unknown>) => unknown;
+  getTrace?: (id: string, now?: Date) => { readonly accessibility: number; readonly strength: number } | null;
 }
 
 interface EngineLike {
@@ -144,6 +146,7 @@ export interface Report {
   readonly schema: "kizuki.memt-engram-eval/v1";
   readonly generatedAt: string;
   readonly harness: {
+    readonly world: string;
     readonly worldConfig: typeof DEFAULT_WORLD_CONFIG;
     readonly queryMode: QueryMode;
     readonly useSignal: UseSignal;
@@ -227,27 +230,39 @@ export async function loadMemt(memtIndexPath: string): Promise<{
   return { mod, features, provenance: provenance(abs) };
 }
 
-function openEngine(mod: MemtModule, dir: string): EngineLike {
+/**
+ * Trial params go to the engine constructor only, so the write path (uses,
+ * links, consolidation) and the read path (search, spreading) run the same
+ * dynamics in every trial.
+ */
+function openEngine(
+  mod: MemtModule,
+  dir: string,
+  engramParams: Record<string, unknown> | null = null,
+): EngineLike {
   return mod.createMemtEngine(join(dir, "vault"), {
     dbPath: join(dir, "memt.sqlite"),
     env: {},
     config: { enabled: false, url: null, apiKey: null },
+    ...(engramParams !== null ? { engramParams } : {}),
   });
 }
 
 interface RunOptions {
+  readonly world: string;
   readonly useSignal: UseSignal;
   readonly queryMode: QueryMode;
   readonly engramParams: Record<string, unknown> | null;
   readonly jobs: number;
 }
 
-const worldCache = new Map<number, World>();
-function worldFor(seed: number): World {
-  let w = worldCache.get(seed);
+const worldCache = new Map<string, World>();
+function worldFor(seed: number, variant: string): World {
+  const key = `${variant}:${seed}`;
+  let w = worldCache.get(key);
   if (w === undefined) {
-    w = generateWorld(seed);
-    worldCache.set(seed, w);
+    w = generateWorld(seed, worldConfigFor(variant));
+    worldCache.set(key, w);
   }
   return w;
 }
@@ -259,13 +274,12 @@ export async function runSeed(
   options: RunOptions,
 ): Promise<SeedReport> {
   const started = performance.now();
-  const world = worldFor(seed);
+  const world = worldFor(seed, options.world);
   const config = world.config;
   const dir = mkdtempSync(join(tmpdir(), "kizuki-engram-eval-"));
   chmodSync(dir, 0o700);
-  const engine = openEngine(mod, dir);
+  const engine = openEngine(mod, dir, options.engramParams);
   const bank = engine.experiences;
-  const paramArg = options.engramParams !== null ? { engramParams: options.engramParams } : {};
 
   const idOf = new Map<string, string>();
   const id = (key: string): string => {
@@ -289,7 +303,6 @@ export async function runSeed(
       limit,
       ...(options.queryMode === "hybrid" ? { queryVector: vector } : {}),
       ...(nowMs !== null ? { now: new Date(nowMs) } : {}),
-      ...paramArg,
     });
 
   const reportUse = (ids: readonly string[], sessionKey: string, nowMs: number): void => {
@@ -297,7 +310,7 @@ export async function runSeed(
     if (unique.length === 0) return;
     usesReported += unique.length;
     if (options.useSignal === "engram") {
-      bank.recordUse!({ ids: unique, sessionKey, now: new Date(nowMs), ...paramArg });
+      bank.recordUse!({ ids: unique, sessionKey, now: new Date(nowMs) });
     } else if (options.useSignal === "legacy") {
       for (const expId of unique) {
         const current = bank.getExperience(expId);
@@ -324,7 +337,7 @@ export async function runSeed(
     );
     const useIds = task.useKeys.map(id);
     const target = useIds[0]!;
-    if (task.uWrong < config.useNoise) {
+    if (task.uWrong < (task.scenario === "S2" ? config.s2UseNoise : config.useNoise)) {
       const wrongPool = task.wrongPool.map(id);
       const shownWrong = shown.filter((s) => wrongPool.includes(s));
       const shownOther = shown.filter((s) => !useIds.includes(s));
@@ -391,7 +404,7 @@ export async function runSeed(
         consolidateDays.has(day)
       ) {
         try {
-          await engine.consolidate!({ now: new Date(consolidateTimeMs(world, day)), ...paramArg });
+          await engine.consolidate!({ now: new Date(consolidateTimeMs(world, day)) });
           consolidateCalls += 1;
         } catch (error) {
           features.consolidateError = error instanceof Error ? error.message : String(error);
@@ -472,7 +485,6 @@ export async function runSeed(
         includeSynthesis: false,
         ...(options.queryMode === "hybrid" ? { queryVector: t.query.vector } : {}),
         now: new Date(tEval),
-        ...paramArg,
       });
       const ids = res.items
         .filter((it) => it.source === "experience" && it.experience !== undefined)
@@ -495,6 +507,50 @@ export async function runSeed(
     const within = (ranks: readonly (number | null)[], k: number) =>
       ranks.length === 0 ? 0 : ranks.filter((r) => r !== null && r <= k).length / ranks.length;
 
+    // S5, time lived elsewhere. Runs last: it writes. One hot scope alone is
+    // busy for 30 active days after the gap (8 hourly uses a day); nothing
+    // outside that scope may age.
+    let busyElsewhereTraceChangedShare = -1;
+    let busyElsewhereS1ChangedShare = -1;
+    if (options.useSignal === "engram" && bank.getTrace !== undefined) {
+      const busyScope = world.engrams.find((e) => e.kind === "workhorse" && world.hotKeys.includes(e.key))!.scope;
+      const busyIds = world.engrams.filter((e) => e.scope === busyScope).map((e) => id(e.key));
+      const busyIdSet = new Set(busyIds);
+      const probes = [
+        ...new Set(
+          directTests
+            .filter((t) => t.scenario === "S1" || t.scenario === "S4")
+            .flatMap((t) => ranked.get(t)!)
+            .filter((x) => !busyIdSet.has(x)),
+        ),
+      ];
+      const traceKey = (x: string, at: number) => {
+        const tr = bank.getTrace!(x, new Date(at));
+        return tr === null ? "gone" : `${tr.accessibility}|${tr.strength}`;
+      };
+      const before = new Map(probes.map((x) => [x, traceKey(x, tAway)]));
+      const busyStart = tAway + DAY_MS;
+      for (let d = 0; d < 30; d += 1) {
+        for (let h = 0; h < 8; h += 1) {
+          bank.recordUse!({
+            ids: [busyIds[(d * 8 + h) % busyIds.length]!],
+            sessionKey: `eval-${seed}-busy-${d}-${h}`,
+            now: new Date(busyStart + d * DAY_MS + (9 + h) * 3_600_000),
+          });
+        }
+      }
+      const tBusyEnd = busyStart + 30 * DAY_MS;
+      busyElsewhereTraceChangedShare =
+        probes.length === 0 ? 0 : probes.filter((x) => traceKey(x, tBusyEnd) !== before.get(x)).length / probes.length;
+      const s1Tests = directTests.filter((t) => t.scenario === "S1");
+      const changedAfterBusy = (t: TestQuery): boolean => {
+        const after = search(t.query.text, t.query.vector, EVAL_LIMIT, tBusyEnd).map((h) => h.experience.id);
+        return maxRankChange(ranked.get(t)!, after) > 0;
+      };
+      busyElsewhereS1ChangedShare =
+        s1Tests.length === 0 ? 0 : s1Tests.filter(changedAfterBusy).length / s1Tests.length;
+    }
+
     const metrics: SeedScenarioMetrics = {
       S1: s1,
       S2: { ...s2, massedDecoyHitAt1: s2Massed.hitAt1, massedDecoyN: s2Massed.n },
@@ -506,6 +562,8 @@ export async function runSeed(
         pass: changed === 0,
         changedQueryShare: directTests.length === 0 ? 0 : changed / directTests.length,
         maxRankChange: worstChange,
+        busyElsewhereTraceChangedShare,
+        busyElsewhereS1ChangedShare,
       },
       S6: {
         status: s6Measured ? "measured" : "not available",
@@ -588,6 +646,7 @@ async function runSeedsInChildren(
             import.meta.path,
             "--memt", memtPath,
             "--seeds", String(seed),
+            "--world", options.world,
             "--use-signal", options.useSignal,
             "--query-mode", options.queryMode,
             "--json", out,
@@ -638,17 +697,15 @@ export async function runReport(
     schema: "kizuki.memt-engram-eval/v1",
     generatedAt: new Date().toISOString(),
     harness: {
-      worldConfig: DEFAULT_WORLD_CONFIG,
+      world: options.world,
+      worldConfig: worldConfigFor(options.world),
       queryMode: options.queryMode,
       useSignal: options.useSignal,
       trainingSearchLimit: TRAINING_LIMIT,
       evalSearchLimit: EVAL_LIMIT,
       searchTimeArgument: "now",
       jobs: options.jobs > 1 && seeds.length > 1 ? Math.min(options.jobs, seeds.length) : 1,
-      engramParamsPassedTo:
-        options.engramParams === null
-          ? []
-          : ["searchExperiences", "recordUse", "MemtEngine.recall", "MemtEngine.consolidate"],
+      engramParamsPassedTo: options.engramParams === null ? [] : ["createMemtEngine"],
     },
     memt: loaded.provenance,
     features,
@@ -681,6 +738,8 @@ const TABLE_ROWS: readonly [string, string][] = [
   ["S5", "pass"],
   ["S5", "changedQueryShare"],
   ["S5", "maxRankChange"],
+  ["S5", "busyElsewhereTraceChangedShare"],
+  ["S5", "busyElsewhereS1ChangedShare"],
   ["S6", "recallAt5"],
   ["S6", "recallAt10"],
   ["S6", "spuriousAt5"],
@@ -736,6 +795,11 @@ export interface ClimbOptions {
   readonly queryMode: QueryMode;
   readonly jobs: number;
   readonly keys: readonly string[] | null;
+  readonly latencyGuard: boolean;
+  /** Restart 0 starts here; searched keys it omits start at their defaults, unsearched keys keep its values. */
+  readonly start: Record<string, unknown> | null;
+  /** Moves scored concurrently: both directions of max(1, parallel / 2) coordinates. */
+  readonly parallel: number;
 }
 
 async function climb(
@@ -755,8 +819,12 @@ async function climb(
 
   const cache = new Map<string, { score: number; detail: ObjectiveDetail; report: Report }>();
   let evaluations = 0;
+  // Keys outside the searched space keep their start values.
+  const known = flattenNumeric(defaults);
+  const startFlat = options.start === null ? {} : flattenNumeric(options.start);
   const toParams = (u: readonly number[]): Record<string, number> => {
     const flat: Record<string, number> = {};
+    for (const [key, value] of Object.entries(startFlat)) if (key in known) flat[key] = value;
     space.forEach((entry, i) => (flat[entry.key] = fromUnit(entry, u[i]!)));
     return flat;
   };
@@ -766,21 +834,23 @@ async function climb(
     const hit = cache.get(key);
     if (hit !== undefined) return hit;
     evaluations += 1;
+    const evaluation = evaluations;
     const t0 = performance.now();
     const report = await runReport(loaded, TUNE_SEEDS, "tune", {
+      world: "default",
       useSignal: "engram",
       queryMode: options.queryMode,
       jobs: options.jobs,
       engramParams: unflatten(flat),
       paramsSource: "climb",
     });
-    const detail = objectiveDetail(report, options.baselineTune);
+    const detail = objectiveDetail(report, options.baselineTune, { latencyGuard: options.latencyGuard });
     const entry = { score: detail.score, detail, report };
     cache.set(key, entry);
     appendFileSync(
       options.trailPath,
       `${JSON.stringify({
-        evaluation: evaluations,
+        evaluation,
         restart,
         step,
         params: flat,
@@ -791,36 +861,43 @@ async function climb(
         elapsedMs: Math.round(performance.now() - t0),
       })}\n`,
     );
-    log(`eval ${evaluations}/${options.budget} restart ${restart} step ${step.toFixed(3)} objective ${detail.score.toFixed(4)}`);
+    log(`eval ${evaluation}/${options.budget} restart ${restart} step ${step.toFixed(3)} objective ${detail.score.toFixed(4)}`);
     return entry;
   };
 
+  const startUnit = space.map((e) => toUnit(e, startFlat[e.key] ?? e.defaultValue));
+  // Coordinates are tried in groups of max(1, parallel / 2); both moves of
+  // every coordinate in a group are scored concurrently and the best improving
+  // one is taken. Unlike a one-move-at-a-time climb, the second direction is
+  // scored even when the first improves.
+  const groupSize = Math.max(1, Math.floor(options.parallel / 2));
   let best: { u: number[]; score: number } | null = null;
   for (let restart = 0; restart <= options.restarts && evaluations < options.budget; restart += 1) {
-    let current =
-      restart === 0
-        ? space.map((e) => toUnit(e, e.defaultValue))
-        : space.map(() => rng());
+    let current = restart === 0 ? startUnit : space.map(() => rng());
     let currentScore = (await evaluate(current, restart, 0)).score;
     let step = 0.25;
     while (step >= 1 / 32 && evaluations < options.budget) {
       let improved = false;
       const order = space.map((_, i) => i).sort(() => rng() - 0.5);
-      for (const i of order) {
-        if (evaluations >= options.budget) break;
-        for (const dir of [1, -1]) {
-          const cand = [...current];
-          cand[i] = Math.min(1, Math.max(0, cand[i]! + dir * step));
-          if (cand[i] === current[i]) continue;
-          if (JSON.stringify(toParams(cand)) === JSON.stringify(toParams(current))) continue;
-          if (evaluations >= options.budget) break;
-          const res = await evaluate(cand, restart, step);
-          if (res.score > currentScore + 1e-9) {
-            current = cand;
-            currentScore = res.score;
-            improved = true;
-            break;
+      for (let g = 0; g < order.length && evaluations < options.budget; g += groupSize) {
+        const moves: number[][] = [];
+        for (const i of order.slice(g, g + groupSize)) {
+          for (const dir of [1, -1]) {
+            const cand = [...current];
+            cand[i] = Math.min(1, Math.max(0, cand[i]! + dir * step));
+            if (JSON.stringify(toParams(cand)) !== JSON.stringify(toParams(current))) moves.push(cand);
           }
+        }
+        const batch = moves.slice(0, Math.max(1, options.budget - evaluations));
+        const results = await Promise.all(batch.map((cand) => evaluate(cand, restart, step)));
+        let pick = -1;
+        results.forEach((res, k) => {
+          if (res.score > currentScore + 1e-9 && (pick < 0 || res.score > results[pick]!.score)) pick = k;
+        });
+        if (pick >= 0) {
+          current = batch[pick]!;
+          currentScore = results[pick]!.score;
+          improved = true;
         }
       }
       if (!improved) step /= 2;
@@ -839,9 +916,11 @@ async function climb(
   const bestTune = cache.get(JSON.stringify(bestFlat))!;
   const defaultFlat = toParams(space.map((e) => toUnit(e, e.defaultValue)));
   const defaultTune = cache.get(JSON.stringify(defaultFlat)) ?? null;
-  log("scoring best and default params on test seeds");
-  const testRun = async (flat: Record<string, number>) => {
+  // Test seeds are touched only when a test baseline is given, so a tuning
+  // climb can run without looking at held-out data.
+  const testRun = async (flat: Record<string, number>, baselineTest: Report) => {
     const report = await runReport(loaded, TEST_SEEDS, "test", {
+      world: "default",
       useSignal: "engram",
       queryMode: options.queryMode,
       jobs: options.jobs,
@@ -850,11 +929,16 @@ async function climb(
     });
     return {
       aggregate: report.aggregate,
-      objective: options.baselineTest !== null ? objectiveDetail(report, options.baselineTest) : null,
+      objective: objectiveDetail(report, baselineTest, { latencyGuard: options.latencyGuard }),
     };
   };
-  const bestTest = await testRun(bestFlat);
-  const defaultTest = await testRun(defaultFlat);
+  let bestTest: Awaited<ReturnType<typeof testRun>> | null = null;
+  let defaultTest: Awaited<ReturnType<typeof testRun>> | null = null;
+  if (options.baselineTest !== null) {
+    log("scoring best and default params on test seeds");
+    bestTest = await testRun(bestFlat, options.baselineTest);
+    defaultTest = await testRun(defaultFlat, options.baselineTest);
+  }
 
   const out = {
     schema: "kizuki.memt-engram-climb/v1",
@@ -864,6 +948,9 @@ async function climb(
     evaluations,
     restarts: options.restarts,
     climbSeed: options.climbSeed,
+    latencyGuard: options.latencyGuard,
+    parallel: options.parallel,
+    start: options.start,
     trail: resolve(options.trailPath),
     space: space.map((e: SpaceEntry) => ({ ...e })),
     derivedRangeKeys: space.filter((e) => e.derived).map((e) => e.key),
@@ -874,18 +961,124 @@ async function climb(
       best: bestTune.detail,
       defaults: defaultTune?.detail ?? null,
     },
-    test: {
-      best: bestTest.objective,
-      defaults: defaultTest.objective,
-      bestAggregate: bestTest.aggregate,
-      defaultAggregate: defaultTest.aggregate,
-    },
+    test:
+      bestTest === null || defaultTest === null
+        ? null
+        : {
+            best: bestTest.objective,
+            defaults: defaultTest.objective,
+            bestAggregate: bestTest.aggregate,
+            defaultAggregate: defaultTest.aggregate,
+          },
   };
   mkdirSync(dirname(resolve(options.outPath)), { recursive: true });
   writeFileSync(options.outPath, `${JSON.stringify(out, null, 2)}\n`);
   log(
-    `best tune ${bestTune.score.toFixed(4)} (defaults ${defaultTune?.score.toFixed(4) ?? "n/a"}); test ${bestTest.objective?.score.toFixed(4) ?? "n/a"} (defaults ${defaultTest.objective?.score.toFixed(4) ?? "n/a"})`,
+    `best tune ${bestTune.score.toFixed(4)} (defaults ${defaultTune?.score.toFixed(4) ?? "n/a"}); test ${bestTest?.objective.score.toFixed(4) ?? "not run"} (defaults ${defaultTest?.objective.score.toFixed(4) ?? "not run"})`,
   );
+}
+
+// ---------------------------------------------------------------------------
+// Sensitivity
+
+export interface SensitivityOptions {
+  readonly center: Record<string, unknown>;
+  /** Relative perturbation, e.g. 0.15 for plus and minus 15%. */
+  readonly perturb: number;
+  readonly baselineTune: Report;
+  readonly queryMode: QueryMode;
+  readonly jobs: number;
+  readonly parallel: number;
+  readonly keys: readonly string[] | null;
+  readonly outPath: string;
+}
+
+/**
+ * Scores the center point and each searchable key moved by plus and minus
+ * `perturb` (clamped to its declared range) on tune seeds, without the latency
+ * guard, and flags keys sitting within 2% of a range end.
+ */
+async function sensitivity(
+  loaded: Awaited<ReturnType<typeof loadMemt>>,
+  options: SensitivityOptions,
+  log: (line: string) => void,
+): Promise<void> {
+  const defaults = loaded.mod.DEFAULT_ENGRAM_PARAMS;
+  if (defaults === undefined) throw new Error("--sensitivity needs DEFAULT_ENGRAM_PARAMS");
+  const { space } = buildSpace(defaults, options.keys);
+  const centerFlat: Record<string, number> = { ...flattenNumeric(defaults), ...flattenNumeric(options.center) };
+  const score = async (flat: Record<string, number>) => {
+    const report = await runReport(loaded, TUNE_SEEDS, "tune", {
+      world: "default",
+      useSignal: "engram",
+      queryMode: options.queryMode,
+      jobs: options.jobs,
+      engramParams: unflatten(flat),
+      paramsSource: "sensitivity",
+    });
+    return objectiveDetail(report, options.baselineTune, { latencyGuard: false });
+  };
+  const moved = (entry: SpaceEntry, sign: 1 | -1): number => {
+    const v = centerFlat[entry.key]!;
+    const raw = v === 0 ? sign * options.perturb * (entry.max - entry.min) : v * (1 + sign * options.perturb);
+    const clamped = Math.min(entry.max, Math.max(entry.min, raw));
+    return entry.integer === true ? Math.round(clamped) : Number(clamped.toPrecision(6));
+  };
+  const jobs: { key: string | null; sign: 1 | -1 | 0; flat: Record<string, number> }[] = [
+    { key: null, sign: 0, flat: centerFlat },
+  ];
+  for (const entry of space) {
+    for (const sign of [1, -1] as const) {
+      const value = moved(entry, sign);
+      if (value !== centerFlat[entry.key]) jobs.push({ key: entry.key, sign, flat: { ...centerFlat, [entry.key]: value } });
+    }
+  }
+  const results: ObjectiveDetail[] = new Array(jobs.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < jobs.length) {
+      const i = next;
+      next += 1;
+      results[i] = await score(jobs[i]!.flat);
+      log(`sensitivity ${i + 1}/${jobs.length} ${jobs[i]!.key ?? "center"} ${jobs[i]!.sign} objective ${results[i]!.score.toFixed(4)}`);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, options.parallel) }, worker));
+  const center = results[0]!;
+  const keys = space.map((entry) => {
+    const unit = toUnit(entry, centerFlat[entry.key]!);
+    const side = (sign: 1 | -1) => {
+      const i = jobs.findIndex((j) => j.key === entry.key && j.sign === sign);
+      return i < 0
+        ? null
+        : {
+            value: jobs[i]!.flat[entry.key],
+            objective: results[i]!.score,
+            delta: results[i]!.score - center.score,
+            penalties: results[i]!.penalties.map((p) => p.name),
+          };
+    };
+    return {
+      key: entry.key,
+      value: centerFlat[entry.key],
+      range: [entry.min, entry.max],
+      unit,
+      atRangeEnd: unit <= 0.02 ? "min" : unit >= 0.98 ? "max" : null,
+      plus: side(1),
+      minus: side(-1),
+    };
+  });
+  const out = {
+    schema: "kizuki.memt-engram-sensitivity/v1",
+    generatedAt: new Date().toISOString(),
+    memt: loaded.provenance,
+    perturb: options.perturb,
+    latencyGuard: false,
+    center: { params: unflatten(centerFlat), objective: center },
+    keys,
+  };
+  mkdirSync(dirname(resolve(options.outPath)), { recursive: true });
+  writeFileSync(options.outPath, `${JSON.stringify(out, null, 2)}\n`);
 }
 
 // ---------------------------------------------------------------------------
@@ -893,6 +1086,7 @@ async function climb(
 
 interface Cli {
   memt: string;
+  world: string;
   seeds: string;
   json: string | null;
   params: string | null;
@@ -901,12 +1095,16 @@ interface Cli {
   useSignal: "auto" | UseSignal;
   queryMode: QueryMode;
   climb: boolean;
+  sensitivity: number | null;
   budget: number;
   restarts: number;
   climbSeed: number;
   trail: string;
   jobs: number | null;
   keys: string[] | null;
+  latencyGuard: boolean;
+  start: string | null;
+  parallel: number;
   quiet: boolean;
   out: string;
 }
@@ -914,13 +1112,15 @@ interface Cli {
 const USAGE = `usage: bun scripts/memt-engram-eval.ts [options]
   --memt <path>          packages/memt/src/index.ts to evaluate (default: this checkout)
   --seeds tune|test|a,b  seed set (default tune)
+  --world <name>         world variant: default|s2-noisy (report only; the objective needs matching worlds)
   --json <path>          write the full report
   --params <file>        JSON override for EngramParams (needs the feature)
   --baseline <file>      baseline report on the same seeds; adds the objective
   --use-signal <mode>    auto|none|legacy|engram (default auto: engram if recordUse exists, else none)
   --query-mode <mode>    hybrid|lexical (default hybrid)
   --climb                coordinate hill-climb on tune seeds (needs --baseline)
-  --baseline-test <file> baseline report on test seeds, to score the climb result
+  --sensitivity <frac>   score --params and each key moved by +-frac on tune seeds (needs --baseline; writes --out)
+  --baseline-test <file> baseline report on test seeds; only then is the climb result scored on test seeds
   --budget <n>           climb evaluation budget (default 40)
   --restarts <n>         random restarts after the defaults start (default 2)
   --climb-seed <n>       climb RNG seed (default 1)
@@ -928,11 +1128,15 @@ const USAGE = `usage: bun scripts/memt-engram-eval.ts [options]
   --out <path>           climb result JSON (default engram-climb.json)
   --keys <a,b,...>       climb only these EngramParams keys (default: all declared, minus exclusions)
   --jobs <n>             run seeds in n parallel processes (default 1; climb default 5)
+  --latency-guard on|off climb only: off drops the p95 penalty, which params cannot move (default on)
+  --start <file>         climb only: JSON params restart 0 starts from (default: DEFAULT_ENGRAM_PARAMS)
+  --parallel <n>         climb only: moves evaluated at once, best improving one taken (default 1)
   --quiet                no table on stdout`;
 
 function parseCli(argv: readonly string[]): Cli {
   const cli: Cli = {
     memt: resolve(import.meta.dir, "../packages/memt/src/index.ts"),
+    world: "default",
     seeds: "tune",
     json: null,
     params: null,
@@ -941,12 +1145,16 @@ function parseCli(argv: readonly string[]): Cli {
     useSignal: "auto",
     queryMode: "hybrid",
     climb: false,
+    sensitivity: null,
     budget: 40,
     restarts: 2,
     climbSeed: 1,
     trail: "engram-climb-trail.jsonl",
     jobs: null,
     keys: null,
+    latencyGuard: true,
+    start: null,
+    parallel: 1,
     quiet: false,
     out: "engram-climb.json",
   };
@@ -966,6 +1174,7 @@ function parseCli(argv: readonly string[]): Cli {
     switch (arg) {
       case "--memt": cli.memt = resolve(value()); break;
       case "--seeds": cli.seeds = value(); break;
+      case "--world": cli.world = value(); worldConfigFor(cli.world); break;
       case "--json": cli.json = value(); break;
       case "--params": cli.params = value(); break;
       case "--baseline": cli.baseline = value(); break;
@@ -983,6 +1192,12 @@ function parseCli(argv: readonly string[]): Cli {
         break;
       }
       case "--climb": cli.climb = true; break;
+      case "--sensitivity": {
+        const v = Number(value());
+        if (!(v > 0 && v < 1)) throw new Error("--sensitivity needs a fraction in (0, 1)");
+        cli.sensitivity = v;
+        break;
+      }
       case "--budget": cli.budget = int(); break;
       case "--restarts": cli.restarts = int(); break;
       case "--climb-seed": cli.climbSeed = int(); break;
@@ -991,6 +1206,14 @@ function parseCli(argv: readonly string[]): Cli {
       case "--jobs": cli.jobs = Math.max(1, int()); break;
       case "--keys": cli.keys = value().split(",").map((k) => k.trim()).filter((k) => k.length > 0); break;
       case "--quiet": cli.quiet = true; break;
+      case "--start": cli.start = value(); break;
+      case "--parallel": cli.parallel = Math.max(1, int()); break;
+      case "--latency-guard": {
+        const v = value();
+        if (v !== "on" && v !== "off") throw new Error(`bad --latency-guard ${v}`);
+        cli.latencyGuard = v === "on";
+        break;
+      }
       case "--help": case "-h": process.stdout.write(`${USAGE}\n`); process.exit(0);
       default: throw new Error(`unknown argument ${arg}\n${USAGE}`);
     }
@@ -1032,6 +1255,28 @@ async function main(): Promise<void> {
         queryMode: cli.queryMode,
         jobs: cli.jobs ?? 5,
         keys: cli.keys,
+        latencyGuard: cli.latencyGuard,
+        start: cli.start === null ? null : readJson<Record<string, unknown>>(cli.start),
+        parallel: cli.parallel,
+      },
+      log,
+    );
+    return;
+  }
+
+  if (cli.sensitivity !== null) {
+    if (cli.baseline === null) throw new Error("--sensitivity needs --baseline <tune baseline report>");
+    await sensitivity(
+      loaded,
+      {
+        center: cli.params === null ? {} : readJson<Record<string, unknown>>(cli.params),
+        perturb: cli.sensitivity,
+        baselineTune: readJson<Report>(cli.baseline),
+        queryMode: cli.queryMode,
+        jobs: cli.jobs ?? 5,
+        parallel: cli.parallel,
+        keys: cli.keys,
+        outPath: cli.out,
       },
       log,
     );
@@ -1055,7 +1300,7 @@ async function main(): Promise<void> {
     loaded,
     seeds,
     name,
-    { useSignal, queryMode: cli.queryMode, engramParams, paramsSource: cli.params, jobs: cli.jobs ?? 1 },
+    { world: cli.world, useSignal, queryMode: cli.queryMode, engramParams, paramsSource: cli.params, jobs: cli.jobs ?? 1 },
     log,
   );
   if (cli.baseline !== null) {

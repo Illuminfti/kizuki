@@ -8,6 +8,7 @@ import {
   ExperienceBank,
   createMemtEngine,
   fuseHybridRecall,
+  hourEpoch,
   openMemtRegistryDb,
   type MemtEngine,
   type RecordExperienceInput,
@@ -50,11 +51,23 @@ function changes(db: Database): number {
   return count(db, "SELECT total_changes() AS n");
 }
 
-/** A standing engram whose standing is re-set each day: a write that marks the day lived without fading anything. */
-function clockOf(bank: ExperienceBank): (from: number, to: number) => void {
-  const id = engram(bank, { domain: "clock", scope_key: "clock", condition: "lived clock tick" });
+/**
+ * Lives every hour of the given days in every scope that holds an engram,
+ * through a write that changes nothing else: re-setting one engram's own
+ * standing per scope. Engrams age on their own scope's clock.
+ */
+function clockOf(bank: ExperienceBank, db: Database): (from: number, to: number) => void {
   return (from, to) => {
-    for (let day = from; day <= to; day += 1) bank.setStanding(id, true, at(day, 1));
+    const perScope = db
+      .query<{ id: string; standing: number }, []>(
+        "SELECT min(id) AS id, standing FROM experiences GROUP BY scope_key",
+      )
+      .all();
+    for (let day = from; day <= to; day += 1) {
+      for (let hour = 0; hour < 24; hour += 1) {
+        for (const { id, standing } of perScope) bank.setStanding(id, standing === 1, at(day, hour));
+      }
+    }
   };
 }
 
@@ -221,7 +234,7 @@ describe("consolidation", () => {
     const bank = new ExperienceBank({ db });
     try {
       const many = similar(bank, 7);
-      const lived = count(db, "SELECT count(*) AS n FROM engram_lived_days");
+      const lived = count(db, "SELECT count(*) AS n FROM engram_lived_hours");
 
       const one = bank.consolidate({ now: at(30), maxEngrams: 1 });
       expect(one).toMatchObject({ examined: 1, linksFormed: 5 });
@@ -242,9 +255,13 @@ describe("consolidation", () => {
       expect(again.linksFormed).toBe(0);
       expect(count(db, "SELECT count(*) AS n FROM engram_links")).toBe(links);
       expect(
-        count(db, "SELECT count(*) AS n FROM engram_links WHERE formed_by = 'consolidate' AND relation = 'co_activated' AND weight = 0.3"),
+        count(
+          db,
+          `SELECT count(*) AS n FROM engram_links WHERE formed_by = 'consolidate' AND relation = 'co_activated'
+             AND weight = ${DEFAULT_ENGRAM_PARAMS.newLinkWeight}`,
+        ),
       ).toBe(links);
-      expect(count(db, "SELECT count(*) AS n FROM engram_lived_days")).toBe(lived);
+      expect(count(db, "SELECT count(*) AS n FROM engram_lived_hours")).toBe(lived);
       expect(bank.getTrace(many[0]!, at(30))!.linkCount).toBe(6);
       expect(() => bank.consolidate({ maxEngrams: 0 })).toThrow();
     } finally {
@@ -333,7 +350,7 @@ interface FaintWorld {
 function faintWorld(): FaintWorld {
   const db = openMemtRegistryDb(":memory:");
   const bank = new ExperienceBank({ db });
-  const tick = clockOf(bank);
+  const tick = clockOf(bank, db);
   const observed = [0, 2, 4].map((day, i) =>
     engram(bank, { scope_key: `o${i}`, condition: `observed fading ${i}`, citations: [`event:src-o${i}`] }, day),
   );
@@ -403,9 +420,9 @@ describe("questions", () => {
       }
       expect(w.bank.surfaceQuestion({ questionId: q!.id, sensitivityCeiling: "work" })).toBeNull();
       expect(w.bank.openQuestions({ sensitivityCeiling: "work", limit: 20 }).map((x) => x.id)).not.toContain(q!.id);
-      const lived = count(w.db, "SELECT count(*) AS n FROM engram_lived_days");
+      const lived = count(w.db, "SELECT count(*) AS n FROM engram_lived_hours");
       expect(w.bank.consolidate({ now: at(30) }).questionsRetired).toBe(1);
-      expect(count(w.db, "SELECT count(*) AS n FROM engram_lived_days")).toBe(lived);
+      expect(count(w.db, "SELECT count(*) AS n FROM engram_lived_hours")).toBe(lived);
       expect(w.db.query<{ status: string }, [string]>("SELECT status FROM engram_questions WHERE id = ?").get(q!.id)!.status)
         .toBe("retired");
       expect(w.bank.consolidate({ now: at(30) }).questionsRetired).toBe(0);
@@ -429,7 +446,9 @@ describe("questions", () => {
       expect(() => w.bank.answerQuestion({ ...base, questionId: "eq_missing", answer: "long enough lesson" })).toThrow(
         "unknown engram question",
       );
-      expect(count(w.db, "SELECT count(*) AS n FROM engram_lived_days WHERE day = '2026-02-10'")).toBe(0);
+      const answerHour = hourEpoch(at(40).getTime());
+      const livedAt40 = () => count(w.db, `SELECT count(*) AS n FROM engram_lived_hours WHERE hour = ${answerHour}`);
+      expect(livedAt40()).toBe(0);
 
       const source = w.bank.getExperience(q.experienceId)!;
       const result = w.bank.answerQuestion({
@@ -451,7 +470,7 @@ describe("questions", () => {
       expect(w.bank.linksOf(source.id, 5)).toEqual([
         expect.objectContaining({ sourceId: source.id, targetId: lesson.id, relation: "distilled_into", weight: 0.9 }),
       ]);
-      expect(count(w.db, "SELECT count(*) AS n FROM engram_lived_days WHERE day = '2026-02-10'")).toBe(1);
+      expect(livedAt40()).toBe(1);
       expect(() => w.bank.answerQuestion({ ...base, answer: "a second lesson answer" })).toThrow("engram question is answered");
 
       w.tick(41, 80);

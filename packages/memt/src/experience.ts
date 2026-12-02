@@ -15,16 +15,16 @@ import {
 } from "./db";
 import type { MemtSensitivity } from "./db";
 import {
-  EMPTY_LIVED_CLOCK,
-  createLivedClock,
+  hourEpoch,
   initialTrace,
   livedHoursAt,
+  livedHoursBetween,
   projectTrace,
   reinforceTrace,
   replayTrace,
   resolveEngramParams,
-  traceFactor,
-  utcDay,
+  tieBreak,
+  useSignal,
 } from "./engram";
 import type { EngramParams, EngramTrace, LivedClock, TraceState } from "./engram";
 import { renderEngramBriefing } from "./briefing";
@@ -330,6 +330,7 @@ interface ScopeCandidateRow {
 }
 
 interface EngramFactsRow {
+  scope_key: string;
   created_at: string;
   standing: number;
   is_lesson: number;
@@ -338,6 +339,7 @@ interface EngramFactsRow {
   trace_accessibility: number | null;
   trace_as_of: number | null;
   trace_use_count: number | null;
+  trace_spaced_uses: number | null;
   trace_last_used_at: string | null;
   link_count: number;
 }
@@ -346,6 +348,8 @@ type ExperienceHitRow = ExperienceMetaRow & EngramFactsRow;
 
 /** What the trace projection needs about one engram, independent of the clock. */
 interface EngramFacts {
+  /** Whose lived clock the engram ages on. */
+  readonly scopeKey: string;
   readonly createdAtMs: number;
   readonly standing: boolean;
   readonly isLesson: boolean;
@@ -395,16 +399,31 @@ const EXPERIENCE_META_COLS = `e.id, e.domain, e.scope_key, e.sensitivity, e.cond
   (e.embedding IS NOT NULL AND length(e.embedding) > 0) AS has_embedding,
   e.created_at, e.updated_at`;
 
+const sensitivityRankSql = (column: string): string =>
+  `CASE ${column} ${Object.entries(MEMT_SENSITIVITY_ORDER)
+    .map(([name, rank]) => `WHEN '${name}' THEN ${rank}`)
+    .join(" ")} ELSE ${MEMT_SENSITIVITY_ORDER.private} END`;
+
+/**
+ * Links counted for an engram, in one direction: only those whose other end
+ * is no more sensitive than the engram itself, so whoever may see the engram
+ * may see everything counted, and never `contradicts`, which is no support.
+ */
+const countedLinksSql = (near: "source_id" | "target_id", far: "source_id" | "target_id"): string =>
+  `(SELECT count(*) FROM engram_links l JOIN experiences o ON o.id = l.${far}
+     WHERE l.${near} = e.id AND l.relation != 'contradicts'
+       AND ${sensitivityRankSql("o.sensitivity")} <= ${sensitivityRankSql("e.sensitivity")})`;
+
 const ENGRAM_FACT_COLS = `e.standing AS standing, e.is_lesson AS is_lesson,
   t.strength AS trace_strength, t.stability AS trace_stability,
   t.accessibility AS trace_accessibility, t.as_of_lived_hours AS trace_as_of,
-  t.use_count AS trace_use_count, t.last_used_at AS trace_last_used_at,
-  (SELECT count(*) FROM engram_links l WHERE l.source_id = e.id)
-    + (SELECT count(*) FROM engram_links l WHERE l.target_id = e.id) AS link_count`;
+  t.use_count AS trace_use_count, t.spaced_uses AS trace_spaced_uses,
+  t.last_used_at AS trace_last_used_at,
+  ${countedLinksSql("source_id", "target_id")} + ${countedLinksSql("target_id", "source_id")} AS link_count`;
 const ENGRAM_FACT_JOIN = "LEFT JOIN engram_trace t ON t.experience_id = e.id";
 const LEGACY_FACT_COLS = `0 AS standing, 0 AS is_lesson, NULL AS trace_strength, NULL AS trace_stability,
   NULL AS trace_accessibility, NULL AS trace_as_of, NULL AS trace_use_count,
-  NULL AS trace_last_used_at, 0 AS link_count`;
+  NULL AS trace_spaced_uses, NULL AS trace_last_used_at, 0 AS link_count`;
 
 const MAX_USE_IDS_PER_CALL = 100;
 const MAX_SESSION_KEY_LENGTH = 200;
@@ -466,6 +485,8 @@ const FTS_STOPWORDS = new Set([
 ]);
 
 const MAX_DEDUP_SCOPES = 4096;
+/** Scopes whose lived clocks the read path remembers at once; past this the memo starts over. */
+const MAX_CACHED_SCOPE_CLOCKS = 1024;
 const MAX_DEDUP_ENTRIES_PER_SCOPE = 100;
 const MAX_CACHED_FTS_STATEMENTS = 64;
 
@@ -1051,24 +1072,39 @@ function fusedRelevance(
   return relevance;
 }
 
-/** The one per-hit score: relevance weighted by confidence, outcome and the bounded engram trace. */
-function scoreHit(
-  relevance: number,
-  confidence: number,
-  outcome: string,
-  trace: EngramTrace,
-  params: EngramParams,
-): number {
-  return (
-    relevance *
-    (params.confidenceFloor + (1 - params.confidenceFloor) * confidence) *
-    outcomeWeight(outcome, params) *
-    traceFactor(trace.accessibility, trace.strength, params)
+interface ScoreInput {
+  readonly relevance: number;
+  readonly confidence: number;
+  readonly outcome: string;
+  readonly trace: EngramTrace;
+}
+
+/**
+ * The one scoring implementation, applied to a query's whole candidate list:
+ * fused relevance, tie-broken by use among the candidates within the margin
+ * of the best relevance, then weighted by confidence and outcome.
+ *
+ * The margin is judged on fused relevance before the confidence and outcome
+ * weights. Those weights are priors about the engram, not about how well it
+ * matches this query, and their spread (up to 1.2x from outcome alone) is
+ * wider than the reciprocal-rank gap between neighbouring matches (about 1.6%
+ * per rank at k = 60), so a margin taken after them would let the priors
+ * decide which engrams count as tied.
+ */
+function scoreCandidates(candidates: readonly ScoreInput[], params: EngramParams): number[] {
+  let best = 0;
+  for (const c of candidates) if (c.relevance > best) best = c.relevance;
+  return candidates.map(
+    (c) =>
+      tieBreak(c.relevance, best, useSignal(c.trace, params), params) *
+      (params.confidenceFloor + (1 - params.confidenceFloor) * c.confidence) *
+      outcomeWeight(c.outcome, params),
   );
 }
 
 function factsFromRow(row: EngramFactsRow): EngramFacts {
   return {
+    scopeKey: row.scope_key,
     createdAtMs: Date.parse(row.created_at),
     standing: row.standing === 1,
     isLesson: row.is_lesson === 1,
@@ -1082,21 +1118,23 @@ function factsFromRow(row: EngramFactsRow): EngramFacts {
             accessibility: row.trace_accessibility ?? 0,
             asOfLivedHours: row.trace_as_of ?? 0,
             useCount: row.trace_use_count ?? 0,
+            spacedUses: row.trace_spaced_uses ?? 0,
             lastUsedAt: row.trace_last_used_at,
           },
   };
 }
 
+/** `clock` must be the lived clock of the engram's own scope. */
 function projectFacts(
   facts: EngramFacts,
   clock: LivedClock,
-  nowLivedHours: number,
+  nowMs: number,
   params: EngramParams,
 ): EngramTrace {
   return projectTrace({
     trace: facts.trace,
     createdLivedHours: livedHoursAt(clock, facts.createdAtMs),
-    nowLivedHours,
+    nowLivedHours: livedHoursAt(clock, nowMs),
     linkCount: facts.linkCount,
     standing: facts.standing,
     isLesson: facts.isLesson,
@@ -1129,6 +1167,18 @@ function isEngramLinkRelation(value: unknown): value is EngramLinkRelation {
     typeof value === "string" &&
     (ENGRAM_LINK_RELATIONS as readonly string[]).includes(value)
   );
+}
+
+/** A bank-owned lived clock; only `markLivedHour` appends to it. */
+interface ScopeClock extends LivedClock {
+  readonly hours: number[];
+}
+
+interface UseReplayRow {
+  experience_id: string;
+  used_at: string;
+  created_at: string;
+  scope_key: string;
 }
 
 interface LinkRow {
@@ -1313,7 +1363,7 @@ export class ExperienceBank {
   private readonly stmtLoadVectors: Statement<VectorCacheRow, []>;
   private readonly stmtCheckSourcesTable: Statement<{ ok: number }, []>;
   private readonly stmtFactsById: Statement<EngramFactsRow, [string]>;
-  private readonly stmtLivedDays: Statement<{ day: string }, []> | null;
+  private readonly stmtLivedHoursOf: Statement<{ hour: number }, [string]> | null;
   private readonly engramSchema: boolean;
   private readonly factCols: string;
   private readonly factJoin: string;
@@ -1335,7 +1385,8 @@ export class ExperienceBank {
   private stmtDeleteExp: Statement<unknown, [string]> | null = null;
   private stmtUpdateOutcome: Statement<unknown, SQLQueryBindings[]> | null = null;
   private stmtMarkInternalized: Statement<unknown, [string, string, string]> | null = null;
-  private stmtMarkLivedDay: Statement<unknown, [string]> | null = null;
+  private stmtMarkLivedHour: Statement<unknown, [string, number]> | null = null;
+  private stmtLatestLivedHour: Statement<{ hour: number }, [string]> | null = null;
   private stmtInsertUse: Statement<unknown, [string, string, string]> | null = null;
   private stmtUsesOf: Statement<{ used_at: string }, [string]> | null = null;
   private stmtUpsertTrace: Statement<unknown, SQLQueryBindings[]> | null = null;
@@ -1390,7 +1441,8 @@ export class ExperienceBank {
   private vectorCacheDataVersion = -1;
   private readonly vectorBuckets = new Map<number, VectorBucket>();
   private readonly vectorDimById = new Map<string, number>();
-  private livedClockCache: { readonly dataVersion: number; readonly clock: LivedClock } | null = null;
+  /** Read-path lived clocks by scope, valid while no other connection has committed; this bank's own marks append in place. */
+  private livedClockCache: { readonly dataVersion: number; readonly byScope: Map<string, ScopeClock> } | null = null;
 
   // Per-(domain, scope_key) dedup cache synced with PRAGMA data_version
   private dedupCacheDataVersion = -1;
@@ -1446,35 +1498,116 @@ export class ExperienceBank {
       "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='experience_sources' LIMIT 1",
     );
     this.stmtFactsById = this.db.query<EngramFactsRow, [string]>(
-      `SELECT e.created_at, ${this.factCols} FROM experiences e ${this.factJoin} WHERE e.id = ?`,
+      `SELECT e.scope_key, e.created_at, ${this.factCols} FROM experiences e ${this.factJoin} WHERE e.id = ?`,
     );
-    this.stmtLivedDays = this.engramSchema
-      ? this.db.query<{ day: string }, []>("SELECT day FROM engram_lived_days ORDER BY day")
+    this.stmtLivedHoursOf = this.engramSchema
+      ? this.db.query<{ hour: number }, [string]>(
+          "SELECT hour FROM engram_lived_hours WHERE scope_key = ? ORDER BY hour",
+        )
       : null;
   }
 
-  private loadLivedClock(): LivedClock {
-    return this.stmtLivedDays === null
-      ? EMPTY_LIVED_CLOCK
-      : createLivedClock(this.stmtLivedDays.all().map((row) => row.day));
+  /** Uncached; the write path reads its own uncommitted marks through this. Rows come sorted and unique by key. */
+  private loadScopeClock(scopeKey: string): ScopeClock {
+    return { hours: this.stmtLivedHoursOf === null ? [] : this.stmtLivedHoursOf.all(scopeKey).map((row) => row.hour) };
   }
 
-  /** Read-path clock, reloaded when another connection commits or this one marks a new day. */
-  private livedClock(): LivedClock {
+  /**
+   * Read-path clocks: checks once that no other connection has committed and
+   * returns a lookup that loads each scope's clock on first use.
+   */
+  private livedClocks(): (scopeKey: string) => LivedClock {
     const dataVersion = this.readDataVersion();
-    if (this.livedClockCache?.dataVersion === dataVersion) {
-      return this.livedClockCache.clock;
+    if (this.livedClockCache?.dataVersion !== dataVersion) {
+      this.livedClockCache = { dataVersion, byScope: new Map() };
     }
-    const clock = this.loadLivedClock();
-    this.livedClockCache = { dataVersion, clock };
-    return clock;
+    const byScope = this.livedClockCache.byScope;
+    return (scopeKey) => {
+      let clock = byScope.get(scopeKey);
+      if (clock === undefined) {
+        clock = this.loadScopeClock(scopeKey);
+        if (byScope.size >= MAX_CACHED_SCOPE_CLOCKS) byScope.clear();
+        byScope.set(scopeKey, clock);
+      }
+      return clock;
+    };
   }
 
-  /** Must run inside the write transaction it belongs to. */
-  private markLivedDay(iso: string): void {
-    if (this.stmtMarkLivedDay!.run(utcDay(timestampMs(iso))).changes > 0) {
-      this.livedClockCache = null;
+  /**
+   * The one way this bank opens a write transaction. A rollback also drops the
+   * read-path clocks, which `markLivedHour` advances before the commit.
+   */
+  private writeTransaction<A extends unknown[], T>(fn: (...args: A) => T): (...args: A) => T {
+    const tx = this.db.transaction(fn);
+    return (...args: A): T => {
+      try {
+        return tx(...args);
+      } catch (error) {
+        this.livedClockCache = null;
+        throw error;
+      }
+    };
+  }
+
+  /**
+   * Marks the hour of `iso` lived for `scopeKey`. Must run inside a
+   * `writeTransaction`. A new latest hour extends the cached clock in place.
+   * A backdated hour, earlier than the scope's latest, shifts every later
+   * lived-hour coordinate of the scope, so the scope's cached traces are
+   * rebuilt from the use log in the same transaction.
+   */
+  private markLivedHour(scopeKey: string, iso: string): void {
+    const hour = hourEpoch(timestampMs(iso));
+    const latest = this.stmtLatestLivedHour!.get(scopeKey)?.hour ?? null;
+    if (this.stmtMarkLivedHour!.run(scopeKey, hour).changes === 0) return;
+    const cached = this.livedClockCache?.byScope.get(scopeKey);
+    if (cached !== undefined && (latest === null || hour > latest)) cached.hours.push(hour);
+    else this.livedClockCache?.byScope.delete(scopeKey);
+    if (latest !== null && hour < latest) {
+      this.replayUsesInTx(
+        this.db
+          .query<UseReplayRow, [string]>(
+            `SELECT u.experience_id, u.used_at, e.created_at, e.scope_key
+             FROM engram_uses u JOIN experiences e ON e.id = u.experience_id
+             WHERE e.scope_key = ?
+             ORDER BY u.experience_id, u.used_at`,
+          )
+          .iterate(scopeKey),
+        this.engramParams,
+      );
+      this.invalidateVectorCache();
     }
+  }
+
+  /** Rewrites the cached trace of every engram in `rows` (grouped by engram) from its use log. */
+  private replayUsesInTx(rows: Iterable<UseReplayRow>, params: EngramParams): number {
+    const clocks = new Map<string, LivedClock>();
+    const clockOf = (scopeKey: string): LivedClock => {
+      let clock = clocks.get(scopeKey);
+      if (clock === undefined) clocks.set(scopeKey, (clock = this.loadScopeClock(scopeKey)));
+      return clock;
+    };
+    let count = 0;
+    let current: UseReplayRow | null = null;
+    let uses: string[] = [];
+    const flush = (): void => {
+      if (current === null) return;
+      this.writeTrace(
+        current.experience_id,
+        replayTrace({ createdAt: current.created_at, uses, clock: clockOf(current.scope_key), params }),
+      );
+      count += 1;
+    };
+    for (const row of rows) {
+      if (row.experience_id !== current?.experience_id) {
+        flush();
+        current = row;
+        uses = [];
+      }
+      uses.push(row.used_at);
+    }
+    flush();
+    return count;
   }
 
   private readDataVersion(): number {
@@ -1527,8 +1660,11 @@ export class ExperienceBank {
     this.stmtMarkInternalized = this.db.query(
       "UPDATE experiences SET internalized_in_snapshot = ?, updated_at = ? WHERE id = ?",
     );
-    this.stmtMarkLivedDay = this.db.query(
-      "INSERT OR IGNORE INTO engram_lived_days (day) VALUES (?)",
+    this.stmtMarkLivedHour = this.db.query(
+      "INSERT OR IGNORE INTO engram_lived_hours (scope_key, hour) VALUES (?, ?)",
+    );
+    this.stmtLatestLivedHour = this.db.query(
+      "SELECT hour FROM engram_lived_hours WHERE scope_key = ? ORDER BY hour DESC LIMIT 1",
     );
     this.stmtInsertUse = this.db.query(
       "INSERT OR IGNORE INTO engram_uses (experience_id, session_key, used_at) VALUES (?, ?, ?)",
@@ -1539,14 +1675,15 @@ export class ExperienceBank {
     this.stmtUpsertTrace = this.db.query(
       `INSERT INTO engram_trace (
          experience_id, strength, stability, accessibility,
-         as_of_lived_hours, use_count, last_used_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         as_of_lived_hours, use_count, spaced_uses, last_used_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (experience_id) DO UPDATE SET
          strength = excluded.strength,
          stability = excluded.stability,
          accessibility = excluded.accessibility,
          as_of_lived_hours = excluded.as_of_lived_hours,
          use_count = excluded.use_count,
+         spaced_uses = excluded.spaced_uses,
          last_used_at = excluded.last_used_at`,
     );
     this.stmtIncrementUseCount = this.db.query(
@@ -1600,7 +1737,7 @@ export class ExperienceBank {
       );
     }
 
-    this.txInsertExp = this.db.transaction(
+    this.txInsertExp = this.writeTransaction(
       (
         id: string,
         domain: string,
@@ -1643,11 +1780,11 @@ export class ExperienceBank {
           verification,
         );
         this.indexExperienceSources(id, citations);
-        this.markLivedDay(now);
+        this.markLivedHour(scopeKey, now);
       },
     );
 
-    this.txUpdateExp = this.db.transaction(
+    this.txUpdateExp = this.writeTransaction(
       (
         dupId: string,
         dupDomain: string,
@@ -1685,7 +1822,7 @@ export class ExperienceBank {
           mergedVerification,
         );
         this.indexExperienceSources(dupId, newCitations);
-        this.markLivedDay(now);
+        this.markLivedHour(dupScope, now);
       },
     );
   }
@@ -2186,6 +2323,10 @@ export class ExperienceBank {
         now,
         mergedUnit,
       );
+      if (this.engramSchema && mergedSensitivity !== duplicateRow.sensitivity) {
+        // Link counts depend on the sensitivity of both ends.
+        this.syncEngramFacts([dupId, ...this.stmtNeighbours!.all(dupId, dupId).map((row) => row.id)]);
+      }
 
       const updated: ExperienceRecord = Object.freeze({
         id: dupId,
@@ -2293,10 +2434,10 @@ export class ExperienceBank {
     const rrfK = input.rrfK ?? 60;
     const now = input.now ?? new Date();
     const params = resolveEngramParams(input.engramParams, this.engramParams);
-    const clock = this.livedClock();
-    const nowLivedHours = livedHoursAt(clock, now.getTime());
+    const clockOf = this.livedClocks();
+    const nowMs = now.getTime();
     const traceOf = (facts: EngramFacts): EngramTrace =>
-      projectFacts(facts, clock, nowLivedHours, params);
+      projectFacts(facts, clockOf(facts.scopeKey), nowMs, params);
     const ceilingRank = MEMT_SENSITIVITY_ORDER[input.sensitivityCeiling];
     const allowedSens = allowedSensitivitiesForCeiling(input.sensitivityCeiling);
     const allowedOutcomes = input.outcomes ?? DEFAULT_SEARCH_OUTCOMES;
@@ -2511,39 +2652,33 @@ export class ExperienceBank {
 
           // Pure-vector fast path: score + MMR 100% in memory, then hydrate ONLY final `limit` rows!
           if (terms.length === 0) {
-            const scoredPure: {
+            const pureCandidates: (ScoreInput & {
               id: string;
               bucketIdx: number;
-              score: number;
               vectorRank: number;
               cos: number;
               updatedAtMs: number;
-              trace: EngramTrace;
-            }[] = [];
+            })[] = [];
             for (let i = 0; i < topIds.length; i += 1) {
               const id = topIds[i]!;
               const bIdx = bucket.indexById.get(id);
               if (bIdx === undefined) continue;
               const cos = topSims[i]!;
               const vRank = i + 1;
-              const trace = traceOf(bucket.facts[bIdx]!);
-              const score = scoreHit(
-                fusedRelevance(null, 0, vRank, cos, rrfK),
-                bucket.confidences[bIdx]!,
-                outcomeFromBit(bucket.outcomeBits[bIdx]!),
-                trace,
-                params,
-              );
-              scoredPure.push({
+              pureCandidates.push({
                 id,
                 bucketIdx: bIdx,
-                score,
+                relevance: fusedRelevance(null, 0, vRank, cos, rrfK),
+                confidence: bucket.confidences[bIdx]!,
+                outcome: outcomeFromBit(bucket.outcomeBits[bIdx]!),
+                trace: traceOf(bucket.facts[bIdx]!),
                 vectorRank: vRank,
                 cos,
                 updatedAtMs: bucket.updatedAtMs[bIdx]!,
-                trace,
               });
             }
+            const pureScores = scoreCandidates(pureCandidates, params);
+            const scoredPure = pureCandidates.map((c, i) => ({ ...c, score: pureScores[i]! }));
             scoredPure.sort((a, b) => {
               if (b.score !== a.score) return b.score - a.score;
               return b.updatedAtMs - a.updatedAtMs;
@@ -2669,18 +2804,23 @@ export class ExperienceBank {
            ORDER BY m.c DESC, m.u DESC, m.t DESC`,
         )
         .all(...baseParams, limit);
-      return fallbackRows
-        .map((row, index) => {
-          const trace = traceOf(factsFromRow(row));
-          return {
-            experience: metaRowToExperience(row),
-            score: scoreHit(1 / (rrfK + index + 1), row.confidence, row.outcome, trace, params),
-            bm25Rank: null,
-            vectorRank: null,
-            cosineSimilarity: null,
-            trace,
-          };
-        })
+      const fallback = fallbackRows.map((row, index) => ({
+        row,
+        relevance: 1 / (rrfK + index + 1),
+        confidence: row.confidence,
+        outcome: row.outcome,
+        trace: traceOf(factsFromRow(row)),
+      }));
+      const fallbackScores = scoreCandidates(fallback, params);
+      return fallback
+        .map((c, i) => ({
+          experience: metaRowToExperience(c.row),
+          score: fallbackScores[i]!,
+          bm25Rank: null,
+          vectorRank: null,
+          cosineSimilarity: null,
+          trace: c.trace,
+        }))
         .sort((a, b) => b.score - a.score);
     }
 
@@ -2693,7 +2833,7 @@ export class ExperienceBank {
       readonly trace: EngramTrace;
     }
 
-    const scoredHits: ScoredMetaHit[] = [];
+    const candidates: (ScoreInput & Omit<ScoredMetaHit, "score">)[] = [];
     for (const [id, row] of rowById.entries()) {
       if (
         !isMemtSensitivity(row.sensitivity) ||
@@ -2705,22 +2845,26 @@ export class ExperienceBank {
       const vectorRank = vectorRankById.get(id) ?? null;
       const cos = cosineById.get(id) ?? null;
       const coverage = lexicalCoverageById.get(id) ?? 0;
-      const trace = traceOf(factsFromRow(row));
-      scoredHits.push({
+      candidates.push({
         row,
-        score: scoreHit(
-          fusedRelevance(bm25Rank, coverage, vectorRank, cos, rrfK),
-          row.confidence,
-          row.outcome,
-          trace,
-          params,
-        ),
+        relevance: fusedRelevance(bm25Rank, coverage, vectorRank, cos, rrfK),
+        confidence: row.confidence,
+        outcome: row.outcome,
+        trace: traceOf(factsFromRow(row)),
         bm25Rank,
         vectorRank,
         cosineSimilarity: cos,
-        trace,
       });
     }
+    const candidateScores = scoreCandidates(candidates, params);
+    const scoredHits: ScoredMetaHit[] = candidates.map((c, i) => ({
+      row: c.row,
+      score: candidateScores[i]!,
+      bm25Rank: c.bm25Rank,
+      vectorRank: c.vectorRank,
+      cosineSimilarity: c.cosineSimilarity,
+      trace: c.trace,
+    }));
 
     scoredHits.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
@@ -2883,7 +3027,7 @@ export class ExperienceBank {
         ? normalizeSessionKey(options.sessionKey ?? `verify:${usedAt.slice(0, 10)}`)
         : null;
 
-    const reinforced = this.db.transaction((): boolean => {
+    const reinforced = this.writeTransaction((): boolean => {
       this.stmtUpdateOutcome!.run(
         outcome,
         nextConfidence,
@@ -2904,10 +3048,10 @@ export class ExperienceBank {
       if (options.addCitations !== undefined && options.addCitations.length > 0) {
         this.indexExperienceSources(id, options.addCitations);
       }
-      this.markLivedDay(now);
+      this.markLivedHour(existing.scope_key, now);
       return (
         sessionKey !== null &&
-        this.reinforceInTx(id, existing.created_at, sessionKey, usedAt, this.loadLivedClock())
+        this.reinforceInTx(id, existing.created_at, sessionKey, usedAt, this.loadScopeClock(existing.scope_key))
       );
     })();
     const nextUseCount = existing.use_count + (reinforced ? 1 : 0);
@@ -2982,7 +3126,7 @@ export class ExperienceBank {
     const facts = this.stmtFactsById.get(id);
     const cached = facts === null ? null : factsFromRow(facts).trace;
     const next =
-      cached !== null && usedAt < cached.lastUsedAt!
+      cached?.lastUsedAt != null && Date.parse(usedAt) < Date.parse(cached.lastUsedAt)
         ? replayTrace({
             createdAt,
             uses: this.stmtUsesOf!.all(id).map((row) => row.used_at),
@@ -3008,6 +3152,7 @@ export class ExperienceBank {
       trace.accessibility,
       trace.asOfLivedHours,
       trace.useCount,
+      trace.spacedUses,
       trace.lastUsedAt,
     );
   }
@@ -3057,7 +3202,7 @@ export class ExperienceBank {
     }
     const usedAt = requireValidDate(input.now ?? new Date()).toISOString();
     this.ensureWriteStatements();
-    const result = this.db.transaction(() => this.recordUseInTx(ids, sessionKey, usedAt, ceiling))();
+    const result = this.writeTransaction(() => this.recordUseInTx(ids, sessionKey, usedAt, ceiling))();
     this.syncEngramFacts([...result.reinforced, ...result.alreadyThisSession]);
     return result;
   }
@@ -3077,7 +3222,7 @@ export class ExperienceBank {
     const alreadyThisSession: string[] = [];
     const unknown: string[] = [];
     const present: string[] = [];
-    const createdAtById = new Map<string, string>();
+    const rowById = new Map<string, ExperienceMetaRow>();
     for (const id of ids) {
       const row = this.stmtGetByIdMeta.get(id);
       if (
@@ -3088,16 +3233,18 @@ export class ExperienceBank {
         unknown.push(id);
         continue;
       }
-      createdAtById.set(id, row.created_at);
+      rowById.set(id, row);
       present.push(id);
     }
     let linksFormed = 0;
     if (present.length > 0) {
-      this.markLivedDay(usedAt);
-      const clock = this.loadLivedClock();
+      const scopes = new Set(present.map((id) => rowById.get(id)!.scope_key));
+      for (const scopeKey of scopes) this.markLivedHour(scopeKey, usedAt);
+      const clocks = new Map([...scopes].map((scopeKey) => [scopeKey, this.loadScopeClock(scopeKey)]));
       const fresh = new Set<string>();
       for (const id of present) {
-        if (this.reinforceInTx(id, createdAtById.get(id)!, sessionKey, usedAt, clock)) {
+        const row = rowById.get(id)!;
+        if (this.reinforceInTx(id, row.created_at, sessionKey, usedAt, clocks.get(row.scope_key)!)) {
           fresh.add(id);
           reinforced.push(id);
         } else {
@@ -3132,11 +3279,10 @@ export class ExperienceBank {
   getTrace(id: string, now: Date = new Date()): EngramTrace | null {
     const row = this.stmtFactsById.get(id);
     if (row === null) return null;
-    const clock = this.livedClock();
     return projectFacts(
       factsFromRow(row),
-      clock,
-      livedHoursAt(clock, requireValidDate(now).getTime()),
+      this.livedClocks()(row.scope_key),
+      requireValidDate(now).getTime(),
       this.engramParams,
     );
   }
@@ -3145,9 +3291,11 @@ export class ExperienceBank {
   setStanding(id: string, standing: boolean, now: Date = new Date()): EngramTrace | null {
     const at = requireValidDate(now).toISOString();
     this.ensureWriteStatements();
-    const found = this.db.transaction((): boolean => {
-      if (this.stmtSetStanding!.run(standing ? 1 : 0, id).changes === 0) return false;
-      this.markLivedDay(at);
+    const found = this.writeTransaction((): boolean => {
+      const row = this.stmtGetByIdMeta.get(id);
+      if (row === null) return false;
+      this.stmtSetStanding!.run(standing ? 1 : 0, id);
+      this.markLivedHour(row.scope_key, at);
       return true;
     })();
     if (!found) return null;
@@ -3174,11 +3322,12 @@ export class ExperienceBank {
     }
     const at = requireValidDate(input.now ?? new Date()).toISOString();
     this.ensureWriteStatements();
-    const result = this.db.transaction((): AddLinkResult | null => {
-      if (this.stmtGetByIdMeta.get(sourceId) === null || this.stmtGetByIdMeta.get(targetId) === null) {
-        return null;
-      }
-      this.markLivedDay(at);
+    const result = this.writeTransaction((): AddLinkResult | null => {
+      const source = this.stmtGetByIdMeta.get(sourceId);
+      const target = this.stmtGetByIdMeta.get(targetId);
+      if (source === null || target === null) return null;
+      this.markLivedHour(source.scope_key, at);
+      this.markLivedHour(target.scope_key, at);
       return this.upsertLinkInTx(sourceId, targetId, input.relation, weight, at, input.formedBy);
     })();
     if (result !== null) this.syncEngramFacts([sourceId, targetId]);
@@ -3218,36 +3367,18 @@ export class ExperienceBank {
   ): { readonly rebuilt: number } {
     const params = resolveEngramParams(input.engramParams, this.engramParams);
     this.ensureWriteStatements();
-    const rebuilt = this.db.transaction((): number => {
-      const clock = this.loadLivedClock();
+    const rebuilt = this.writeTransaction((): number => {
       this.db.exec("DELETE FROM engram_trace");
-      let count = 0;
-      let currentId: string | null = null;
-      let createdAt = "";
-      let uses: string[] = [];
-      const flush = (): void => {
-        if (currentId === null) return;
-        this.writeTrace(currentId, replayTrace({ createdAt, uses, clock, params }));
-        count += 1;
-      };
-      const rows = this.db
-        .query<{ experience_id: string; used_at: string; created_at: string }, []>(
-          `SELECT u.experience_id, u.used_at, e.created_at
-           FROM engram_uses u JOIN experiences e ON e.id = u.experience_id
-           ORDER BY u.experience_id, u.used_at`,
-        )
-        .iterate();
-      for (const row of rows) {
-        if (row.experience_id !== currentId) {
-          flush();
-          currentId = row.experience_id;
-          createdAt = row.created_at;
-          uses = [];
-        }
-        uses.push(row.used_at);
-      }
-      flush();
-      return count;
+      return this.replayUsesInTx(
+        this.db
+          .query<UseReplayRow, []>(
+            `SELECT u.experience_id, u.used_at, e.created_at, e.scope_key
+             FROM engram_uses u JOIN experiences e ON e.id = u.experience_id
+             ORDER BY u.experience_id, u.used_at`,
+          )
+          .iterate(),
+        params,
+      );
     })();
     this.invalidateVectorCache();
     return { rebuilt };
@@ -3343,9 +3474,8 @@ export class ExperienceBank {
       .filter((n) => n.activation >= params.spreadMinActivation);
     if (kept.length === 0) return hits;
 
-    const now = requireValidDate(input.now ?? new Date());
-    const clock = this.livedClock();
-    const nowLivedHours = livedHoursAt(clock, now.getTime());
+    const nowMs = requireValidDate(input.now ?? new Date()).getTime();
+    const clockOf = this.livedClocks();
     const rows = new Map<string, ExperienceHitRow>();
     for (const row of this.fetchHitRowsByIds(kept.map((n) => n.id))) {
       if (isMemtSensitivity(row.sensitivity) && withinSensitivityCeiling(row.sensitivity, input.sensitivityCeiling)) {
@@ -3367,7 +3497,7 @@ export class ExperienceBank {
           bm25Rank: null,
           vectorRank: null,
           cosineSimilarity: null,
-          trace: projectFacts(factsFromRow(row), clock, nowLivedHours, params),
+          trace: projectFacts(factsFromRow(row), clockOf(row.scope_key), nowMs, params),
           via: "link",
           litBy: Object.freeze(litBy),
           activation: n.activation,
@@ -3411,7 +3541,7 @@ export class ExperienceBank {
     const sensIn = `IN (${allowed.map(() => "?").join(", ")})`;
     this.ensureWriteStatements();
 
-    const report = this.db.transaction((): ConsolidatePassReport => {
+    const report = this.writeTransaction((): ConsolidatePassReport => {
       const batch = this.db
         .query<ConsolidateRow, SQLQueryBindings[]>(
           `SELECT ${CONSOLIDATE_COLS} FROM experiences e
@@ -3479,8 +3609,12 @@ export class ExperienceBank {
         )
         .run(...allowed).changes;
 
-      const clock = this.loadLivedClock();
-      const nowLivedHours = livedHoursAt(clock, now.getTime());
+      const clocks = new Map<string, LivedClock>();
+      const clockOf = (scopeKey: string): LivedClock => {
+        let clock = clocks.get(scopeKey);
+        if (clock === undefined) clocks.set(scopeKey, (clock = this.loadScopeClock(scopeKey)));
+        return clock;
+      };
       const asked = new Set<string>();
       for (const chunk of chunked(batch.map((r) => r.id), 200)) {
         for (const q of this.db
@@ -3500,8 +3634,9 @@ export class ExperienceBank {
         const factsRow = this.stmtFactsById.get(row.id);
         if (factsRow === null) continue;
         const facts = factsFromRow(factsRow);
-        if (nowLivedHours - livedHoursAt(clock, facts.createdAtMs) < QUESTION_MIN_AGE_LIVED_HOURS) continue;
-        const trace = projectFacts(facts, clock, nowLivedHours, params);
+        const clock = clockOf(facts.scopeKey);
+        if (livedHoursBetween(clock, facts.createdAtMs, now.getTime()) < QUESTION_MIN_AGE_LIVED_HOURS) continue;
+        const trace = projectFacts(facts, clock, now.getTime(), params);
         if (trace.accessibility >= params.fadingBelow) continue;
         eligible.push({ id: row.id, kind, accessibility: trace.accessibility });
       }
@@ -3556,7 +3691,7 @@ export class ExperienceBank {
   /** Counts one showing of an open question to an agent; null when it is not open and visible under the ceiling. */
   surfaceQuestion(input: SurfaceQuestionInput): EngramQuestion | null {
     this.ensureWriteStatements();
-    return this.db.transaction((): EngramQuestion | null => {
+    return this.writeTransaction((): EngramQuestion | null => {
       if (this.questionWithin(input.questionId, input.sensitivityCeiling) === null) return null;
       if (this.stmtSurfaceQuestion!.run(input.questionId).changes === 0) return null;
       return this.questionWithin(input.questionId, input.sensitivityCeiling);
@@ -3578,12 +3713,12 @@ export class ExperienceBank {
     this.ensureWriteStatements();
 
     let changedText = false;
-    const result = this.db.transaction((): AnswerQuestionResult => {
+    const result = this.writeTransaction((): AnswerQuestionResult => {
       const question = this.questionWithin(input.questionId, input.sensitivityCeiling);
       if (question === null) throw new Error("unknown engram question");
       if (question.status !== "open") throw new Error(`engram question is ${question.status}`);
       const source = this.stmtGetByIdFull.get(question.experienceId)!;
-      this.markLivedDay(at);
+      this.markLivedHour(source.scope_key, at);
       const close = (status: EngramQuestionStatus, closedVerdict: EngramAnswerVerdict | null): void => {
         this.stmtCloseQuestion!.run(status, at, closedVerdict, question.id);
       };
@@ -3661,9 +3796,8 @@ export class ExperienceBank {
     if (!this.engramSchema) {
       return renderEngramBriefing({ standing: [], recent: [], lessons: [], question: null }, maxChars);
     }
-    const now = requireValidDate(input.now ?? new Date());
-    const clock = this.livedClock();
-    const nowLivedHours = livedHoursAt(clock, now.getTime());
+    const nowMs = requireValidDate(input.now ?? new Date()).getTime();
+    const clockOf = this.livedClocks();
     const allowed = allowedSensitivitiesForCeiling(input.sensitivityCeiling);
     const clauses = [
       `e.sensitivity IN (${allowed.map(() => "?").join(", ")})`,
@@ -3701,7 +3835,7 @@ export class ExperienceBank {
         condition: row.condition,
         recommendation: row.recommendation,
         touchedAt: touchedAt(row),
-        state: projectFacts(facts, clock, nowLivedHours, this.engramParams).state,
+        state: projectFacts(facts, clockOf(row.scope_key), nowMs, this.engramParams).state,
       });
     };
     const newestFirst = (a: ExperienceHitRow, b: ExperienceHitRow, key: (r: ExperienceHitRow) => string) =>
@@ -3875,7 +4009,7 @@ export class ExperienceBank {
     }
     this.ensureWriteStatements();
     let updated = 0;
-    const tx = this.db.transaction(() => {
+    const tx = this.writeTransaction(() => {
       for (const id of experienceIds) {
         const res = this.stmtMarkInternalized!.run(snapshotName, now, id);
         updated += res.changes;
@@ -3947,7 +4081,7 @@ export class ExperienceBank {
     }
     this.ensureWriteStatements();
     const neighbours = new Set<string>();
-    const toPurge = this.db.transaction((): string[] => {
+    const toPurge = this.writeTransaction((): string[] => {
       const ids = [...toPurgeSet];
       for (let i = 0; i < ids.length; i += 1) {
         for (const lesson of this.stmtLessonsOf!.all(ids[i]!)) {
@@ -3957,10 +4091,23 @@ export class ExperienceBank {
           }
         }
       }
+      const scopes = new Set<string>();
       for (const id of ids) {
+        const scopeKey = this.stmtGetByIdMeta.get(id)?.scope_key;
+        if (scopeKey !== undefined) scopes.add(scopeKey);
         for (const row of this.stmtNeighbours!.all(id, id)) neighbours.add(row.id);
         this.stmtDeleteExp!.run(id);
         this.stmtDeleteFts!.run(id);
+      }
+      // A scope left with no engram keeps no trace of its name or its hours.
+      if (this.engramSchema) {
+        const dropHours = this.db.query<unknown, [string]>(
+          `DELETE FROM engram_lived_hours WHERE scope_key = ?1
+             AND NOT EXISTS (SELECT 1 FROM experiences WHERE scope_key = ?1)`,
+        );
+        for (const scopeKey of scopes) {
+          if (dropHours.run(scopeKey).changes > 0) this.livedClockCache?.byScope.delete(scopeKey);
+        }
       }
       return ids;
     })();

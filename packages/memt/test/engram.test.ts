@@ -8,12 +8,18 @@ import {
   ExperienceBank,
   createLivedClock,
   hasEngramSchema,
+  hourEpoch,
+  initialTrace,
   livedHoursAt,
   livedHoursBetween,
   openMemtRegistryDb,
   projectTrace,
+  reinforceTrace,
   replayTrace,
-  traceFactor,
+  resolveEngramParams,
+  tieBreak,
+  useSignal,
+  type EngramParams,
   type MemtSensitivity,
   type RecordExperienceInput,
 } from "../src/index";
@@ -47,11 +53,26 @@ function engram(
   }).experience.id;
 }
 
-/** Any MemT write marks its day lived; a throwaway record in another domain is the simplest one. */
-function liveDays(bank: ExperienceBank, fromDay: number, toDay: number): void {
+/**
+ * Lives every hour of the given days in the scopes of `ids`, through a write
+ * that changes nothing else: re-setting each engram's own standing.
+ */
+function liveDays(bank: ExperienceBank, ids: readonly string[], fromDay: number, toDay: number): void {
   for (let day = fromDay; day <= toDay; day += 1) {
-    engram(bank, { domain: "clock", condition: `tick ${day}` }, day);
+    for (let hour = 0; hour < 24; hour += 1) {
+      for (const id of ids) bank.setStanding(id, bank.getTrace(id)!.standing, at(day, hour));
+    }
   }
+}
+
+/** The lived clock of one scope, read straight from the table. */
+function scopeClock(db: Database, scopeKey: string) {
+  return createLivedClock(
+    db
+      .query<{ hour: number }, [string]>("SELECT hour FROM engram_lived_hours WHERE scope_key = ?")
+      .all(scopeKey)
+      .map((r) => r.hour),
+  );
 }
 
 function count(db: Database, sql: string, ...params: string[]): number {
@@ -59,34 +80,90 @@ function count(db: Database, sql: string, ...params: string[]): number {
 }
 
 describe("lived clock", () => {
-  test("counts only lived days and the hours into a lived day", () => {
-    const clock = createLivedClock(["2026-01-02", "2026-01-01", "2026-01-05", "not-a-day"]);
-    expect(clock.days.length).toBe(3);
-    expect(livedHoursAt(clock, at(0, 6).getTime())).toBe(6);
-    expect(livedHoursAt(clock, at(1, 6).getTime())).toBe(30);
-    expect(livedHoursAt(clock, at(3, 6).getTime())).toBe(48);
-    expect(livedHoursAt(clock, at(4, 6).getTime())).toBe(54);
-    expect(livedHoursAt(clock, at(400).getTime())).toBe(72);
-    expect(livedHoursBetween(clock, at(1, 6).getTime(), at(0, 6).getTime())).toBe(0);
-    expect(livedHoursBetween(clock, at(0, 12).getTime(), at(300).getTime())).toBe(60);
+  test("counts only lived hours and the fraction of a lived current hour", () => {
+    const h = (day: number, hour: number) => hourEpoch(at(day, hour).getTime());
+    const clock = createLivedClock([h(0, 9), h(0, 6), h(0, 6), h(2, 10), 1.5]);
+    expect(clock.hours).toEqual([h(0, 6), h(0, 9), h(2, 10)]);
+    expect(livedHoursAt(clock, at(0, 6.25).getTime())).toBeCloseTo(0.25, 10);
+    expect(livedHoursAt(clock, at(0, 7.5).getTime())).toBe(1);
+    expect(livedHoursAt(clock, at(0, 9.5).getTime())).toBeCloseTo(1.5, 10);
+    expect(livedHoursAt(clock, at(1, 12).getTime())).toBe(2);
+    expect(livedHoursAt(clock, at(2, 10.75).getTime())).toBeCloseTo(2.75, 10);
+    expect(livedHoursAt(clock, at(400).getTime())).toBe(3);
+    expect(livedHoursAt(clock, Number.NaN)).toBe(0);
+    expect(livedHoursBetween(clock, at(2, 10.75).getTime(), at(0, 6).getTime())).toBe(0);
+    expect(livedHoursBetween(clock, at(0, 6.5).getTime(), at(300).getTime())).toBeCloseTo(2.5, 10);
   });
 
-  test("a long wall-clock gap with no lived days fades nothing", () => {
+  test("a long wall-clock gap with no lived hours fades nothing", () => {
     const bank = new ExperienceBank({ dbPath: ":memory:" });
     try {
       const id = engram(bank, { condition: "dormant timer" }, 0);
-      liveDays(bank, 1, 5);
-      const endOfLastLivedDay = bank.getTrace(id, at(5, 23))!;
+      bank.recordUse({ ids: [id], sessionKey: "s", now: at(0, 14) });
+      liveDays(bank, [id], 1, 2);
+      const endOfLastLivedDay = bank.getTrace(id, at(2, 23.99))!;
       const aYearLater = bank.getTrace(id, at(370))!;
-      expect(aYearLater.accessibility).toBe(
-        bank.getTrace(id, at(6, 0))!.accessibility,
-      );
-      expect(aYearLater.accessibility).toBeLessThanOrEqual(endOfLastLivedDay.accessibility);
-      expect(aYearLater.accessibility).toBeGreaterThan(DEFAULT_ENGRAM_PARAMS.fadingBelow);
-      expect(aYearLater.state).toBe("active");
-      expect(aYearLater.strength).toBeGreaterThan(0.45);
+      expect(aYearLater).toEqual(bank.getTrace(id, at(3, 0))!);
+      expect(aYearLater.accessibility).toBeLessThan(endOfLastLivedDay.accessibility);
+      expect(aYearLater.accessibility).toBeGreaterThan(0);
+      // The same stretch lived instead of away does fade it.
+      liveDays(bank, [id], 3, 3);
+      expect(bank.getTrace(id, at(370))!.accessibility).toBeLessThan(aYearLater.accessibility);
     } finally {
       bank.close();
+    }
+  });
+
+  test("an engram ages on its own scope's clock: a busy scope fades nothing elsewhere", () => {
+    const db = openMemtRegistryDb(":memory:");
+    const bank = new ExperienceBank({ db });
+    try {
+      const busy = engram(bank, { scope_key: "bot", condition: "busy bot engram" }, 0);
+      const quiet = engram(bank, { scope_key: "project", condition: "quiet project engram" }, 0);
+      const before = bank.getTrace(quiet, at(0, 13))!;
+      liveDays(bank, [busy], 1, 30);
+      expect(bank.getTrace(busy, at(30, 23))!.state).toBe("dormant");
+      expect(bank.getTrace(quiet, at(30, 23))).toEqual(before);
+      expect(scopeClock(db, "project").hours).toEqual([hourEpoch(at(0).getTime())]);
+      expect(scopeClock(db, "bot").hours.length).toBe(1 + 30 * 24);
+    } finally {
+      bank.close();
+      db.close();
+    }
+  });
+
+  test("a backdated write rebuilds its scope's cached traces in the same transaction", () => {
+    const db = openMemtRegistryDb(":memory:");
+    const bank = new ExperienceBank({ db });
+    try {
+      const used = engram(bank, { scope_key: "shared", condition: "used engram" }, 0);
+      const other = engram(bank, { scope_key: "elsewhere", condition: "other scope engram" }, 0);
+      liveDays(bank, [used, other], 1, 3);
+      bank.recordUse({ ids: [used], sessionKey: "s1", now: at(4, 9) });
+      bank.recordUse({ ids: [other], sessionKey: "s1", now: at(4, 9) });
+      bank.recordUse({ ids: [used], sessionKey: "s2", now: at(6, 9) });
+      const snapshot = () => db.query("SELECT * FROM engram_trace ORDER BY experience_id").all();
+      const asOf = (id: string) =>
+        db.query<{ a: number }, [string]>("SELECT as_of_lived_hours AS a FROM engram_trace WHERE experience_id = ?").get(id)!.a;
+      const usedAsOf = asOf(used);
+      const otherBefore = db.query("SELECT * FROM engram_trace WHERE experience_id = ?").get(other);
+
+      // A record in the same scope, backdated into an hour that was never lived.
+      engram(bank, { scope_key: "shared", condition: "backdated record", now: at(0, 18).toISOString() });
+      expect(asOf(used)).toBe(usedAsOf + 1);
+      expect(db.query("SELECT * FROM engram_trace WHERE experience_id = ?").get(other)).toEqual(otherBefore);
+      const maintained = snapshot();
+      bank.rebuildTraces();
+      expect(snapshot()).toEqual(maintained);
+      const replayed = replayTrace({
+        createdAt: bank.getExperience(used)!.created_at,
+        uses: [at(4, 9).toISOString(), at(6, 9).toISOString()],
+        clock: scopeClock(db, "shared"),
+      });
+      expect(bank.getTrace(used, at(6, 9))!.strength).toBe(replayed.strength);
+    } finally {
+      bank.close();
+      db.close();
     }
   });
 });
@@ -99,8 +176,8 @@ describe("engram use log and trace", () => {
       const secret = engram(bank, { condition: "secret rotation", sensitivity: "private" });
       const fresh = bank.getTrace(id, at(0))!;
       expect(fresh).toMatchObject({
-        strength: 0.5,
-        stability: 0.1,
+        strength: DEFAULT_ENGRAM_PARAMS.initialStrength,
+        stability: DEFAULT_ENGRAM_PARAMS.initialStability,
         useCount: 0,
         lastUsedAt: null,
         state: "active",
@@ -121,8 +198,14 @@ describe("engram use log and trace", () => {
 
       const used = bank.getTrace(id, at(0, 14))!;
       expect(used.useCount).toBe(1);
-      expect(used.strength).toBeCloseTo(0.55, 2);
-      expect(used.accessibility).toBe(0.8);
+      // One lived hour (12:00) since creation, so the use counts as one hour of spacing.
+      const p = DEFAULT_ENGRAM_PARAMS;
+      const spacing = Math.min(1, 1 / p.spacingLivedHours);
+      const decayed = p.initialStrength *
+        Math.exp(-p.decayRate * Math.exp(-p.stabilityProtection * p.initialStability) * p.strengthDecayShare);
+      expect(used.spacedUses).toBeCloseTo(spacing, 10);
+      expect(used.strength).toBeCloseTo(decayed + spacing * p.useStrengthGain, 10);
+      expect(used.accessibility).toBe(DEFAULT_ENGRAM_PARAMS.useAccessibility);
       expect(used.lastUsedAt).toBe(at(0, 14).toISOString());
       expect(bank.getExperience(id)!.use_count).toBe(1);
       expect(bank.getTrace(secret, at(0, 14))!.useCount).toBe(0);
@@ -149,27 +232,50 @@ describe("engram use log and trace", () => {
     }
   });
 
-  test("massed same-day uses add little stability next to spaced uses", () => {
+  test("massed same-hour reports from many sessions add little strength, stability or use weight", () => {
     const bank = new ExperienceBank({ dbPath: ":memory:" });
     try {
+      const p = DEFAULT_ENGRAM_PARAMS;
       const massed = engram(bank, { condition: "massed practice" });
       const spaced = engram(bank, { condition: "spaced practice" });
+      liveDays(bank, [massed, spaced], 1, 9);
       for (let i = 0; i < 5; i += 1) {
-        bank.recordUse({ ids: [massed], sessionKey: `m${i}`, now: at(0, 13 + i * 0.1) });
+        bank.recordUse({ ids: [massed], sessionKey: `m${i}`, now: at(10, 13 + i * 0.1) });
       }
       for (let i = 0; i < 5; i += 1) {
-        bank.recordUse({ ids: [spaced], sessionKey: `s${i}`, now: at(1 + i * 2) });
+        bank.recordUse({ ids: [spaced], sessionKey: `s${i}`, now: at(2 + i * 2, 12.5) });
       }
-      const m = bank.getTrace(massed, at(9))!;
-      const s = bank.getTrace(spaced, at(9))!;
+      const m = bank.getTrace(massed, at(10, 14))!;
+      const s = bank.getTrace(spaced, at(10, 14))!;
       expect(m.useCount).toBe(5);
       expect(s.useCount).toBe(5);
-      expect(m.stability - DEFAULT_ENGRAM_PARAMS.initialStability).toBeLessThan(0.005);
-      expect(s.stability - DEFAULT_ENGRAM_PARAMS.initialStability).toBeGreaterThan(0.05);
-      expect(s.stability).toBeLessThanOrEqual(DEFAULT_ENGRAM_PARAMS.stabilityCap);
+      // The first massed use is fully spaced from creation; the other four add a few minutes each.
+      expect(m.spacedUses).toBeLessThan(1 + 4 * (0.1 / p.spacingLivedHours) + 1e-9);
+      expect(s.spacedUses).toBeCloseTo(5, 10);
+      expect(m.stability - p.initialStability).toBeLessThan(1.5 * p.stabilityGainCap);
+      expect(s.stability - m.stability).toBeGreaterThan(2 * p.stabilityGainBase);
+      expect(s.stability).toBeLessThanOrEqual(p.stabilityCap);
+      expect(m.strength).toBeLessThan(s.strength);
+      expect(useSignal(m, p)).toBeLessThan(useSignal(s, p));
     } finally {
       bank.close();
     }
+  });
+
+  test("ten well-spaced uses lengthen the half-life; the stability gain can make that clearly longer", () => {
+    const hours = Array.from({ length: 24 * 40 }, (_, i) => hourEpoch(at(0, 0).getTime()) + i);
+    const clock = createLivedClock(hours);
+    const uses = Array.from({ length: 10 }, (_, i) => at(1 + 3 * i).toISOString());
+    const gain = (p: EngramParams) => {
+      const trained = replayTrace({ createdAt: at(0).toISOString(), uses, clock, params: p });
+      expect(trained.spacedUses).toBeCloseTo(10, 10);
+      // Half-life ratio exp(protection * (s10 - s0)), the decay rate cancels.
+      return Math.exp(p.stabilityProtection * (trained.stability - p.initialStability));
+    };
+    // The tuned defaults keep the gain modest (about 1.7x): longer half-lives let a
+    // stale but heavily used engram outrank its replacement in the drift scenario.
+    expect(gain(DEFAULT_ENGRAM_PARAMS)).toBeCloseTo(1.68, 2);
+    expect(gain(resolveEngramParams({ stabilityGainBase: 0.03 }))).toBeGreaterThan(4);
   });
 
   test("unused engrams fade then go dormant in lived time; grace holds young ones; standing never fades", () => {
@@ -179,15 +285,23 @@ describe("engram use log and trace", () => {
       const kept = engram(bank, { condition: "standing note" });
       expect(bank.setStanding(kept, true, at(0, 13))?.standing).toBe(true);
       expect(bank.setStanding("exp_missing", true, at(0, 13))).toBeNull();
+      const liveDaysBoth = (from: number, to: number) => liveDays(bank, [plain, kept], from, to);
 
-      liveDays(bank, 1, 2);
-      const young = bank.getTrace(plain, at(2, 11))!;
-      expect(young.accessibility).toBe(DEFAULT_ENGRAM_PARAMS.graceAccessibility);
+      const p = DEFAULT_ENGRAM_PARAMS;
+      liveDaysBoth(1, 2);
+      // Lived hours of its scope since creation: the creation hour, then every hour from day 1.
+      const young = bank.getTrace(plain, at(1, 6))!;
+      expect(young.accessibility).toBeCloseTo(
+        Math.max(p.initialAccessibility * Math.exp(-p.decayRate * 7), p.graceAccessibility),
+        10,
+      );
       expect(young.state).toBe("active");
+      const pastGrace = bank.getTrace(plain, at(2, 12))!;
+      expect(1 + 24 + 12).toBeGreaterThan(p.graceLivedHours);
+      expect(pastGrace.accessibility).toBeCloseTo(p.initialAccessibility * Math.exp(-p.decayRate * 37), 10);
+      expect(pastGrace.state).not.toBe("active");
 
-      liveDays(bank, 3, 8);
-      expect(bank.getTrace(plain, at(8))!.state).toBe("fading");
-      liveDays(bank, 9, 16);
+      liveDaysBoth(3, 16);
       const old = bank.getTrace(plain, at(16))!;
       expect(old.state).toBe("dormant");
       expect(old.accessibility).toBeLessThan(DEFAULT_ENGRAM_PARAMS.dormantBelow);
@@ -196,7 +310,7 @@ describe("engram use log and trace", () => {
       expect(standing.state).toBe("active");
       expect(standing.accessibility).toBeGreaterThanOrEqual(DEFAULT_ENGRAM_PARAMS.fadingBelow);
 
-      bank.setStanding(kept, false, at(16, 13));
+      bank.setStanding(kept, false, at(16, 12.5));
       expect(bank.getTrace(kept, at(16, 14))!.state).toBe("dormant");
 
       const hits = bank.searchExperiences({
@@ -226,13 +340,14 @@ describe("engram use log and trace", () => {
       const again = bank.recordUse({ ids: [ids[1]!, ids[0]!], sessionKey: "s1", now: at(0, 14) });
       expect(again.alreadyThisSession).toEqual([ids[1]!, ids[0]!]);
       expect(again.linksFormed).toBe(0);
-      expect(bank.linksOf(ids[0]!, 1)[0]!.weight).toBeCloseTo(0.3, 10);
+      const { newLinkWeight, linkReinforcement } = DEFAULT_ENGRAM_PARAMS;
+      expect(bank.linksOf(ids[0]!, 1)[0]!.weight).toBeCloseTo(newLinkWeight, 10);
       bank.recordUse({ ids: [ids[1]!, ids[0]!], sessionKey: "s2", now: at(0, 15) });
       const links = bank.linksOf(ids[0]!, 3);
       expect(links.length).toBe(3);
-      expect(links[0]!.weight).toBeCloseTo(0.4, 10);
+      expect(links[0]!.weight).toBeCloseTo(Math.min(1, newLinkWeight + linkReinforcement), 10);
       expect(links[0]!.relation).toBe("co_activated");
-      expect(links[1]!.weight).toBeCloseTo(0.3, 10);
+      expect(links[1]!.weight).toBeCloseTo(newLinkWeight, 10);
 
       const supports = bank.addLink({
         sourceId: ids[16]!,
@@ -243,7 +358,7 @@ describe("engram use log and trace", () => {
         now: at(0, 15),
       });
       expect(supports?.created).toBe(true);
-      expect(bank.linksOf(ids[0]!, 1)[0]).toMatchObject({
+      expect(bank.linksOf(ids[0]!, 20).find((l) => l.relation === "supports")).toMatchObject({
         sourceId: ids[16],
         targetId: ids[0],
         relation: "supports",
@@ -284,12 +399,13 @@ describe("engram use log and trace", () => {
       }
       const weight = (x: string, y: string) =>
         bank.linksOf(x, 10).find((l) => l.sourceId === y || l.targetId === y)!.weight;
-      expect(weight(a!, b!)).toBeCloseTo(0.3, 10);
-      expect(weight(a!, c!)).toBeCloseTo(0.3, 10);
-      expect(weight(b!, c!)).toBeCloseTo(0.3, 10);
+      const { newLinkWeight, linkReinforcement } = DEFAULT_ENGRAM_PARAMS;
+      expect(weight(a!, b!)).toBeCloseTo(newLinkWeight, 10);
+      expect(weight(a!, c!)).toBeCloseTo(newLinkWeight, 10);
+      expect(weight(b!, c!)).toBeCloseTo(newLinkWeight, 10);
       bank.recordUse({ ids: [a!, b!], sessionKey: "s2", now: at(1) });
       bank.recordUse({ ids: [a!, b!], sessionKey: "s2", now: at(1, 1) });
-      expect(weight(a!, b!)).toBeCloseTo(0.4, 10);
+      expect(weight(a!, b!)).toBeCloseTo(Math.min(1, newLinkWeight + linkReinforcement), 10);
     } finally {
       bank.close();
     }
@@ -344,16 +460,50 @@ describe("engram use log and trace", () => {
   });
 });
 
+/** Deterministic PRNG for property tests (mulberry32). */
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 describe("trace in ranking", () => {
-  test("the factor is bounded and neutral at creation defaults", () => {
-    const p = DEFAULT_ENGRAM_PARAMS;
-    expect(traceFactor(p.initialAccessibility, p.initialStrength, p)).toBe(1);
-    for (let a = 0; a <= 1; a += 0.125) {
-      for (let s = 0; s <= 1; s += 0.125) {
-        const f = traceFactor(a, s, p);
-        expect(f).toBeGreaterThanOrEqual(1 - p.traceWeight);
-        expect(f).toBeLessThanOrEqual(1 + p.traceWeight);
+  test("property: an engram outside the margin is never lifted, whatever its use; inside it the lift is bounded", () => {
+    const r = rng(20261202);
+    for (let i = 0; i < 20_000; i += 1) {
+      const params = resolveEngramParams({ tieMargin: 0.005 + r() * 0.995, tieBoostMax: r() });
+      const best = 1e-4 + r() * 10;
+      const relevance = r() < 0.1 ? best : best * r();
+      const trace = {
+        spacedUses: r() < 0.2 ? 0 : r() * 1000,
+        accessibility: r(),
+        strength: r(),
+      };
+      const use = useSignal(trace, params);
+      expect(use).toBeGreaterThanOrEqual(0);
+      expect(use).toBeLessThanOrEqual(1);
+      const lifted = tieBreak(relevance, best, use, params);
+      if ((best - relevance) / best >= params.tieMargin || trace.spacedUses === 0) {
+        expect(lifted).toBe(relevance);
+      } else {
+        expect(lifted).toBeGreaterThanOrEqual(relevance);
+        expect(lifted).toBeLessThanOrEqual(relevance + params.tieBoostMax * best * (1 + 1e-12));
       }
+      // The best lift a candidate can reach still leaves it below one it trailed by the margin or more.
+      const rival = best * (1 - params.tieMargin) * r();
+      expect(tieBreak(rival, best, 1, params)).toBe(rival);
+    }
+    const p = DEFAULT_ENGRAM_PARAMS;
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(useSignal({ spacedUses: 3, accessibility: bad, strength: bad }, p)).toBe(0);
+      expect(useSignal({ spacedUses: 3, accessibility: bad, strength: 1 }, p)).toBeCloseTo(
+        (1 - Math.exp(-3 / p.useCountScale)) * (1 - p.traceAccessibilityShare),
+        12,
+      );
     }
   });
 
@@ -373,6 +523,7 @@ describe("trace in ranking", () => {
       for (let i = 0; i < 30; i += 1) {
         bank.recordUse({ ids: [popular], sessionKey: `s${i}`, now: at(1 + i) });
       }
+      liveDays(bank, [relevant], 1, 30);
       expect(bank.getTrace(relevant, at(31))!.state).toBe("dormant");
 
       const vector = bank.searchExperiences({
@@ -391,6 +542,16 @@ describe("trace in ranking", () => {
       });
       expect(hybrid[0]!.experience.id).toBe(relevant);
       expect(hybrid.find((h) => h.experience.id === popular)!.trace.useCount).toBe(30);
+      const unlifted = bank.searchExperiences({
+        query: "",
+        queryVector: [1, 0, 0, 0],
+        sensitivityCeiling: "work",
+        now: at(31),
+        engramParams: { tieBoostMax: 0 },
+      });
+      expect(vector.find((h) => h.experience.id === popular)!.score).toBe(
+        unlifted.find((h) => h.experience.id === popular)!.score,
+      );
     } finally {
       bank.close();
     }
@@ -434,7 +595,7 @@ describe("trace in ranking", () => {
         queryVector: [0, 0, 1, 0],
         sensitivityCeiling: "work",
         now: at(1),
-        engramParams: { traceWeight: 0 },
+        engramParams: { tieBoostMax: 0 },
       });
       expect(neutral[0]!.experience.id).toBe(unused);
       expect(() =>
@@ -462,6 +623,127 @@ describe("trace in ranking", () => {
       bank.getTrace(id);
       bank.linksOf(id);
       expect(count(db, "SELECT total_changes() AS n")).toBe(before);
+    } finally {
+      bank.close();
+      db.close();
+    }
+  });
+});
+
+describe("trace math", () => {
+  const p = DEFAULT_ENGRAM_PARAMS;
+  const allLived = createLivedClock(Array.from({ length: 24 * 10 }, (_, i) => hourEpoch(at(0, 0).getTime()) + i));
+
+  test("replay orders uses by time, not by string, and rejects a timestamp it cannot read", () => {
+    // 12:00-05:00 is 17:00Z: later in time, earlier as a string.
+    const uses = ["2026-01-02T12:00:00.000-05:00", "2026-01-02T13:00:00.000Z"];
+    const forward = replayTrace({ createdAt: at(0).toISOString(), uses, clock: allLived });
+    const backward = replayTrace({ createdAt: at(0).toISOString(), uses: [...uses].reverse(), clock: allLived });
+    expect(backward).toEqual(forward);
+    expect(forward.lastUsedAt).toBe(uses[0]!);
+    expect(forward.spacedUses).toBeCloseTo(1 + Math.min(1, 4 / p.spacingLivedHours), 10);
+    expect(() => replayTrace({ createdAt: at(0).toISOString(), uses: ["not a date"], clock: allLived })).toThrow(RangeError);
+    expect(() => replayTrace({ createdAt: "never", uses: [], clock: allLived })).toThrow(RangeError);
+  });
+
+  test("a reinforcement never moves lastUsedAt backwards", () => {
+    const later = reinforceTrace(initialTrace(0, p), 50, at(2).toISOString(), p);
+    const late = reinforceTrace(later, 40, at(1).toISOString(), p);
+    expect(late.lastUsedAt).toBe(at(2).toISOString());
+    expect(late.asOfLivedHours).toBe(50);
+    expect(late.useCount).toBe(2);
+  });
+
+  test("grace never applies at a negative age; standing engrams and lessons are floored in accessibility and strength", () => {
+    const faint = resolveEngramParams({ initialAccessibility: 0.1, initialStrength: 0.1, graceAccessibility: 0.4 });
+    const base = { trace: null, createdLivedHours: 100, linkCount: 0, standing: false, params: faint };
+    expect(projectTrace({ ...base, nowLivedHours: 90 }).accessibility).toBe(0.1);
+    expect(projectTrace({ ...base, nowLivedHours: 101 }).accessibility).toBe(0.4);
+    for (const flags of [{ standing: true }, { isLesson: true }]) {
+      const old = projectTrace({ ...base, ...flags, nowLivedHours: 1e6 });
+      expect(old.accessibility).toBe(faint.fadingBelow);
+      expect(old.strength).toBe(faint.fadingBelow);
+      expect(old.state).toBe("active");
+    }
+    expect(projectTrace({ ...base, nowLivedHours: 1e6 }).strength).toBeLessThan(faint.fadingBelow);
+  });
+
+  test("params are validated as a whole", () => {
+    const bad: Partial<EngramParams>[] = [
+      { decayRate: -0.01 },
+      { useCountScale: 0 },
+      { spacingLivedHours: 0 },
+      { tieMargin: 0 },
+      { tieBoostMax: 1.5 },
+      { stabilityCap: 0 },
+      { stabilityCap: 1.2 },
+      { stabilityGainCap: 0 },
+      { newLinkWeight: 0 },
+      { dormantBelow: 0.2, fadingBelow: 0.1 },
+      { fadingBelow: 1.1 },
+      { traceAccessibilityShare: -0.1 },
+      { coActivationLimit: 2.5 },
+      { decayRate: Number.NaN },
+      { tieMargin: Number.POSITIVE_INFINITY },
+    ];
+    for (const override of bad) expect(() => resolveEngramParams(override)).toThrow(RangeError);
+    expect(() => new ExperienceBank({ dbPath: ":memory:", engramParams: { stabilityCap: 2 } })).toThrow(RangeError);
+    expect(resolveEngramParams({ dormantBelow: 0.1, fadingBelow: 0.1, tieMargin: 1, stabilityCap: 1 }).tieMargin).toBe(1);
+    expect(resolveEngramParams({})).toEqual(p);
+  });
+});
+
+describe("link count", () => {
+  test("a private neighbour changes neither the visible count nor the ranking for a lower-ceiling caller", () => {
+    const db = openMemtRegistryDb(":memory:");
+    const bank = new ExperienceBank({ db });
+    try {
+      const linked = engram(bank, { scope_key: "pair", condition: "Cache stampede after deploy", embedding: [1, 0, 0, 0] });
+      const twin = engram(bank, { scope_key: "twin", condition: "Cache stampede after deploy", embedding: [1, 0, 0, 0] });
+      const secret = engram(bank, { scope_key: "pair", condition: "Escrow account rotation", sensitivity: "private" });
+      const publicNote = engram(bank, { scope_key: "pair", condition: "Public status page", sensitivity: "public" });
+      liveDays(bank, [linked, twin], 1, 2);
+      bank.recordUse({ ids: [linked], sessionKey: "s1", now: at(3, 9) });
+      bank.recordUse({ ids: [twin], sessionKey: "s1", now: at(3, 9) });
+      liveDays(bank, [linked, twin], 4, 20);
+      const search = () =>
+        bank
+          .searchExperiences({ query: "cache stampede deploy", queryVector: [1, 0, 0, 0], sensitivityCeiling: "work", now: at(20, 23) })
+          .map((h) => [h.experience.id, h.score, h.trace.linkCount, h.trace.accessibility]);
+      const before = search();
+
+      bank.addLink({ sourceId: linked, targetId: secret, relation: "supports", weight: 1, formedBy: "test", now: at(20, 22.5) });
+      bank.addLink({ sourceId: secret, targetId: linked, relation: "co_activated", weight: 1, formedBy: "test", now: at(20, 22.5) });
+      expect(bank.getTrace(linked, at(20, 23))!.linkCount).toBe(0);
+      expect(search()).toEqual(before);
+      // The private engram itself may count its work neighbour: anyone who sees it may see that one too.
+      expect(bank.getTrace(secret, at(20, 23))!.linkCount).toBe(2);
+
+      bank.addLink({ sourceId: publicNote, targetId: linked, relation: "contradicts", weight: 1, formedBy: "test", now: at(20, 22.5) });
+      expect(bank.getTrace(linked, at(20, 23))!.linkCount).toBe(0);
+      bank.addLink({ sourceId: publicNote, targetId: linked, relation: "supports", weight: 1, formedBy: "test", now: at(20, 22.5) });
+      expect(bank.getTrace(linked, at(20, 23))!.linkCount).toBe(1);
+      expect(bank.getTrace(publicNote, at(20, 23))!.linkCount).toBe(0);
+
+      // A neighbour that a dedup merge makes more sensitive stops counting, on the cached vector path too.
+      const neighbour = engram(bank, { scope_key: "pair", condition: "Warm the cache before deploy", now: at(20, 22.6).toISOString() });
+      bank.addLink({ sourceId: linked, targetId: neighbour, relation: "co_activated", weight: 1, formedBy: "test", now: at(20, 22.6) });
+      const linkedHit = () =>
+        bank
+          .searchExperiences({ query: "", queryVector: [1, 0, 0, 0], sensitivityCeiling: "work", now: at(20, 23) })
+          .find((h) => h.experience.id === linked)!.trace.linkCount;
+      expect(linkedHit()).toBe(2);
+      const merged = bank.recordExperience({
+        domain: "ops",
+        scope_key: "pair",
+        sensitivity: "private",
+        condition: "Warm the cache before deploy",
+        recommendation: "Handle Warm the cache before deploy",
+        now: at(20, 22.7).toISOString(),
+      });
+      expect(merged.mergedIntoId).toBe(neighbour);
+      expect(bank.getExperience(neighbour)!.sensitivity).toBe("private");
+      expect(linkedHit()).toBe(1);
     } finally {
       bank.close();
       db.close();
@@ -502,9 +784,7 @@ describe("trace cache", () => {
         )
         .all(ids[0]!)
         .map((r) => r.used_at);
-      const clock = createLivedClock(
-        db.query<{ day: string }, []>("SELECT day FROM engram_lived_days").all().map((r) => r.day),
-      );
+      const clock = scopeClock(db, bank.getExperience(ids[0]!)!.scope_key);
       const replayed = replayTrace({
         createdAt: bank.getExperience(ids[0]!)!.created_at,
         uses,
@@ -547,9 +827,9 @@ describe("trace cache", () => {
       bank.rebuildTraces();
       expect(snapshot()).toEqual(maintained);
 
-      const lived = count(db, "SELECT count(*) AS n FROM engram_lived_days");
+      const lived = count(db, "SELECT count(*) AS n FROM engram_lived_hours");
       bank.rebuildTraces();
-      expect(count(db, "SELECT count(*) AS n FROM engram_lived_days")).toBe(lived);
+      expect(count(db, "SELECT count(*) AS n FROM engram_lived_hours")).toBe(lived);
 
       const hit = bank.searchExperiences({ query: "custom", sensitivityCeiling: "work", now: at(16) })
         .find((h) => h.experience.id === ids[0]!)!;
@@ -667,108 +947,7 @@ function createOriginMainRegistry(path: string): void {
   db.close();
 }
 
-const STAGE_ONE_ENGRAM_DDL = `
-ALTER TABLE experiences ADD COLUMN standing INTEGER NOT NULL DEFAULT 0 CHECK (standing IN (0, 1));
-CREATE TABLE IF NOT EXISTS engram_lived_days (
-  day TEXT PRIMARY KEY CHECK (length(day) = 10)
-) STRICT, WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS engram_uses (
-  experience_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
-  session_key TEXT NOT NULL,
-  used_at TEXT NOT NULL,
-  PRIMARY KEY (experience_id, session_key)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_engram_uses_order ON engram_uses(experience_id, used_at);
-CREATE TABLE IF NOT EXISTS engram_trace (
-  experience_id TEXT PRIMARY KEY REFERENCES experiences(id) ON DELETE CASCADE,
-  strength REAL NOT NULL CHECK (strength >= 0.0 AND strength <= 1.0),
-  stability REAL NOT NULL CHECK (stability >= 0.0 AND stability <= 1.0),
-  accessibility REAL NOT NULL CHECK (accessibility >= 0.0 AND accessibility <= 1.0),
-  as_of_lived_hours REAL NOT NULL CHECK (as_of_lived_hours >= 0.0),
-  use_count INTEGER NOT NULL CHECK (use_count >= 1),
-  last_used_at TEXT NOT NULL
-) STRICT;
-CREATE TABLE IF NOT EXISTS engram_links (
-  source_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
-  target_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
-  relation TEXT NOT NULL CHECK (
-    relation IN ('co_activated', 'distilled_into', 'supports', 'contradicts')
-  ),
-  weight REAL NOT NULL CHECK (weight > 0.0 AND weight <= 1.0),
-  formed_at TEXT NOT NULL,
-  formed_by TEXT NOT NULL,
-  PRIMARY KEY (source_id, target_id, relation),
-  CHECK (source_id != target_id)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_engram_links_target ON engram_links(target_id);
-`;
-
-/** A registry as stage 1 (commit d8af86ae4) left it: engram tables and `standing`, no questions, lessons or cursor. */
-function createStageOneRegistry(path: string): void {
-  createOriginMainRegistry(path);
-  const db = new Database(path);
-  db.exec(STAGE_ONE_ENGRAM_DDL);
-  const created = at(0).toISOString();
-  db.query(
-    `INSERT INTO experiences (id, domain, scope_key, sensitivity, condition, recommendation,
-       verification, outcome, citations_json, confidence, use_count, internalized_in_snapshot,
-       embedding, dedup_key, created_at, updated_at, standing)
-     VALUES ('exp_partner', 'ops', 'legacy', 'work', 'Partner engram for the pool', 'Watch the pool',
-       '', 'observed', '[]', 0.6, 1, NULL, NULL, 'k2', ?, ?, 1)`,
-  ).run(created, created);
-  db.exec("INSERT INTO engram_lived_days (day) VALUES ('2026-01-01'), ('2026-01-02')");
-  db.query("INSERT INTO engram_uses VALUES ('exp_legacy', 's1', ?), ('exp_partner', 's1', ?)").run(
-    at(1).toISOString(),
-    at(1).toISOString(),
-  );
-  db.query(
-    "INSERT INTO engram_trace VALUES ('exp_legacy', 0.55, 0.11, 0.8, 36, 1, ?), ('exp_partner', 0.55, 0.11, 0.8, 36, 1, ?)",
-  ).run(at(1).toISOString(), at(1).toISOString());
-  db.query(
-    "INSERT INTO engram_links VALUES ('exp_legacy', 'exp_partner', 'co_activated', 0.3, ?, 'used')",
-  ).run(at(1).toISOString());
-  db.close();
-}
-
 describe("schema", () => {
-  test("a stage 1 registry upgrades in place, keeps its trace, uses and links, and gains questions and lessons", () => {
-    const path = join(tempRoot, "stage-one-upgrade.sqlite");
-    createStageOneRegistry(path);
-    const before = new Database(path, { readonly: true });
-    try {
-      expect(hasEngramSchema(before)).toBe(false);
-      const bank = new ExperienceBank({ db: before });
-      expect(bank.briefing({ sensitivityCeiling: "work" }).text).toBe("");
-      expect(bank.openQuestions({ sensitivityCeiling: "work" })).toEqual([]);
-    } finally {
-      before.close();
-    }
-
-    for (let open = 0; open < 2; open += 1) {
-      const db = openMemtRegistryDb(path);
-      try {
-        expect(hasEngramSchema(db)).toBe(true);
-        expect(count(db, "SELECT count(*) AS n FROM engram_trace")).toBe(2);
-        expect(count(db, "SELECT count(*) AS n FROM engram_uses")).toBe(2);
-        expect(count(db, "SELECT count(*) AS n FROM engram_links")).toBe(1);
-        expect(count(db, "SELECT count(*) AS n FROM experiences WHERE is_lesson = 0 AND examined_at IS NULL")).toBe(2);
-        expect(count(db, "SELECT count(*) AS n FROM sqlite_master WHERE name = 'idx_experiences_examined'")).toBe(1);
-      } finally {
-        db.close();
-      }
-    }
-
-    const bank = new ExperienceBank({ dbPath: path });
-    try {
-      expect(bank.getTrace("exp_legacy", at(1))).toMatchObject({ useCount: 1, linkCount: 1, isLesson: false });
-      expect(bank.briefing({ sensitivityCeiling: "work", now: at(1) }).standing.map((e) => e.id)).toEqual(["exp_partner"]);
-      expect(bank.consolidate({ now: at(1) }).examined).toBe(2);
-    } finally {
-      bank.close();
-    }
-  });
-
-
   test("a read-only handle on an origin/main registry reads traces as creation defaults", () => {
     const path = join(tempRoot, "legacy-readonly.sqlite");
     createOriginMainRegistry(path);
@@ -842,7 +1021,7 @@ describe("schema", () => {
       const bank = new ExperienceBank({ db });
       const id = engram(bank, { condition: "fresh registry" });
       expect(bank.getTrace(id, at(0, 13))).toMatchObject({ useCount: 0, state: "active" });
-      expect(count(db, "SELECT count(*) AS n FROM engram_lived_days")).toBe(1);
+      expect(count(db, "SELECT count(*) AS n FROM engram_lived_hours")).toBe(1);
       expect(count(db, "SELECT count(*) AS n FROM engram_trace")).toBe(0);
       expect(count(db, "SELECT count(*) AS n FROM engram_questions")).toBe(0);
       expect(bank.consolidate({ now: at(5) })).toEqual({

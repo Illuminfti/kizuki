@@ -8,6 +8,7 @@ import {
   generateWorld,
   objectiveDetail,
   toUnit,
+  worldConfigFor,
   worldFingerprint,
 } from "./memt-engram-eval-lib";
 import type { ReportLike, WorldConfig } from "./memt-engram-eval-lib";
@@ -90,14 +91,35 @@ describe("memt engram eval objective", () => {
     expect(worse.penalties.map((p) => p.name)).toContain("S1_mrr");
   });
 
-  test("refuses to compare reports over different seeds", () => {
+  test("refuses to compare reports over different seeds or worlds", () => {
     expect(() => objectiveDetail(report({}), { ...report({}), seeds: TEST_SEEDS })).toThrow();
+    expect(() => objectiveDetail({ ...report({}), harness: { world: "s2-noisy" } }, report({}))).toThrow();
+  });
+
+  test("the latency guard can be dropped for parameter climbs, and only the latency guard", () => {
+    const slow = report({ latency: { p95Ms: 50 }, S1: { mrr: 0.6 } });
+    const guarded = objectiveDetail(slow, report({}, false));
+    expect(guarded.penalties.map((p) => p.name).sort()).toEqual(["S1_mrr", "latency_p95"]);
+    const unguarded = objectiveDetail(slow, report({}, false), { latencyGuard: false });
+    expect(unguarded.penalties.map((p) => p.name)).toEqual(["S1_mrr"]);
+  });
+
+  test("world variants change only what they name, and the default world is the default config", () => {
+    expect(worldConfigFor("default")).toEqual(DEFAULT_WORLD_CONFIG);
+    expect(worldConfigFor("s2-noisy")).toEqual({ ...DEFAULT_WORLD_CONFIG, s2UsesPerGroup: 2, s2UseNoise: 0.4 });
+    expect(() => worldConfigFor("nope")).toThrow();
+    const noisy = generateWorld(TUNE_SEEDS[0]!, { ...SMALL, s2UsesPerGroup: 2, s2UseNoise: 0.4 });
+    const perGroup = new Map<string, number>();
+    for (const t of noisy.tasks) {
+      if (t.kind === "search-use" && t.scenario === "S2") perGroup.set(t.useKeys[0]!, (perGroup.get(t.useKeys[0]!) ?? 0) + 1);
+    }
+    expect([...perGroup.values()].every((n) => n <= 2)).toBe(true);
   });
 
   test("climb space skips excluded keys and round-trips values", () => {
-    const { space, skipped } = buildSpace({ traceWeight: 0.1, verifiedWeight: 1.2, graceLivedHours: 72, novelKnob: 0.2 });
+    const { space, skipped } = buildSpace({ tieMargin: 0.1, verifiedWeight: 1.2, graceLivedHours: 72, novelKnob: 0.2 });
     expect(skipped).toContain("verifiedWeight");
-    expect(space.map((e) => e.key)).toEqual(["graceLivedHours", "novelKnob", "traceWeight"]);
+    expect(space.map((e) => e.key)).toEqual(["graceLivedHours", "novelKnob", "tieMargin"]);
     expect(space.find((e) => e.key === "novelKnob")!.derived).toBe(true);
     for (const e of space) expect(fromUnit(e, toUnit(e, e.defaultValue))).toBeCloseTo(e.defaultValue, 4);
   });

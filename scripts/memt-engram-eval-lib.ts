@@ -43,12 +43,20 @@ export interface WorldConfig {
   readonly s2UsesPerGroup: number;
   readonly s2MassedDecoyShare: number;
   readonly s2MassedBurst: number;
+  /** Share of S2 search-uses reported against a wrong engram; the other scenarios use `useNoise`. */
+  readonly s2UseNoise: number;
   readonly s3Pairs: number;
   readonly s3OldUses: number;
   readonly s3NewUses: number;
   readonly s6Pairs: number;
   readonly s6Uses: number;
   readonly s6SpuriousPairs: number;
+  /**
+   * Active days: calendar days with any simulated write. The engine's lived
+   * time is per scope and per hour, so on an active day a scope ages only in
+   * the hours it is written (records at 08:xx, tasks at 09:00, 10:30, 12:00
+   * and 13:30), and a scope nothing touches does not age at all.
+   */
   readonly livedDays: number;
   readonly hotShare: number;
   readonly backgroundTasksPerDay: readonly [number, number];
@@ -80,6 +88,7 @@ export const DEFAULT_WORLD_CONFIG: WorldConfig = Object.freeze({
   s2UsesPerGroup: 8,
   s2MassedDecoyShare: 1 / 3,
   s2MassedBurst: 4,
+  s2UseNoise: 0.15,
   s3Pairs: 24,
   s3OldUses: 10,
   s3NewUses: 4,
@@ -99,6 +108,23 @@ export const DEFAULT_WORLD_CONFIG: WorldConfig = Object.freeze({
   awayGapDays: 180,
   consolidateEveryLivedDays: 7,
 });
+
+/**
+ * Report-only world variants. Each changes generation, so a variant is only
+ * comparable with other arms run on the same variant, never with the default
+ * baselines or the objective.
+ */
+export const WORLD_VARIANTS: Readonly<Record<string, Partial<WorldConfig>>> = {
+  default: {},
+  /** S2 with a bad reporter: 40% of uses go to a wrong engram, and the right one is used only twice. */
+  "s2-noisy": { s2UsesPerGroup: 2, s2UseNoise: 0.4 },
+};
+
+export function worldConfigFor(variant: string): WorldConfig {
+  const override = WORLD_VARIANTS[variant];
+  if (override === undefined) throw new Error(`unknown world variant ${variant}`);
+  return { ...DEFAULT_WORLD_CONFIG, ...override };
+}
 
 export const SIM_START_MS = Date.UTC(2026, 0, 5, 0, 0, 0);
 export const DAY_MS = 86_400_000;
@@ -188,7 +214,7 @@ export interface World {
   readonly seed: number;
   readonly config: WorldConfig;
   readonly engrams: readonly EngramSpec[];
-  /** Calendar day offset from SIM_START_MS of each lived day, strictly increasing. */
+  /** Calendar day offset from SIM_START_MS of each active day (see WorldConfig.livedDays), strictly increasing. */
   readonly livedCalendarDays: readonly number[];
   readonly tasks: readonly Task[];
   readonly consolidateDays: readonly number[];
@@ -961,9 +987,18 @@ export interface SeedScenarioMetrics {
   readonly S5: {
     readonly n: number;
     readonly gapDays: number;
+    /** Time away: no write anywhere for `gapDays`; every ranking must be unchanged. */
     readonly pass: boolean;
     readonly changedQueryShare: number;
     readonly maxRankChange: number;
+    /**
+     * Time lived elsewhere: after the gap one hot scope alone is busy for 30
+     * active days. Share of engrams outside it, among the S1 and S4 top-10s,
+     * whose trace changed (per-scope lived time promises 0), and share of S1
+     * queries whose top-10 changed. Report only; -1 when the tree has no trace.
+     */
+    readonly busyElsewhereTraceChangedShare: number;
+    readonly busyElsewhereS1ChangedShare: number;
   };
   readonly S6: {
     readonly status: "measured" | "not available";
@@ -1035,7 +1070,7 @@ export function aggregate(perSeed: readonly SeedScenarioMetrics[]): Aggregate {
 
 export interface ReportLike {
   readonly seeds: readonly number[];
-  readonly harness?: { readonly jobs?: number; readonly queryMode?: string };
+  readonly harness?: { readonly jobs?: number; readonly queryMode?: string; readonly world?: string };
   readonly perSeed?: readonly { readonly seed: number; readonly metrics: SeedScenarioMetrics }[];
   readonly features: { readonly recordUse: boolean };
   readonly aggregate: Aggregate;
@@ -1086,11 +1121,30 @@ function requireMean(report: ReportLike, scenario: string, metric: string): numb
  * Baseline and candidate must cover the same seeds; pairing is what makes small
  * differences meaningful.
  */
-export function objectiveDetail(report: ReportLike, baseline: ReportLike): ObjectiveDetail {
+export interface ObjectiveOptions {
+  /**
+   * Off only for parameter climbs: no EngramParams value changes how much work
+   * a search does (candidate caps, FTS, the vector scan and MMR are fixed), so
+   * between two points of one code version the p95 differs by machine noise
+   * alone. Latency is then checked per code version instead.
+   */
+  readonly latencyGuard?: boolean;
+}
+
+export function objectiveDetail(
+  report: ReportLike,
+  baseline: ReportLike,
+  options: ObjectiveOptions = {},
+): ObjectiveDetail {
   const a = [...report.seeds].sort((x, y) => x - y).join(",");
   const b = [...baseline.seeds].sort((x, y) => x - y).join(",");
   if (a !== b) {
     throw new Error(`objective needs the same seeds in report (${a}) and baseline (${b})`);
+  }
+  const worldA = report.harness?.world ?? "default";
+  const worldB = baseline.harness?.world ?? "default";
+  if (worldA !== worldB) {
+    throw new Error(`objective needs the same world in report (${worldA}) and baseline (${worldB})`);
   }
   const gains: Record<string, number> = {
     S2_mrr: requireMean(report, "S2", "mrr") - requireMean(baseline, "S2", "mrr"),
@@ -1118,7 +1172,7 @@ export function objectiveDetail(report: ReportLike, baseline: ReportLike): Objec
   guardBelow("S1_hitAt1", "S1", "hitAt1");
   guardBelow("S4_coldHitAt1", "S4", "coldHitAt1");
   guardAbove("S4_hotIntrusionAt5", "S4", "hotIntrusionAt5");
-  {
+  if (options.latencyGuard !== false) {
     const cand = requireMean(report, "latency", "p95Ms");
     const base = requireMean(baseline, "latency", "p95Ms");
     const limit = base * LATENCY_RATIO_LIMIT + LATENCY_SLACK_MS;
@@ -1173,8 +1227,8 @@ export function objectiveDetail(report: ReportLike, baseline: ReportLike): Objec
   return { score, gains, penalties, warnings, seedConsistency };
 }
 
-export function objective(report: ReportLike, baseline: ReportLike): number {
-  return objectiveDetail(report, baseline).score;
+export function objective(report: ReportLike, baseline: ReportLike, options: ObjectiveOptions = {}): number {
+  return objectiveDetail(report, baseline, options).score;
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,7 +1243,8 @@ export interface ParamRange {
 
 /**
  * Declared search ranges, keyed by dotted path into DEFAULT_ENGRAM_PARAMS
- * (names as of packages/memt/src/engram.ts on 2026-12-02). Only keys present in
+ * (names as of packages/memt/src/engram.ts on 2026-12-02, after the
+ * margin-gated tie-break and the per-scope hour clock). Only keys present in
  * the loaded defaults are searched. A numeric key that is neither declared nor
  * excluded gets a derived range (deriveRange) and is listed under
  * derivedRangeKeys in the climb output, so a reviewer can pin it here.
@@ -1198,25 +1253,34 @@ export const PARAM_RANGES: Readonly<Record<string, ParamRange>> = {
   initialStrength: { min: 0.1, max: 0.9 },
   initialStability: { min: 0, max: 0.5 },
   initialAccessibility: { min: 0.1, max: 0.9 },
-  decayRate: { min: 0.001, max: 0.05, scale: "log" },
-  stabilityProtection: { min: 0.5, max: 6 },
+  // Per lived hour of the engram's own scope; a quiet scope lives only a few hours a day.
+  decayRate: { min: 0.001, max: 0.5, scale: "log" },
+  stabilityProtection: { min: 0, max: 6 },
   linkShieldMax: { min: 0, max: 0.9 },
   linkShieldBase: { min: 0, max: 0.5 },
   linkShieldSlope: { min: 0, max: 0.5 },
-  strengthDecayShare: { min: 0.01, max: 0.5, scale: "log" },
+  strengthDecayShare: { min: 0.01, max: 2, scale: "log" },
   graceLivedHours: { min: 0, max: 168, integer: true },
   graceAccessibility: { min: 0, max: 0.8 },
   useStrengthGain: { min: 0.01, max: 0.2, scale: "log" },
   useAccessibility: { min: 0.3, max: 1 },
-  stabilityGainBase: { min: 0.002, max: 0.05, scale: "log" },
+  stabilityGainBase: { min: 0.002, max: 0.2, scale: "log" },
   stabilityGainLogSlope: { min: 0, max: 2 },
-  stabilityGainCap: { min: 0.005, max: 0.1, scale: "log" },
-  spacingLivedHours: { min: 1, max: 96 },
+  stabilityGainCap: { min: 0.005, max: 0.5, scale: "log" },
+  spacingLivedHours: { min: 0.25, max: 48, scale: "log" },
   stabilityCap: { min: 0.3, max: 1 },
   newLinkWeight: { min: 0.05, max: 1 },
   linkReinforcement: { min: 0, max: 0.3 },
-  traceWeight: { min: 0, max: 0.5 },
+  tieMargin: { min: 0.01, max: 0.6, scale: "log" },
+  tieBoostMax: { min: 0.01, max: 1, scale: "log" },
+  useCountScale: { min: 0.5, max: 20, scale: "log" },
   traceAccessibilityShare: { min: 0, max: 1 },
+  spreadHopDecay: { min: 0.1, max: 1 },
+  spreadSupportsWeight: { min: 0, max: 1 },
+  spreadDistilledWeight: { min: 0, max: 1 },
+  spreadCoActivatedWeight: { min: 0, max: 1 },
+  spreadContradictsWeight: { min: 0, max: 1 },
+  spreadMinActivation: { min: 0.01, max: 0.5, scale: "log" },
 };
 
 /**
@@ -1237,6 +1301,9 @@ export const EXCLUDED_PARAMS: Readonly<Record<string, string>> = {
   fadingBelow: "state label only; no ranking effect measured here",
   dormantBelow: "state label only; no ranking effect measured here",
   coActivationLimit: "no scenario reports more than two engrams per call",
+  spreadSupportsWeight: "no scenario forms supports links",
+  spreadDistilledWeight: "no scenario answers lesson questions, so no distilled_into links form",
+  spreadContradictsWeight: "no scenario answers fact questions, so no contradicts links form",
 };
 
 export interface SpaceEntry extends ParamRange {

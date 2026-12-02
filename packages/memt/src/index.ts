@@ -109,6 +109,7 @@ export {
   DEFAULT_ENGRAM_PARAMS,
   createLivedClock,
   engramState,
+  hourEpoch,
   initialTrace,
   livedHoursAt,
   livedHoursBetween,
@@ -116,7 +117,8 @@ export {
   reinforceTrace,
   replayTrace,
   resolveEngramParams,
-  traceFactor,
+  tieBreak,
+  useSignal,
 } from "./engram";
 export type {
   EngramParams,

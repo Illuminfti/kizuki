@@ -194,8 +194,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS experiences_fts USING fts5(
 INSERT INTO experiences_fts(experiences_fts, rank)
   VALUES('rank', 'bm25(0.0, 2.5, 2.0, 3.0, 2.5, 1.0)');
 
-CREATE TABLE IF NOT EXISTS engram_lived_days (
-  day TEXT PRIMARY KEY CHECK (length(day) = 10)
+CREATE TABLE IF NOT EXISTS engram_lived_hours (
+  scope_key TEXT NOT NULL,
+  hour INTEGER NOT NULL CHECK (hour >= 0),
+  PRIMARY KEY (scope_key, hour)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS engram_uses (
@@ -215,6 +217,7 @@ CREATE TABLE IF NOT EXISTS engram_trace (
   accessibility REAL NOT NULL CHECK (accessibility >= 0.0 AND accessibility <= 1.0),
   as_of_lived_hours REAL NOT NULL CHECK (as_of_lived_hours >= 0.0),
   use_count INTEGER NOT NULL CHECK (use_count >= 1),
+  spaced_uses REAL NOT NULL CHECK (spaced_uses >= 0.0),
   last_used_at TEXT NOT NULL
 ) STRICT;
 
@@ -417,7 +420,7 @@ export function hasEngramSchema(db: Database): boolean {
   const tables = db
     .query<{ n: number }, []>(
       `SELECT count(*) AS n FROM sqlite_master WHERE type = 'table'
-         AND name IN ('engram_lived_days', 'engram_uses', 'engram_trace', 'engram_links', 'engram_questions')`,
+         AND name IN ('engram_lived_hours', 'engram_uses', 'engram_trace', 'engram_links', 'engram_questions')`,
     )
     .get();
   if (tables?.n !== 5) return false;
