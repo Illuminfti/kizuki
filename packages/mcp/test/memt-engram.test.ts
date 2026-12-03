@@ -574,4 +574,110 @@ describe("engrams over memt_experience, memt_recall and context_packet", () => {
     const repeatPass = ok(await call(agent, "memt_experience", { action: "consolidate" }));
     expect(repeatPass["purged"]).toBe(0);
   });
+
+  test("session packet briefing enforces live purge custody and scoped agent subject, type, and time grants", async () => {
+    const { running, engine } = liveWithEngine();
+    const owner = await connect(running.owner(), engine);
+    const agent = await connect(running.agent("reader-personal"), engine);
+
+    // Record an ungrounded engram and an engram citing the live fixture event.
+    const ungrounded = engine.experiences.recordExperience({
+      domain: "ops",
+      scope_key: "general",
+      sensitivity: "public",
+      condition: "ungrounded routine check",
+      recommendation: "run the ungrounded routine checklist",
+      outcome: "verified",
+      confidence: 0.9,
+    }).experience.id;
+    engine.experiences.setStanding(ungrounded, true);
+
+    const liveCited = engine.experiences.recordExperience({
+      domain: "ops",
+      scope_key: "general",
+      sensitivity: "public",
+      condition: "live cited fixture check",
+      recommendation: "follow the live cited event guidance",
+      outcome: "verified",
+      citations: [`event:${running.eventId}`],
+      confidence: 0.92,
+    }).experience.id;
+    engine.experiences.setStanding(liveCited, true);
+
+    const purgedCited = engine.experiences.recordExperience({
+      domain: "ops",
+      scope_key: "general",
+      sensitivity: "public",
+      condition: "purged evidence check",
+      recommendation: "never leak purged event recommendation",
+      outcome: "verified",
+      citations: ["event:ev_live_purged_briefing"],
+      confidence: 0.95,
+    }).experience.id;
+    engine.experiences.setStanding(purgedCited, true);
+
+    running.db.query(
+      `INSERT INTO event_purges (receipt_id, event_id, connector_id, reason, purged_at)
+       VALUES (?, ?, 'fixture', 'owner_erasure', '2026-10-03T00:00:00Z')`,
+    ).run("rcpt_purge_briefing", "ev_live_purged_briefing");
+
+    // 1. Even before consolidate runs, the purged-citation engram is withheld for both owner and agent.
+    const ownerPkt = ok(await call(owner, "context_packet", { purpose: "session", query: "purged evidence", budget_tokens: 2000 }));
+    const ownerMd = (ownerPkt["data"] as { packet_md: string }).packet_md;
+    expect(ownerMd).toContain("live cited event guidance");
+    expect(ownerMd).toContain("ungrounded routine checklist");
+    expect(ownerMd).not.toContain("never leak purged event recommendation");
+
+    // 2. Empty subject grant must disclose zero engrams in context_packet (both briefing and procedural lines).
+    setGrant(running.db, "reader-personal", {
+      ceiling: "personal",
+      tools: ["search", "context_packet"],
+      subjects: [],
+    });
+    const emptySubjPkt = ok(await call(agent, "context_packet", { purpose: "session", query: "routine", budget_tokens: 2000 }));
+    const emptySubjMd = (emptySubjPkt["data"] as { result: { data: { packetMd: string } } }).result.data.packetMd;
+    expect(emptySubjMd).not.toContain("ungrounded routine checklist");
+    expect(emptySubjMd).not.toContain("live cited event guidance");
+    expect(emptySubjMd).not.toContain("never leak purged event recommendation");
+
+    // 3. Empty types grant must also disclose zero engrams.
+    setGrant(running.db, "reader-personal", {
+      ceiling: "personal",
+      tools: ["search", "context_packet"],
+      subjects: null,
+      types: [],
+    });
+    const emptyTypePkt = ok(await call(agent, "context_packet", { purpose: "session", query: "routine", budget_tokens: 2000 }));
+    const emptyTypeMd = (emptyTypePkt["data"] as { result: { data: { packetMd: string } } }).result.data.packetMd;
+    expect(emptyTypeMd).not.toContain("ungrounded routine checklist");
+    expect(emptyTypeMd).not.toContain("live cited event guidance");
+
+    // 4. Matching type grant admits ONLY the live event-backed engram and withholds ungrounded/purged ones.
+    const evRow = running.db.query<{ kind: string; occurred_at: string }, [string]>(
+      "SELECT kind, occurred_at FROM events WHERE event_id = ?",
+    ).get(running.eventId)!;
+    setGrant(running.db, "reader-personal", {
+      ceiling: "personal",
+      tools: ["search", "context_packet"],
+      subjects: null,
+      types: [evRow.kind],
+    });
+    const typedPkt = ok(await call(agent, "context_packet", { purpose: "session", query: "cited", budget_tokens: 2000 }));
+    const typedMd = (typedPkt["data"] as { result: { data: { packetMd: string } } }).result.data.packetMd;
+    expect(typedMd).toContain("live cited event guidance");
+    expect(typedMd).not.toContain("ungrounded routine checklist");
+    expect(typedMd).not.toContain("never leak purged event recommendation");
+
+    // 5. Out-of-window time grant withholds the live cited event engram as well.
+    setGrant(running.db, "reader-personal", {
+      ceiling: "personal",
+      tools: ["search", "context_packet"],
+      subjects: null,
+      types: [evRow.kind],
+      since: "2099-01-01T00:00:00Z",
+    });
+    const futurePkt = ok(await call(agent, "context_packet", { purpose: "session", query: "cited", budget_tokens: 2000 }));
+    const futureMd = (futurePkt["data"] as { result: { data: { packetMd: string } } }).result.data.packetMd;
+    expect(futureMd).not.toContain("live cited event guidance");
+  });
 });

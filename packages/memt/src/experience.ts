@@ -197,6 +197,15 @@ export interface ConsolidatePassReport {
   readonly questionsRetired: number;
 }
 
+export interface EngramBriefingCandidate {
+  readonly id: string;
+  readonly domain: string;
+  readonly scopeKey: string;
+  readonly sensitivity: MemtSensitivity;
+  readonly citations: readonly string[];
+  readonly createdAt: string;
+}
+
 export interface EngramBriefingInput {
   readonly sensitivityCeiling: MemtSensitivity;
   readonly scopeKey?: string;
@@ -204,6 +213,8 @@ export interface EngramBriefingInput {
   /** Hard cap on `text`; default 2000, accepted range 200 to 20000. */
   readonly maxChars?: number;
   readonly now?: Date;
+  /** Optional caller-supplied authorization filter applied to every engram and open question. */
+  readonly allow?: (candidate: EngramBriefingCandidate) => boolean;
 }
 
 export interface MarkOutcomeOptions {
@@ -3958,48 +3969,93 @@ export class ExperienceBank {
     const newestFirst = (a: ExperienceHitRow, b: ExperienceHitRow, key: (r: ExperienceHitRow) => string) =>
       key(b).localeCompare(key(a)) || compareIds(a.id, b.id);
 
+    const allow = input.allow;
+    const isAllowedRow = (row: ExperienceHitRow): boolean => {
+      if (allow === undefined) return true;
+      return allow({
+        id: row.id,
+        domain: row.domain,
+        scopeKey: row.scope_key,
+        sensitivity: isMemtSensitivity(row.sensitivity) ? row.sensitivity : "private",
+        citations: parseCitationsJson(row.citations_json),
+        createdAt: row.created_at,
+      });
+    };
+    const scanCap = allow === undefined ? BRIEFING_SECTION_CAP : 200;
+    const recentScanCap = allow === undefined ? BRIEFING_RECENT_CANDIDATES : 200;
+
     const standing = rowsFor(
       `SELECT e.id FROM experiences e WHERE e.standing = 1 AND ${where}
        ORDER BY e.updated_at DESC, e.id ASC`,
-      BRIEFING_SECTION_CAP,
-    ).sort((a, b) => newestFirst(a, b, (r) => r.updated_at));
+      scanCap,
+    )
+      .filter(isAllowedRow)
+      .sort((a, b) => newestFirst(a, b, (r) => r.updated_at))
+      .slice(0, BRIEFING_SECTION_CAP);
     const lessons = rowsFor(
       `SELECT e.id FROM experiences e WHERE e.is_lesson = 1 AND ${where}
        ORDER BY e.created_at DESC, e.id ASC`,
-      BRIEFING_SECTION_CAP,
-    ).sort((a, b) => newestFirst(a, b, (r) => r.created_at));
+      scanCap,
+    )
+      .filter(isAllowedRow)
+      .sort((a, b) => newestFirst(a, b, (r) => r.created_at))
+      .slice(0, BRIEFING_SECTION_CAP);
     const recentById = new Map<string, ExperienceHitRow>();
     for (const row of [
       ...rowsFor(
         `SELECT e.id FROM experiences e WHERE e.standing = 0 AND e.is_lesson = 0 AND ${where}
          ORDER BY e.created_at DESC, e.id ASC`,
-        BRIEFING_RECENT_CANDIDATES,
+        recentScanCap,
       ),
       ...rowsFor(
         `SELECT t.experience_id AS id FROM engram_trace t JOIN experiences e ON e.id = t.experience_id
          WHERE e.standing = 0 AND e.is_lesson = 0 AND ${where}
          ORDER BY t.last_used_at DESC, t.experience_id ASC`,
-        BRIEFING_RECENT_CANDIDATES,
+        recentScanCap,
       ),
     ]) {
+      if (!isAllowedRow(row)) continue;
       recentById.set(row.id, row);
     }
     const recent = [...recentById.values()]
       .sort((a, b) => newestFirst(a, b, touchedAt))
       .slice(0, BRIEFING_SECTION_CAP);
 
+    const openCandidates = this.openQuestions({
+      sensitivityCeiling: input.sensitivityCeiling,
+      ...(scopeKey.length > 0 ? { scopeKey } : {}),
+      ...(domain.length > 0 ? { domain } : {}),
+      limit: allow === undefined ? 1 : MAX_OPEN_QUESTIONS,
+    });
+    let question: EngramQuestion | null = null;
+    for (const candidate of openCandidates) {
+      if (allow === undefined) {
+        question = candidate;
+        break;
+      }
+      const sourceRow = this.stmtGetByIdFull.get(candidate.experienceId);
+      if (sourceRow === null) continue;
+      if (
+        allow({
+          id: sourceRow.id,
+          domain: sourceRow.domain,
+          scopeKey: sourceRow.scope_key,
+          sensitivity: isMemtSensitivity(sourceRow.sensitivity) ? sourceRow.sensitivity : "private",
+          citations: parseCitationsJson(sourceRow.citations_json),
+          createdAt: sourceRow.created_at,
+        })
+      ) {
+        question = candidate;
+        break;
+      }
+    }
+
     return renderEngramBriefing(
       {
         standing: standing.map(toBriefing),
         recent: recent.map(toBriefing),
         lessons: lessons.map(toBriefing),
-        question:
-          this.openQuestions({
-            sensitivityCeiling: input.sensitivityCeiling,
-            ...(scopeKey.length > 0 ? { scopeKey } : {}),
-            ...(domain.length > 0 ? { domain } : {}),
-            limit: 1,
-          })[0] ?? null,
+        question,
       },
       maxChars,
     );

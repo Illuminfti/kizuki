@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -366,6 +367,13 @@ describe("Kizuki Mind Explorer portable server smoke suite", () => {
 
       const useRes = await postInteract({ mode: "memt", input: "", engramAction: "used", id, session: "explorer-test" });
       expect(useRes.status).toBe(200);
+      const useBody = (await useRes.json()) as { summary?: string };
+      expect(useBody.summary).toContain("Recorded use");
+
+      const repeatUseRes = await postInteract({ mode: "memt", input: "", engramAction: "used", id, session: "explorer-test" });
+      expect(repeatUseRes.status).toBe(200);
+      const repeatUseBody = (await repeatUseRes.json()) as { summary?: string };
+      expect(repeatUseBody.summary).toContain("Already recorded use");
 
       const dreamRes = await postInteract({ mode: "memt", input: "", engramAction: "dream" });
       expect(dreamRes.status).toBe(200);
@@ -393,6 +401,32 @@ describe("Kizuki Mind Explorer portable server smoke suite", () => {
       const dryDreamBody = (await dryDreamRes.json()) as { dryRun?: boolean; action?: string };
       expect(dryDreamBody.dryRun).toBe(true);
       expect(dryDreamBody.action).toBe("engram_dream");
+
+      // Seed an open lesson question and verify end-to-end lesson distillation via engramAction=answer.
+      const qId = "q_explorer_lesson_1";
+      const regDb = new Database(join(engramVault, ".kizuki", "memt", "registry.sqlite"));
+      try {
+        regDb
+          .query(
+            `INSERT INTO engram_questions (id, experience_id, kind, status, asked_at, surfaced_count)
+             VALUES (?, ?, 'lesson', 'open', '2026-10-01T00:00:00Z', 0)`,
+          )
+          .run(qId, id);
+      } finally {
+        regDb.close();
+      }
+      const answerRes = await postInteract({
+        mode: "memt",
+        input: "",
+        engramAction: "answer",
+        id: qId,
+        session: "explorer-test-answer",
+        answer: "Always confirm port release before restarting loopback services.",
+      });
+      expect(answerRes.status).toBe(200);
+      const answerBody = (await answerRes.json()) as { action?: string; ok?: boolean };
+      expect(answerBody.ok).toBe(true);
+      expect(answerBody.action).toBe("engram_answer");
     } finally {
       try {
         engramApp?.close();

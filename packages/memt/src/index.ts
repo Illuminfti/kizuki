@@ -149,6 +149,7 @@ export type {
   ConsolidatePassInput,
   ConsolidatePassReport,
   EngramAnswerVerdict,
+  EngramBriefingCandidate,
   EngramBriefingInput,
   EngramLink,
   EngramLinkRelation,

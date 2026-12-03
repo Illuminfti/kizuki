@@ -40,4 +40,6 @@ export { CANON_RECOVERY_RESOLUTIONS_PATH, readCanonRecoveryResolutions } from ".
 export type { CanonRecoveryResolutionRecord } from "./canon/stage-recovery";
 export { trimServingCaches } from "./serving/canon";
 export { packetTokens } from "./serving/packet-tokenizer";
+export { createEngramEvidenceAuthorizer } from "./serving/engram-auth";
+export type { EngramAuthCandidate } from "./serving/engram-auth";
 export type { MemtHealthSnapshot } from "./serving/types";

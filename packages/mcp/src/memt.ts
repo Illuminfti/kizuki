@@ -16,7 +16,7 @@ import type {
   ServeContext,
   Tool,
 } from "@kizuki/core";
-import { createRedactor, listPurgedEventIds, packetTokens } from "@kizuki/core/internal";
+import { createEngramEvidenceAuthorizer, createRedactor, listPurgedEventIds, packetTokens } from "@kizuki/core/internal";
 import type { MemtHealthSnapshot } from "@kizuki/core/internal";
 import { ENVELOPE_V2_SCHEMA } from "@kizuki/core/world";
 import type { EnvelopeV2 } from "@kizuki/core/world";
@@ -1827,7 +1827,13 @@ export function createMemtBridge(
   } => {
     const ceiling = toMemtSensitivity(principal.grant.ceiling);
     const engine = getEngine();
-    const briefing = engine.briefing({ sensitivityCeiling: ceiling });
+    const rawPurpose = asString(args["purpose"]);
+    const sourcePurpose =
+      rawPurpose === "session" || rawPurpose === "recall" || rawPurpose === "correction" || rawPurpose === "audit"
+        ? rawPurpose
+        : "session";
+    const allow = createEngramEvidenceAuthorizer({ ...ctx, principal, sourcePurpose }, principal);
+    const briefing = engine.briefing({ sensitivityCeiling: ceiling, allow });
     const { rawQuery, personSubject } = resolveContextPacketQueryAndPerson(principal, args);
     if (rawQuery.trim().length === 0) {
       return { proceduralLines: [], collabLines: [], briefing };
@@ -1839,9 +1845,9 @@ export function createMemtBridge(
         query: rawQuery,
         sensitivityCeiling: ceiling,
         outcomes: ["verified", "observed"],
-        limit: 6,
+        limit: 12,
       })
-      .filter((hit) => hit.score > 0 && hit.experience.confidence >= 0.65)
+      .filter((hit) => hit.score > 0 && hit.experience.confidence >= 0.65 && allow({ citations: hit.experience.citations }))
       .slice(0, 3);
 
     const proceduralLines = hits.map((hit) => {

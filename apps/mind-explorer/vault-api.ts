@@ -4895,12 +4895,18 @@ export class KizukiVaultApi {
             throw new Error(cleanText(res.stderr || res.stdout || "kizuki memt engram used failed", 300));
           }
           this.invalidateCaches();
+          const parsed = this.parseCliJson(res.stdout);
+          const dataObj = parsed.data as { reinforced?: unknown } | undefined;
+          const reinforced = Array.isArray(dataObj?.reinforced) ? dataObj.reinforced : [];
           return {
             ok: true,
             mode: "memt",
             action: "engram_used",
-            receipt: this.parseCliJson(res.stdout),
-            summary: `Recorded use for engram ${id}.`,
+            receipt: parsed,
+            summary:
+              reinforced.length > 0
+                ? `Recorded use for engram ${id}.`
+                : `Already recorded use for engram ${id} in session ${session}.`,
           };
         }
 

@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { OWNER, listCanonPagesReport, serveSearch } from "@kizuki/core";
-import { listPurgedEventIds } from "@kizuki/core/internal";
+import { createEngramEvidenceAuthorizer, listPurgedEventIds } from "@kizuki/core/internal";
 import {
   ENGRAM_ANSWER_VERDICTS,
   EXPERIENCE_OUTCOMES,
@@ -1163,11 +1163,16 @@ export const memtCommand: Command = {
         io,
         async ctx => {
           const config = loadMemtConfig(ctx.vaultPath, io.env);
+          const allow = createEngramEvidenceAuthorizer(
+            { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, sourcePurpose: "session" },
+            OWNER,
+          );
           const input = {
             sensitivityCeiling: ceiling,
             ...(scopeKey !== undefined ? { scopeKey } : {}),
             ...(domain !== undefined ? { domain } : {}),
             maxChars,
+            allow,
           };
           const briefing = existsSync(config.registryPath)
             ? withReadOnlyBank(config.registryPath, bank => bank.briefing(input))

@@ -1035,8 +1035,14 @@
     if (usedBtn) {
       const id = usedBtn.getAttribute('data-engram-used');
       usedBtn.disabled = true;
-      runEngramAction({ engramAction: 'used', id }, () => {
-        if (B()) B().toast('Recorded engram use for this session', 'success');
+      runEngramAction({ engramAction: 'used', id }, (res) => {
+        const reinforced = (res && res.receipt && res.receipt.data && res.receipt.data.reinforced) || [];
+        if (B()) {
+          B().toast(
+            reinforced.length > 0 ? 'Recorded engram use for this session' : 'Already marked used for this session',
+            reinforced.length > 0 ? 'success' : 'info'
+          );
+        }
       }).finally(() => { usedBtn.disabled = false; });
       return;
     }

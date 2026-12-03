@@ -167,8 +167,17 @@ JXA
 }
 
 find_bundle_pid() {
-  local target="$1"
-  ps -axo pid=,comm= | awk -v exe="$target" '$2 == exe { print $1; exit }'
+  local target="$1" real_target=""
+  if [[ -e "$target" ]]; then
+    real_target="$(cd "$(dirname -- "$target")" && printf '%s/%s' "$(pwd -P)" "$(basename -- "$target")")"
+  fi
+  ps -axww -o pid=,comm= | awk -v exe="$target" -v rexe="$real_target" '
+    {
+      pid = $1
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+      if ($0 == exe || (rexe != "" && $0 == rexe)) { print pid; exit }
+    }
+  '
 }
 
 smoke() {
