@@ -237,6 +237,21 @@ CREATE TABLE IF NOT EXISTS engram_links (
 CREATE INDEX IF NOT EXISTS idx_engram_links_target
   ON engram_links(target_id);
 
+CREATE TABLE IF NOT EXISTS engram_interference (
+  experience_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  cause_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  session_key TEXT NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (experience_id, cause_id, session_key),
+  CHECK (experience_id != cause_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_engram_interference_since
+  ON engram_interference(experience_id, at);
+
+CREATE INDEX IF NOT EXISTS idx_engram_interference_cause
+  ON engram_interference(cause_id);
+
 CREATE INDEX IF NOT EXISTS idx_engram_trace_last_used
   ON engram_trace(last_used_at);
 
@@ -420,10 +435,11 @@ export function hasEngramSchema(db: Database): boolean {
   const tables = db
     .query<{ n: number }, []>(
       `SELECT count(*) AS n FROM sqlite_master WHERE type = 'table'
-         AND name IN ('engram_lived_hours', 'engram_uses', 'engram_trace', 'engram_links', 'engram_questions')`,
+         AND name IN ('engram_lived_hours', 'engram_uses', 'engram_trace', 'engram_links', 'engram_interference',
+           'engram_questions')`,
     )
     .get();
-  if (tables?.n !== 5) return false;
+  if (tables?.n !== 6) return false;
   const columns = db
     .query<{ n: number }, []>(
       `SELECT count(*) AS n FROM pragma_table_info('experiences')

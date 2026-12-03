@@ -3,28 +3,37 @@
  * on spaced use and fades in lived time, and the margin-gated tie-break the
  * trace contributes to ranking. Pure and deterministic: every function takes
  * time as an argument.
+ *
+ * The trace runs on two timescales. Accessibility is the fast recency signal
+ * that ranking reads. Strength is the slow retention signal that the
+ * lifecycle state (and so the questions and the briefing labels) reads.
  */
 
 export interface EngramParams {
   readonly initialStrength: number;
   readonly initialStability: number;
   readonly initialAccessibility: number;
-  /** Accessibility decay per lived hour before stability and link shielding. */
+  /** Strength decay per lived hour before stability and link shielding: how fast an unused engram fades. */
   readonly decayRate: number;
-  /** `eff = decayRate * exp(-stabilityProtection * stability)`. */
+  /** Accessibility decay per lived hour before stability and link shielding: how fast the ranking forgets a use. */
+  readonly accessibilityDecayRate: number;
+  /** Both rates are multiplied by `exp(-stabilityProtection * stability)`. */
   readonly stabilityProtection: number;
-  /** With n > 0 links: `eff *= 1 - linkShieldMax * min(1, linkShieldBase + linkShieldSlope * ln(1 + n))`. */
+  /** With n > 0 links both rates are multiplied by `1 - linkShieldMax * min(1, linkShieldBase + linkShieldSlope * ln(1 + n))`. */
   readonly linkShieldMax: number;
   readonly linkShieldBase: number;
   readonly linkShieldSlope: number;
-  /** Strength decays at this share of the accessibility rate. */
-  readonly strengthDecayShare: number;
   /** An engram younger than this many lived hours keeps accessibility at or above `graceAccessibility`. */
   readonly graceLivedHours: number;
   readonly graceAccessibility: number;
   /** Strength gained by a fully spaced use; a massed use gains `spacing` of it. */
   readonly useStrengthGain: number;
   readonly useAccessibility: number;
+  /**
+   * Share of accessibility an engram loses for each distinct close competitor
+   * (see `ExperienceBank.recordUse`) used since its own last use; its next use restores it.
+   */
+  readonly interference: number;
   /** Stability gain per use: `spacing * min(stabilityGainCap, stabilityGainBase * (1 + stabilityGainLogSlope * ln(1 + priorSpacedUses)))`. */
   readonly stabilityGainBase: number;
   readonly stabilityGainLogSlope: number;
@@ -36,6 +45,7 @@ export interface EngramParams {
    */
   readonly spacingLivedHours: number;
   readonly stabilityCap: number;
+  /** Lifecycle thresholds on strength. */
   readonly fadingBelow: number;
   readonly dormantBelow: number;
   readonly newLinkWeight: number;
@@ -51,8 +61,6 @@ export interface EngramParams {
   readonly tieBoostMax: number;
   /** Spaced uses at which the use term reaches `1 - 1/e`. */
   readonly useCountScale: number;
-  /** Share of the use term carried by accessibility; the rest is strength. */
-  readonly traceAccessibilityShare: number;
   /** Score multiplier `confidenceFloor + (1 - confidenceFloor) * confidence`. */
   readonly confidenceFloor: number;
   readonly verifiedWeight: number;
@@ -70,27 +78,32 @@ export interface EngramParams {
 }
 
 /**
- * Tuned with scripts/memt-engram-eval.ts on its tune seeds (2026-12-02), then
- * backed off along the tie-break's reach until every guardrail also held on
- * the test seeds. Outcome weights, the confidence floor, the state thresholds
- * and the co-activation limit were not tuned: the simulation cannot see them.
+ * Round two (2026-12-02): climbed with scripts/memt-engram-eval.ts on its tune
+ * seeds over two world shapes, then backed off along the tie-break's reach
+ * (tieMargin) until every guardrail held on the validation seeds with a 15%
+ * longer reach as well. Strength's params (decayRate, initialStrength,
+ * useStrengthGain and the state thresholds) were set from the lifecycle
+ * report, not climbed: strength never reaches ranking. Outcome weights, the
+ * confidence floor and the co-activation limit were not tuned: the
+ * simulation cannot see them.
  */
 export const DEFAULT_ENGRAM_PARAMS: EngramParams = Object.freeze({
   initialStrength: 0.5,
-  initialStability: 0,
+  initialStability: 0.125,
   initialAccessibility: 0.5,
-  decayRate: 0.125743,
+  decayRate: 0.006,
+  accessibilityDecayRate: 0.125743,
   stabilityProtection: 3.125,
   linkShieldMax: 0.275,
-  linkShieldBase: 0.075,
-  linkShieldSlope: 0.2,
-  strengthDecayShare: 0.5,
+  linkShieldBase: 0.0125,
+  linkShieldSlope: 0,
   graceLivedHours: 30,
   graceAccessibility: 0.2,
   useStrengthGain: 0.105737,
   useAccessibility: 0.8,
+  interference: 0.475,
   stabilityGainBase: 0.00948683,
-  stabilityGainLogSlope: 0.5,
+  stabilityGainLogSlope: 1.75,
   stabilityGainCap: 0.1,
   spacingLivedHours: 3.72242,
   stabilityCap: 0.9,
@@ -99,21 +112,20 @@ export const DEFAULT_ENGRAM_PARAMS: EngramParams = Object.freeze({
   newLinkWeight: 0.775,
   linkReinforcement: 0.175,
   coActivationLimit: 15,
-  tieMargin: 0.250242,
-  tieBoostMax: 0.6,
-  useCountScale: 3,
-  traceAccessibilityShare: 1,
+  tieMargin: 0.15,
+  tieBoostMax: 1,
+  useCountScale: 0.5,
   confidenceFloor: 0.5,
   verifiedWeight: 1.2,
   observedWeight: 1.0,
   failedWeight: 0.4,
   supersededWeight: 0.2,
-  spreadHopDecay: 0.95,
+  spreadHopDecay: 1,
   spreadSupportsWeight: 1.0,
   spreadDistilledWeight: 0.9,
   spreadCoActivatedWeight: 0.975,
   spreadContradictsWeight: 0.5,
-  spreadMinActivation: 0.353552,
+  spreadMinActivation: 0.5,
 });
 
 /** Accepted range per param, `[min, max]`; a third element `true` excludes the minimum. */
@@ -122,15 +134,16 @@ const PARAM_BOUNDS: Readonly<Record<keyof EngramParams, readonly [number, number
   initialStability: [0, 1],
   initialAccessibility: [0, 1],
   decayRate: [0, Infinity],
+  accessibilityDecayRate: [0, Infinity],
   stabilityProtection: [0, Infinity],
   linkShieldMax: [0, 1],
   linkShieldBase: [0, Infinity],
   linkShieldSlope: [0, Infinity],
-  strengthDecayShare: [0, Infinity],
   graceLivedHours: [0, Infinity],
   graceAccessibility: [0, 1],
   useStrengthGain: [0, 1],
   useAccessibility: [0, 1, true],
+  interference: [0, 1],
   stabilityGainBase: [0, Infinity],
   stabilityGainLogSlope: [0, Infinity],
   stabilityGainCap: [0, 1, true],
@@ -144,7 +157,6 @@ const PARAM_BOUNDS: Readonly<Record<keyof EngramParams, readonly [number, number
   tieMargin: [0, 1, true],
   tieBoostMax: [0, 1],
   useCountScale: [0, Infinity, true],
-  traceAccessibilityShare: [0, 1],
   confidenceFloor: [0, 1],
   verifiedWeight: [0, Infinity],
   observedWeight: [0, Infinity],
@@ -276,21 +288,23 @@ export function initialTrace(createdLivedHours: number, params: EngramParams): T
   };
 }
 
-function decayPerLivedHour(stability: number, linkCount: number, params: EngramParams): number {
-  let eff = params.decayRate * Math.exp(-params.stabilityProtection * stability);
+/** The factor stability and links apply to both decay rates. */
+function decayShield(stability: number, linkCount: number, params: EngramParams): number {
+  let shield = Math.exp(-params.stabilityProtection * stability);
   if (linkCount > 0) {
-    eff *= 1 - params.linkShieldMax *
+    shield *= 1 - params.linkShieldMax *
       Math.min(1, params.linkShieldBase + params.linkShieldSlope * Math.log1p(linkCount));
   }
-  return eff;
+  return shield;
 }
 
 /**
  * One reinforcement. The decay since the previous use runs unshielded so the
- * cached row depends on the use log alone; links shield only the stretch
- * since the last use, at projection time. Spacing scales the strength gain,
- * the stability gain and the use's weight in `spacedUses`; accessibility is
- * restored by any use.
+ * cached row depends on the use log alone; links shield, and competitor uses
+ * demote, only the stretch since the last use, at projection time. Spacing
+ * scales the strength gain, the stability gain and the use's weight in
+ * `spacedUses`. Any use restores accessibility, and lifts strength at least
+ * back to where a new engram starts, so an engram in use is never left fading.
  */
 export function reinforceTrace(
   prev: TraceState,
@@ -299,7 +313,7 @@ export function reinforceTrace(
   params: EngramParams,
 ): TraceState {
   const dt = Math.max(0, usedLivedHours - prev.asOfLivedHours);
-  const eff = decayPerLivedHour(prev.stability, 0, params);
+  const shield = decayShield(prev.stability, 0, params);
   const spacing = Math.min(1, dt / params.spacingLivedHours);
   const gain = Math.min(
     params.stabilityGainCap,
@@ -308,10 +322,16 @@ export function reinforceTrace(
   return {
     strength: Math.min(
       1,
-      prev.strength * Math.exp(-eff * params.strengthDecayShare * dt) + spacing * params.useStrengthGain,
+      Math.max(
+        params.initialStrength,
+        prev.strength * Math.exp(-params.decayRate * shield * dt) + spacing * params.useStrengthGain,
+      ),
     ),
     stability: Math.min(params.stabilityCap, prev.stability + spacing * gain),
-    accessibility: Math.min(1, Math.max(prev.accessibility * Math.exp(-eff * dt), params.useAccessibility)),
+    accessibility: Math.min(
+      1,
+      Math.max(prev.accessibility * Math.exp(-params.accessibilityDecayRate * shield * dt), params.useAccessibility),
+    ),
     asOfLivedHours: Math.max(prev.asOfLivedHours, usedLivedHours),
     useCount: prev.useCount + 1,
     spacedUses: prev.spacedUses + spacing,
@@ -347,9 +367,9 @@ export function replayTrace(input: ReplayTraceInput): TraceState {
   return state;
 }
 
-export function engramState(accessibility: number, params: EngramParams): EngramState {
-  if (accessibility < params.dormantBelow) return "dormant";
-  if (accessibility < params.fadingBelow) return "fading";
+export function engramState(strength: number, params: EngramParams): EngramState {
+  if (strength < params.dormantBelow) return "dormant";
+  if (strength < params.fadingBelow) return "fading";
   return "active";
 }
 
@@ -361,21 +381,27 @@ export interface ProjectTraceInput {
   readonly linkCount: number;
   readonly standing: boolean;
   readonly isLesson?: boolean;
+  /** Distinct close competitors used since the engram's last use; each costs `interference` of its accessibility. */
+  readonly outcompeted?: number;
   readonly params: EngramParams;
 }
 
 /**
- * Closed-form projection of a cached row to `nowLivedHours`. Grace holds a
- * young engram's accessibility up (never at a negative age); standing engrams
- * and lessons never fall below the fading threshold in accessibility or strength.
+ * Closed-form projection of a cached row to `nowLivedHours`. Competitor uses
+ * since the last use demote accessibility; grace then holds a young engram's
+ * accessibility up (never at a negative age); standing engrams and lessons
+ * never fall below the fading threshold in accessibility or strength. The
+ * lifecycle state is read from strength, the slow signal.
  */
 export function projectTrace(input: ProjectTraceInput): EngramTrace {
   const { params } = input;
   const base = input.trace ?? initialTrace(input.createdLivedHours, params);
   const dt = Math.max(0, input.nowLivedHours - base.asOfLivedHours);
-  const eff = decayPerLivedHour(base.stability, input.linkCount, params);
-  let accessibility = base.accessibility * Math.exp(-eff * dt);
-  let strength = base.strength * Math.exp(-eff * params.strengthDecayShare * dt);
+  const shield = decayShield(base.stability, input.linkCount, params);
+  let accessibility =
+    base.accessibility * Math.exp(-params.accessibilityDecayRate * shield * dt) *
+    (1 - params.interference) ** (input.outcompeted ?? 0);
+  let strength = base.strength * Math.exp(-params.decayRate * shield * dt);
   const age = input.nowLivedHours - input.createdLivedHours;
   if (age >= 0 && age < params.graceLivedHours) {
     accessibility = Math.max(accessibility, params.graceAccessibility);
@@ -391,7 +417,7 @@ export function projectTrace(input: ProjectTraceInput): EngramTrace {
     useCount: base.useCount,
     spacedUses: base.spacedUses,
     lastUsedAt: base.lastUsedAt,
-    state: engramState(accessibility, params),
+    state: engramState(strength, params),
     standing: input.standing,
     isLesson: input.isLesson === true,
     linkCount: input.linkCount,
@@ -400,19 +426,15 @@ export function projectTrace(input: ProjectTraceInput): EngramTrace {
 
 /**
  * The use term `u` in `[0, 1]`: zero for an engram never used, rising with
- * spaced uses and with how accessible and strong the trace is now.
+ * spaced uses and with how accessible the trace is now. Ranking reads only
+ * the fast signal; strength never enters it.
  */
 export function useSignal(
-  trace: Pick<EngramTrace, "spacedUses" | "accessibility" | "strength">,
+  trace: Pick<EngramTrace, "spacedUses" | "accessibility">,
   params: EngramParams,
 ): number {
   if (!(trace.spacedUses > 0)) return 0;
-  const count = 1 - Math.exp(-trace.spacedUses / params.useCountScale);
-  const share = params.traceAccessibilityShare;
-  return (
-    count *
-    (share * clampUnit(trace.accessibility / params.useAccessibility) + (1 - share) * clampUnit(trace.strength))
-  );
+  return (1 - Math.exp(-trace.spacedUses / params.useCountScale)) * clampUnit(trace.accessibility / params.useAccessibility);
 }
 
 /**

@@ -135,7 +135,8 @@ describe("spreading activation in recall", () => {
       for (const p of hidden) {
         bank.addLink({ sourceId: a, targetId: p, relation: "supports", weight: 1, formedBy: "test", now: at(1) });
       }
-      bank.addLink({ sourceId: a, targetId: visible, relation: "co_activated", weight: 0.5, formedBy: "test", now: at(1) });
+      // Weaker than every hidden link, yet strong enough to pass the spreading floor on its own.
+      bank.addLink({ sourceId: a, targetId: visible, relation: "co_activated", weight: 0.6, formedBy: "test", now: at(1) });
 
       const query = { query: "kafka consumer lag rebalance", includeSynthesis: false, now: at(2) };
       const work = await engine.recall({ ...query, sensitivityCeiling: "work" });
@@ -347,9 +348,10 @@ interface FaintWorld {
   readonly standing: string;
 }
 
+/** Fast-fading dynamics of its own, so every seeded engram is well past dormant whatever the defaults. */
 function faintWorld(): FaintWorld {
   const db = openMemtRegistryDb(":memory:");
-  const bank = new ExperienceBank({ db });
+  const bank = new ExperienceBank({ db, engramParams: { decayRate: 0.02 } });
   const tick = clockOf(bank, db);
   const observed = [0, 2, 4].map((day, i) =>
     engram(bank, { scope_key: `o${i}`, condition: `observed fading ${i}`, citations: [`event:src-o${i}`] }, day),
@@ -399,6 +401,38 @@ describe("questions", () => {
     } finally {
       w.bank.close();
       w.db.close();
+    }
+  });
+
+  test("go to fading engrams before dormant ones, the faintest first within each", () => {
+    const db = openMemtRegistryDb(":memory:");
+    const bank = new ExperienceBank({ db });
+    try {
+      const p = DEFAULT_ENGRAM_PARAMS;
+      const rate = p.decayRate * Math.exp(-p.stabilityProtection * p.initialStability);
+      const toFading = Math.log(p.initialStrength / p.fadingBelow) / rate;
+      const toDormant = Math.log(p.initialStrength / p.dormantBelow) / rate;
+      const evalDay = Math.ceil(toDormant / 24) + 2;
+      const evalAt = at(evalDay, 22);
+      const older = engram(bank, { scope_key: "d1", condition: "oldest quiet engram" }, 0);
+      const old = engram(bank, { scope_key: "d2", condition: "old quiet engram" }, 1);
+      const fading = engram(bank, {
+        scope_key: "f",
+        condition: "fading quiet engram",
+        now: new Date(evalAt.getTime() - ((toFading + toDormant) / 2) * HOUR).toISOString(),
+      });
+      clockOf(bank, db)(0, evalDay);
+      expect([older, old, fading].map((id) => bank.getTrace(id, evalAt)!.state)).toEqual(["dormant", "dormant", "fading"]);
+      expect(bank.getTrace(older, evalAt)!.strength).toBeLessThan(bank.getTrace(old, evalAt)!.strength);
+      const asked = () =>
+        db.query<{ id: string }, []>("SELECT experience_id AS id FROM engram_questions ORDER BY id").all().map((r) => r.id);
+      expect(bank.consolidate({ now: evalAt }).questionsQueued).toBe(2);
+      expect(asked()).toEqual([older, fading].sort());
+      expect(bank.consolidate({ now: evalAt }).questionsQueued).toBe(1);
+      expect(asked()).toEqual([older, old, fading].sort());
+    } finally {
+      bank.close();
+      db.close();
     }
   });
 
@@ -547,14 +581,18 @@ describe("questions", () => {
     }
   });
 
-  test("links, uses and questions carry ids and numbers, never engram text", () => {
+  test("links, uses, competitor uses and questions carry ids and numbers, never engram text", () => {
     const w = faintWorld();
     try {
       for (let pass = 0; pass < 3; pass += 1) w.bank.consolidate({ now: at(24, 22) });
       const q = w.bank.openQuestions({ sensitivityCeiling: "work" }).find((x) => x.kind === "lesson")!;
       w.bank.answerQuestion({ questionId: q.id, answer: "Lesson text never copied", sessionKey: "k", sensitivityCeiling: "work", now: at(30) });
       w.bank.recordUse({ ids: [...w.observed], sessionKey: "k2", now: at(30) });
-      for (const table of ["engram_links", "engram_uses", "engram_questions"]) {
+      const weekly = engram(w.bank, { scope_key: "pair", condition: "rotate the fading pair keys weekly" }, 30);
+      const monthly = engram(w.bank, { scope_key: "pair", condition: "rotate the fading pair keys monthly" }, 30);
+      w.bank.recordUse({ ids: [weekly], sessionKey: "k3", now: at(30, 13) });
+      w.bank.recordUse({ ids: [monthly], sessionKey: "k4", now: at(30, 14) });
+      for (const table of ["engram_links", "engram_uses", "engram_interference", "engram_questions"]) {
         const values = w.db.query<Record<string, unknown>, []>(`SELECT * FROM ${table}`).all().flatMap(Object.values);
         expect(values.length).toBeGreaterThan(0);
         for (const value of values) {

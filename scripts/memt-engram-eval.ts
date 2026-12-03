@@ -12,12 +12,18 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { Database } from "bun:sqlite";
 import {
+  CLIMB_WORLDS,
   DAY_MS,
   DEFAULT_WORLD_CONFIG,
+  FINAL_SEEDS,
+  LIFECYCLE_MIN_FADING_HOURS,
+  SIM_START_MS,
   TEST_SEEDS,
   TUNE_SEEDS,
   aggregate,
+  botTimeMs,
   buildSpace,
   consolidateTimeMs,
   evalTimeMs,
@@ -26,6 +32,7 @@ import {
   generateWorld,
   makeRng,
   maxRankChange,
+  mixedObjectiveDetail,
   objectiveDetail,
   percentile,
   rankMetrics,
@@ -47,7 +54,7 @@ import type {
   World,
 } from "./memt-engram-eval-lib";
 
-export { objective, objectiveDetail } from "./memt-engram-eval-lib";
+export { mixedObjectiveDetail, objective, objectiveDetail } from "./memt-engram-eval-lib";
 
 /**
  * Engram evaluation harness for @kizuki/memt.
@@ -86,7 +93,16 @@ interface BankLike {
   recordOutcome(id: string, outcome: string, options: Record<string, unknown>): unknown;
   countExperiences(): { readonly total: number };
   recordUse?: (input: Record<string, unknown>) => unknown;
-  getTrace?: (id: string, now?: Date) => { readonly accessibility: number; readonly strength: number } | null;
+  getTrace?: (id: string, now?: Date) => TraceLike | null;
+}
+
+interface TraceLike {
+  readonly accessibility: number;
+  readonly strength: number;
+  readonly state?: string;
+  readonly useCount?: number;
+  readonly spacedUses?: number;
+  readonly lastUsedAt?: string | null;
 }
 
 interface EngineLike {
@@ -254,6 +270,8 @@ interface RunOptions {
   readonly queryMode: QueryMode;
   readonly engramParams: Record<string, unknown> | null;
   readonly jobs: number;
+  /** Timed passes over the test queries; 0 skips timing, for runs whose objective has no latency guard. */
+  readonly latencyPasses: number;
 }
 
 const worldCache = new Map<string, World>();
@@ -305,10 +323,24 @@ export async function runSeed(
       ...(nowMs !== null ? { now: new Date(nowMs) } : {}),
     });
 
+  // The harness's own log of each scope's lived hours, to measure the
+  // lifecycle in them. Every write below happens in time order, so appending
+  // keeps each list sorted.
+  const scopeOf = new Map<string, string>();
+  const livedHours = new Map<string, number[]>();
+  const markLived = (scope: string, ms: number): void => {
+    const hour = Math.floor(ms / HOUR_MS);
+    let hours = livedHours.get(scope);
+    if (hours === undefined) livedHours.set(scope, (hours = []));
+    if (hours[hours.length - 1] !== hour) hours.push(hour);
+  };
+  const livedAt = (scope: string, ms: number): number => livedHoursBefore(livedHours.get(scope) ?? [], ms);
+
   const reportUse = (ids: readonly string[], sessionKey: string, nowMs: number): void => {
     const unique = [...new Set(ids)];
     if (unique.length === 0) return;
     usesReported += unique.length;
+    for (const x of unique) markLived(scopeOf.get(x)!, nowMs);
     if (options.useSignal === "engram") {
       bank.recordUse!({ ids: unique, sessionKey, now: new Date(nowMs) });
     } else if (options.useSignal === "legacy") {
@@ -361,6 +393,23 @@ export async function runSeed(
     }
   };
 
+  const lifecycleOn = options.useSignal === "engram" && bank.getTrace !== undefined;
+  const tracked = lifecycleOn ? lifecycleSample(world) : [];
+  const life = new Map<string, LifeTrack>(tracked.map((key) => [key, { fadeAt: null, dormantAt: null, sawFading: false }]));
+  const sampleLifecycle = (calendarDay: number): void => {
+    const ms = SIM_START_MS + calendarDay * DAY_MS + DAY_MS - 60_000;
+    for (const [key, track] of life) {
+      const x = idOf.get(key);
+      if (x === undefined || track.dormantAt !== null) continue;
+      const state = bank.getTrace!(x, new Date(ms))?.state;
+      if (state === "active" || state === undefined) continue;
+      const at = { lived: livedAt(scopeOf.get(x)!, ms), calendarDay };
+      track.fadeAt ??= at;
+      if (state === "fading") track.sawFading = true;
+      else track.dormantAt = at;
+    }
+  };
+
   try {
     const byDay = new Map<number, { records: number[]; tasks: Task[] }>();
     const slotFor = (day: number) => {
@@ -375,41 +424,90 @@ export async function runSeed(
     for (const t of world.tasks) slotFor(t.day).tasks.push(t);
     const consolidateDays = new Set(world.consolidateDays);
     const replayUses = options.useSignal !== "none";
-
-    for (let day = 0; day < world.livedCalendarDays.length; day += 1) {
-      const bucket = byDay.get(day);
-      bucket?.records.forEach((engramIndex, ordinal) => {
-        const e = world.engrams[engramIndex]!;
-        const res = bank.recordExperience({
-          id: `exp_eval_${seed}_${e.key}`,
-          domain: e.domain,
-          scope_key: e.scope,
-          sensitivity: "work",
-          condition: e.condition,
-          recommendation: e.recommendation,
-          outcome: e.outcome,
-          confidence: e.confidence,
-          citations: [`eval:${seed}:${e.key}`],
-          embedding: e.vector,
-          now: new Date(recordTimeMs(world, day, ordinal)).toISOString(),
-        });
-        if (res.deduplicated) dedupMerges[e.kind] = (dedupMerges[e.kind] ?? 0) + 1;
-        idOf.set(e.key, res.mergedIntoId ?? res.experience.id);
+    const record = (engramIndex: number, ordinal: number, day: number): void => {
+      const e = world.engrams[engramIndex]!;
+      const nowMs = recordTimeMs(world, day, ordinal);
+      const res = bank.recordExperience({
+        id: `exp_eval_${seed}_${e.key}`,
+        domain: e.domain,
+        scope_key: e.scope,
+        sensitivity: "work",
+        condition: e.condition,
+        recommendation: e.recommendation,
+        outcome: e.outcome,
+        confidence: e.confidence,
+        citations: [`eval:${seed}:${e.key}`],
+        embedding: e.vector,
+        now: new Date(nowMs).toISOString(),
       });
-      if (replayUses) for (const t of bucket?.tasks ?? []) replayTask(t);
-      if (
-        options.useSignal === "engram" &&
-        features.consolidate &&
-        features.consolidateError === null &&
-        consolidateDays.has(day)
-      ) {
-        try {
-          await engine.consolidate!({ now: new Date(consolidateTimeMs(world, day)) });
-          consolidateCalls += 1;
-        } catch (error) {
-          features.consolidateError = error instanceof Error ? error.message : String(error);
+      if (res.deduplicated) dedupMerges[e.kind] = (dedupMerges[e.kind] ?? 0) + 1;
+      const recorded = res.mergedIntoId ?? res.experience.id;
+      idOf.set(e.key, recorded);
+      if (!scopeOf.has(recorded)) scopeOf.set(recorded, e.scope);
+      markLived(e.scope, nowMs);
+    };
+    const consolidate = async (day: number): Promise<void> => {
+      try {
+        await engine.consolidate!({ now: new Date(consolidateTimeMs(world, day)) });
+        consolidateCalls += 1;
+      } catch (error) {
+        features.consolidateError = error instanceof Error ? error.message : String(error);
+      }
+    };
+
+    // Calendar days in order. On an active day the records, the tasks and the
+    // consolidation pass run as they always have; bots, when the world has
+    // any, report one use an hour on every calendar day, merged in by time.
+    const activeDayOf = new Map(world.livedCalendarDays.map((calendarDay, day) => [calendarDay, day]));
+    const lastCalendarDay = world.livedCalendarDays[world.livedCalendarDays.length - 1]!;
+    const botStartMs = botTimeMs(0, 9);
+    const botTicks = world.bots.map(() => 0);
+    for (let calendarDay = 0; calendarDay <= lastCalendarDay; calendarDay += 1) {
+      const day = activeDayOf.get(calendarDay);
+      if (day === undefined && world.bots.length === 0) continue;
+      const events: { readonly ms: number; readonly run: () => void | Promise<void> }[] = [];
+      if (day !== undefined) {
+        const bucket = byDay.get(day);
+        bucket?.records.forEach((engramIndex, ordinal) =>
+          events.push({ ms: recordTimeMs(world, day, ordinal), run: () => record(engramIndex, ordinal, day) }),
+        );
+        if (replayUses) {
+          for (const t of bucket?.tasks ?? []) events.push({ ms: taskTimeMs(world, t.day, t.slot), run: () => replayTask(t) });
+        }
+        if (
+          options.useSignal === "engram" &&
+          features.consolidate &&
+          features.consolidateError === null &&
+          consolidateDays.has(day)
+        ) {
+          events.push({ ms: consolidateTimeMs(world, day), run: () => consolidate(day) });
         }
       }
+      const botEvents: typeof events = [];
+      if (replayUses) {
+        world.bots.forEach((bot, b) => {
+          for (let hour = bot.firstHour; hour <= bot.lastHour; hour += 1) {
+            const ms = botTimeMs(calendarDay, hour);
+            if (ms < botStartMs) continue;
+            botEvents.push({
+              ms,
+              run: () => {
+                const key = bot.keys[botTicks[b]! % bot.keys.length]!;
+                botTicks[b]! += 1;
+                reportUse([id(key)], `eval-${seed}-bot${b}-c${calendarDay}-h${hour}`, ms);
+              },
+            });
+          }
+        });
+        botEvents.sort((x, y) => x.ms - y.ms);
+      }
+      let next = 0;
+      for (const event of events) {
+        while (next < botEvents.length && botEvents[next]!.ms < event.ms) await botEvents[next++]!.run();
+        await event.run();
+      }
+      while (next < botEvents.length) await botEvents[next++]!.run();
+      if (lifecycleOn) sampleLifecycle(calendarDay);
     }
 
     const tEval = evalTimeMs(world);
@@ -468,7 +566,7 @@ export async function runSeed(
     }
 
     const latencies: number[] = [];
-    for (let pass = 0; pass < LATENCY_PASSES; pass += 1) {
+    for (let pass = 0; pass < options.latencyPasses; pass += 1) {
       for (const t of directTests) {
         const t0 = performance.now();
         search(t.query.text, t.query.vector, EVAL_LIMIT, tEval);
@@ -507,10 +605,16 @@ export async function runSeed(
     const within = (ranks: readonly (number | null)[], k: number) =>
       ranks.length === 0 ? 0 : ranks.filter((r) => r !== null && r <= k).length / ranks.length;
 
+    const lifecycle = lifecycleOn
+      ? measureLifecycle({ world, bank, idOf, scopeOf, life, livedAt, tEval, questions: readQuestions(join(dir, "memt.sqlite")) })
+      : NOT_MEASURED_LIFECYCLE;
+
     // S5, time lived elsewhere. Runs last: it writes. One hot scope alone is
-    // busy for 30 active days after the gap (8 hourly uses a day); nothing
-    // outside that scope may age.
+    // busy for 30 active days after the gap (8 hourly uses a day); on a
+    // purely per-scope clock nothing outside that scope ages.
     let busyElsewhereTraceChangedShare = -1;
+    let busyElsewhereStateChangedShare = -1;
+    let busyElsewhereAccessibilityLoss = -1;
     let busyElsewhereS1ChangedShare = -1;
     if (options.useSignal === "engram" && bank.getTrace !== undefined) {
       const busyScope = world.engrams.find((e) => e.kind === "workhorse" && world.hotKeys.includes(e.key))!.scope;
@@ -524,11 +628,7 @@ export async function runSeed(
             .filter((x) => !busyIdSet.has(x)),
         ),
       ];
-      const traceKey = (x: string, at: number) => {
-        const tr = bank.getTrace!(x, new Date(at));
-        return tr === null ? "gone" : `${tr.accessibility}|${tr.strength}`;
-      };
-      const before = new Map(probes.map((x) => [x, traceKey(x, tAway)]));
+      const before = new Map(probes.map((x) => [x, bank.getTrace!(x, new Date(tAway))]));
       const busyStart = tAway + DAY_MS;
       for (let d = 0; d < 30; d += 1) {
         for (let h = 0; h < 8; h += 1) {
@@ -540,12 +640,26 @@ export async function runSeed(
         }
       }
       const tBusyEnd = busyStart + 30 * DAY_MS;
-      busyElsewhereTraceChangedShare =
-        probes.length === 0 ? 0 : probes.filter((x) => traceKey(x, tBusyEnd) !== before.get(x)).length / probes.length;
+      const pairs = probes.map((x) => ({ before: before.get(x) ?? null, after: bank.getTrace!(x, new Date(tBusyEnd)) }));
+      const share = (pred: (p: (typeof pairs)[number]) => boolean) =>
+        pairs.length === 0 ? 0 : pairs.filter(pred).length / pairs.length;
+      busyElsewhereTraceChangedShare = share(
+        (p) => p.after?.accessibility !== p.before?.accessibility || p.after?.strength !== p.before?.strength,
+      );
+      busyElsewhereStateChangedShare = share((p) => p.after?.state !== p.before?.state);
+      const losses = pairs
+        .filter((p) => p.before !== null && p.after !== null && p.before.accessibility > 0)
+        .map((p) => 1 - p.after!.accessibility / p.before!.accessibility);
+      busyElsewhereAccessibilityLoss = losses.length === 0 ? 0 : losses.reduce((a, b) => a + b, 0) / losses.length;
       const s1Tests = directTests.filter((t) => t.scenario === "S1");
+      // The busy scope's own engrams may rise or fall; only a change in the
+      // order of the engrams elsewhere, over the stretch both lists still show, counts.
+      const elsewhere = (ids: readonly string[]) => ids.filter((x) => !busyIdSet.has(x));
       const changedAfterBusy = (t: TestQuery): boolean => {
-        const after = search(t.query.text, t.query.vector, EVAL_LIMIT, tBusyEnd).map((h) => h.experience.id);
-        return maxRankChange(ranked.get(t)!, after) > 0;
+        const before = elsewhere(ranked.get(t)!);
+        const after = elsewhere(search(t.query.text, t.query.vector, EVAL_LIMIT, tBusyEnd).map((h) => h.experience.id));
+        const n = Math.min(before.length, after.length);
+        return before.slice(0, n).some((x, i) => x !== after[i]);
       };
       busyElsewhereS1ChangedShare =
         s1Tests.length === 0 ? 0 : s1Tests.filter(changedAfterBusy).length / s1Tests.length;
@@ -563,8 +677,11 @@ export async function runSeed(
         changedQueryShare: directTests.length === 0 ? 0 : changed / directTests.length,
         maxRankChange: worstChange,
         busyElsewhereTraceChangedShare,
+        busyElsewhereStateChangedShare,
+        busyElsewhereAccessibilityLoss,
         busyElsewhereS1ChangedShare,
       },
+      lifecycle,
       S6: {
         status: s6Measured ? "measured" : "not available",
         note: s6Measured
@@ -611,6 +728,130 @@ export async function runSeed(
   }
 }
 
+const HOUR_MS = 3_600_000;
+
+/** Lived hours before `ms` on a sorted hour list, plus the past fraction of the hour of `ms` when it is lived. */
+function livedHoursBefore(hours: readonly number[], ms: number): number {
+  const hour = Math.floor(ms / HOUR_MS);
+  let lo = 0;
+  let hi = hours.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (hours[mid]! < hour) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo + (hours[lo] === hour ? (ms - hour * HOUR_MS) / HOUR_MS : 0);
+}
+
+interface LifePoint {
+  readonly lived: number;
+  readonly calendarDay: number;
+}
+
+interface LifeTrack {
+  fadeAt: LifePoint | null;
+  dormantAt: LifePoint | null;
+  sawFading: boolean;
+}
+
+/** About 200 engrams no task ever targets, spread over the world in generation order. */
+function lifecycleSample(world: World): string[] {
+  const kinds = new Set(["bg", "s1-gold", "s1-neg", "s4-gold", "s4-neg"]);
+  const pool = world.engrams.filter((e) => kinds.has(e.kind)).map((e) => e.key);
+  const step = Math.max(1, Math.floor(pool.length / 200));
+  return pool.filter((_, i) => i % step === 0).slice(0, 200);
+}
+
+interface QuestionRow {
+  readonly experience_id: string;
+  readonly asked_at: string;
+}
+
+/** Read straight from the registry the run wrote: the public API lists only a few open questions at a time. */
+function readQuestions(path: string): QuestionRow[] | null {
+  const db = new Database(path, { readonly: true });
+  try {
+    const exists = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'engram_questions'").get();
+    return exists === null
+      ? null
+      : db.query<QuestionRow, []>("SELECT experience_id, asked_at FROM engram_questions").all();
+  } finally {
+    db.close();
+  }
+}
+
+const NOT_MEASURED_LIFECYCLE: SeedScenarioMetrics["lifecycle"] = {
+  unusedSampled: -1,
+  unusedReachedFadingShare: -1,
+  unusedReachedDormantShare: -1,
+  fadingHoursMedian: -1,
+  fadingHoursMin: -1,
+  fadingCalendarDaysMedian: -1,
+  shortFadeShare: -1,
+  fadingAskedShare: -1,
+  askedWhileFadingShare: -1,
+  questionsQueued: -1,
+  recentlyUsedN: -1,
+  recentlyUsedActiveShare: -1,
+  usedActiveShare: -1,
+};
+
+function measureLifecycle(input: {
+  readonly world: World;
+  readonly bank: BankLike;
+  readonly idOf: ReadonlyMap<string, string>;
+  readonly scopeOf: ReadonlyMap<string, string>;
+  readonly life: ReadonlyMap<string, LifeTrack>;
+  readonly livedAt: (scope: string, ms: number) => number;
+  readonly tEval: number;
+  readonly questions: readonly QuestionRow[] | null;
+}): SeedScenarioMetrics["lifecycle"] {
+  const { bank, idOf, scopeOf, livedAt, tEval } = input;
+  const traceAt = (x: string, ms: number) => bank.getTrace!(x, new Date(ms));
+  const share = (n: number, d: number) => (d === 0 ? 0 : n / d);
+  const median = (values: readonly number[]) => (values.length === 0 ? 0 : percentile(values, 0.5));
+
+  const unused = [...input.life].filter(([key]) => (traceAt(idOf.get(key)!, tEval)?.useCount ?? 0) === 0);
+  const completed = unused.filter(([, t]) => t.dormantAt !== null).map(([, t]) => t);
+  const fadingHours = completed.map((t) => t.dormantAt!.lived - t.fadeAt!.lived);
+  const askedIds = new Set((input.questions ?? []).map((q) => q.experience_id));
+  const sawFading = unused.filter(([, t]) => t.sawFading);
+  const onUnused = (input.questions ?? []).filter((q) => (traceAt(q.experience_id, tEval)?.useCount ?? 0) === 0);
+
+  const botIds = new Set(input.world.bots.flatMap((b) => b.keys.map((k) => idOf.get(k)!)));
+  const used = [...new Set(idOf.values())]
+    .filter((x) => !botIds.has(x))
+    .map((x) => ({ x, trace: traceAt(x, tEval)! }))
+    .filter(({ trace }) => (trace.useCount ?? 0) > 0);
+  const recentlyUsed = used.filter(
+    ({ x, trace }) =>
+      (trace.spacedUses ?? 0) >= 3 &&
+      livedAt(scopeOf.get(x)!, tEval) - livedAt(scopeOf.get(x)!, Date.parse(trace.lastUsedAt!)) <= LIFECYCLE_MIN_FADING_HOURS,
+  );
+  return {
+    unusedSampled: unused.length,
+    unusedReachedFadingShare: share(unused.filter(([, t]) => t.fadeAt !== null).length, unused.length),
+    unusedReachedDormantShare: share(completed.length, unused.length),
+    fadingHoursMedian: median(fadingHours),
+    fadingHoursMin: fadingHours.length === 0 ? 0 : Math.min(...fadingHours),
+    fadingCalendarDaysMedian: median(completed.map((t) => t.dormantAt!.calendarDay - t.fadeAt!.calendarDay)),
+    shortFadeShare: share(fadingHours.filter((h) => h < LIFECYCLE_MIN_FADING_HOURS).length, completed.length),
+    fadingAskedShare:
+      input.questions === null ? -1 : share(sawFading.filter(([key]) => askedIds.has(idOf.get(key)!)).length, sawFading.length),
+    askedWhileFadingShare:
+      input.questions === null
+        ? -1
+        : share(
+            onUnused.filter((q) => traceAt(q.experience_id, Date.parse(q.asked_at))?.state === "fading").length,
+            onUnused.length,
+          ),
+    questionsQueued: input.questions === null ? -1 : input.questions.length,
+    recentlyUsedN: recentlyUsed.length,
+    recentlyUsedActiveShare: share(recentlyUsed.filter(({ trace }) => trace.state === "active").length, recentlyUsed.length),
+    usedActiveShare: share(used.filter(({ trace }) => trace.state === "active").length, used.length),
+  };
+}
+
 function effectiveParams(
   defaults: Record<string, unknown> | undefined,
   override: Record<string, unknown> | null,
@@ -650,6 +891,7 @@ async function runSeedsInChildren(
             "--use-signal", options.useSignal,
             "--query-mode", options.queryMode,
             "--json", out,
+            "--latency-passes", String(options.latencyPasses),
             "--quiet",
             ...(paramsFile !== null ? ["--params", paramsFile] : []),
           ],
@@ -739,7 +981,22 @@ const TABLE_ROWS: readonly [string, string][] = [
   ["S5", "changedQueryShare"],
   ["S5", "maxRankChange"],
   ["S5", "busyElsewhereTraceChangedShare"],
+  ["S5", "busyElsewhereStateChangedShare"],
+  ["S5", "busyElsewhereAccessibilityLoss"],
   ["S5", "busyElsewhereS1ChangedShare"],
+  ["lifecycle", "unusedSampled"],
+  ["lifecycle", "unusedReachedFadingShare"],
+  ["lifecycle", "unusedReachedDormantShare"],
+  ["lifecycle", "fadingHoursMedian"],
+  ["lifecycle", "fadingHoursMin"],
+  ["lifecycle", "fadingCalendarDaysMedian"],
+  ["lifecycle", "shortFadeShare"],
+  ["lifecycle", "fadingAskedShare"],
+  ["lifecycle", "askedWhileFadingShare"],
+  ["lifecycle", "questionsQueued"],
+  ["lifecycle", "recentlyUsedN"],
+  ["lifecycle", "recentlyUsedActiveShare"],
+  ["lifecycle", "usedActiveShare"],
   ["S6", "recallAt5"],
   ["S6", "recallAt10"],
   ["S6", "spuriousAt5"],
@@ -790,8 +1047,9 @@ export interface ClimbOptions {
   readonly climbSeed: number;
   readonly trailPath: string;
   readonly outPath: string;
-  readonly baselineTune: Report;
-  readonly baselineTest: Report | null;
+  /** One no-signal baseline per world; the climb scores every point on each of their worlds and mixes the objectives. */
+  readonly baselinesTune: readonly Report[];
+  readonly baselinesTest: readonly Report[] | null;
   readonly queryMode: QueryMode;
   readonly jobs: number;
   readonly keys: readonly string[] | null;
@@ -800,6 +1058,35 @@ export interface ClimbOptions {
   readonly start: Record<string, unknown> | null;
   /** Moves scored concurrently: both directions of max(1, parallel / 2) coordinates. */
   readonly parallel: number;
+}
+
+/** Runs one params point on every baseline's world and mixes the objectives. */
+async function scoreWorlds(
+  loaded: Awaited<ReturnType<typeof loadMemt>>,
+  flat: Record<string, number>,
+  baselines: readonly Report[],
+  seeds: readonly number[],
+  seedSet: string,
+  options: { readonly queryMode: QueryMode; readonly jobs: number; readonly latencyGuard: boolean; readonly paramsSource: string },
+): Promise<{ readonly reports: Report[]; readonly detail: ObjectiveDetail }> {
+  const reports = await Promise.all(
+    baselines.map((baseline) =>
+      runReport(loaded, seeds, seedSet, {
+        world: baseline.harness.world,
+        useSignal: "engram",
+        queryMode: options.queryMode,
+        jobs: options.jobs,
+        latencyPasses: options.latencyGuard ? LATENCY_PASSES : 0,
+        engramParams: unflatten(flat),
+        paramsSource: options.paramsSource,
+      }),
+    ),
+  );
+  const detail = mixedObjectiveDetail(
+    reports.map((report, i) => ({ report, baseline: baselines[i]! })),
+    { latencyGuard: options.latencyGuard },
+  );
+  return { reports, detail };
 }
 
 async function climb(
@@ -817,7 +1104,7 @@ async function climb(
   mkdirSync(dirname(resolve(options.trailPath)), { recursive: true });
   writeFileSync(options.trailPath, "");
 
-  const cache = new Map<string, { score: number; detail: ObjectiveDetail; report: Report }>();
+  const cache = new Map<string, { score: number; detail: ObjectiveDetail; reports: readonly Report[] }>();
   let evaluations = 0;
   // Keys outside the searched space keep their start values.
   const known = flattenNumeric(defaults);
@@ -836,16 +1123,13 @@ async function climb(
     evaluations += 1;
     const evaluation = evaluations;
     const t0 = performance.now();
-    const report = await runReport(loaded, TUNE_SEEDS, "tune", {
-      world: "default",
-      useSignal: "engram",
+    const scored = await scoreWorlds(loaded, flat, options.baselinesTune, TUNE_SEEDS, "tune", {
       queryMode: options.queryMode,
       jobs: options.jobs,
-      engramParams: unflatten(flat),
+      latencyGuard: options.latencyGuard,
       paramsSource: "climb",
     });
-    const detail = objectiveDetail(report, options.baselineTune, { latencyGuard: options.latencyGuard });
-    const entry = { score: detail.score, detail, report };
+    const entry = { score: scored.detail.score, detail: scored.detail, reports: scored.reports };
     cache.set(key, entry);
     appendFileSync(
       options.trailPath,
@@ -854,14 +1138,14 @@ async function climb(
         restart,
         step,
         params: flat,
-        objective: detail.score,
-        gains: detail.gains,
-        penalties: detail.penalties,
-        aggregate: report.aggregate,
+        objective: scored.detail.score,
+        gains: scored.detail.gains,
+        penalties: scored.detail.penalties,
+        aggregate: Object.fromEntries(scored.reports.map((r) => [r.harness.world, r.aggregate])),
         elapsedMs: Math.round(performance.now() - t0),
       })}\n`,
     );
-    log(`eval ${evaluation}/${options.budget} restart ${restart} step ${step.toFixed(3)} objective ${detail.score.toFixed(4)}`);
+    log(`eval ${evaluation}/${options.budget} restart ${restart} step ${step.toFixed(3)} objective ${scored.detail.score.toFixed(4)}`);
     return entry;
   };
 
@@ -916,28 +1200,26 @@ async function climb(
   const bestTune = cache.get(JSON.stringify(bestFlat))!;
   const defaultFlat = toParams(space.map((e) => toUnit(e, e.defaultValue)));
   const defaultTune = cache.get(JSON.stringify(defaultFlat)) ?? null;
-  // Test seeds are touched only when a test baseline is given, so a tuning
+  // Test seeds are touched only when test baselines are given, so a tuning
   // climb can run without looking at held-out data.
-  const testRun = async (flat: Record<string, number>, baselineTest: Report) => {
-    const report = await runReport(loaded, TEST_SEEDS, "test", {
-      world: "default",
-      useSignal: "engram",
+  const testRun = async (flat: Record<string, number>, baselinesTest: readonly Report[]) => {
+    const scored = await scoreWorlds(loaded, flat, baselinesTest, TEST_SEEDS, "test", {
       queryMode: options.queryMode,
       jobs: options.jobs,
-      engramParams: unflatten(flat),
+      latencyGuard: options.latencyGuard,
       paramsSource: "climb",
     });
     return {
-      aggregate: report.aggregate,
-      objective: objectiveDetail(report, baselineTest, { latencyGuard: options.latencyGuard }),
+      aggregate: Object.fromEntries(scored.reports.map((r) => [r.harness.world, r.aggregate])),
+      objective: scored.detail,
     };
   };
   let bestTest: Awaited<ReturnType<typeof testRun>> | null = null;
   let defaultTest: Awaited<ReturnType<typeof testRun>> | null = null;
-  if (options.baselineTest !== null) {
+  if (options.baselinesTest !== null) {
     log("scoring best and default params on test seeds");
-    bestTest = await testRun(bestFlat, options.baselineTest);
-    defaultTest = await testRun(defaultFlat, options.baselineTest);
+    bestTest = await testRun(bestFlat, options.baselinesTest);
+    defaultTest = await testRun(defaultFlat, options.baselinesTest);
   }
 
   const out = {
@@ -950,6 +1232,7 @@ async function climb(
     climbSeed: options.climbSeed,
     latencyGuard: options.latencyGuard,
     parallel: options.parallel,
+    worlds: options.baselinesTune.map((b) => b.harness.world),
     start: options.start,
     trail: resolve(options.trailPath),
     space: space.map((e: SpaceEntry) => ({ ...e })),
@@ -985,7 +1268,7 @@ export interface SensitivityOptions {
   readonly center: Record<string, unknown>;
   /** Relative perturbation, e.g. 0.15 for plus and minus 15%. */
   readonly perturb: number;
-  readonly baselineTune: Report;
+  readonly baselinesTune: readonly Report[];
   readonly queryMode: QueryMode;
   readonly jobs: number;
   readonly parallel: number;
@@ -1007,17 +1290,15 @@ async function sensitivity(
   if (defaults === undefined) throw new Error("--sensitivity needs DEFAULT_ENGRAM_PARAMS");
   const { space } = buildSpace(defaults, options.keys);
   const centerFlat: Record<string, number> = { ...flattenNumeric(defaults), ...flattenNumeric(options.center) };
-  const score = async (flat: Record<string, number>) => {
-    const report = await runReport(loaded, TUNE_SEEDS, "tune", {
-      world: "default",
-      useSignal: "engram",
-      queryMode: options.queryMode,
-      jobs: options.jobs,
-      engramParams: unflatten(flat),
-      paramsSource: "sensitivity",
-    });
-    return objectiveDetail(report, options.baselineTune, { latencyGuard: false });
-  };
+  const score = async (flat: Record<string, number>) =>
+    (
+      await scoreWorlds(loaded, flat, options.baselinesTune, TUNE_SEEDS, "tune", {
+        queryMode: options.queryMode,
+        jobs: options.jobs,
+        latencyGuard: false,
+        paramsSource: "sensitivity",
+      })
+    ).detail;
   const moved = (entry: SpaceEntry, sign: 1 | -1): number => {
     const v = centerFlat[entry.key]!;
     const raw = v === 0 ? sign * options.perturb * (entry.max - entry.min) : v * (1 + sign * options.perturb);
@@ -1074,6 +1355,7 @@ async function sensitivity(
     memt: loaded.provenance,
     perturb: options.perturb,
     latencyGuard: false,
+    worlds: options.baselinesTune.map((b) => b.harness.world),
     center: { params: unflatten(centerFlat), objective: center },
     keys,
   };
@@ -1090,8 +1372,8 @@ interface Cli {
   seeds: string;
   json: string | null;
   params: string | null;
-  baseline: string | null;
-  baselineTest: string | null;
+  baseline: string[];
+  baselineTest: string[];
   useSignal: "auto" | UseSignal;
   queryMode: QueryMode;
   climb: boolean;
@@ -1106,21 +1388,24 @@ interface Cli {
   start: string | null;
   parallel: number;
   quiet: boolean;
+  latencyPasses: number;
   out: string;
 }
 
 const USAGE = `usage: bun scripts/memt-engram-eval.ts [options]
   --memt <path>          packages/memt/src/index.ts to evaluate (default: this checkout)
-  --seeds tune|test|a,b  seed set (default tune)
-  --world <name>         world variant: default|s2-noisy (report only; the objective needs matching worlds)
+  --seeds tune|test|final|a,b  seed set (default tune; final is scored once, for a round's final table)
+  --world <name>         world variant: default|shared|s2-noisy (the objective needs matching worlds)
   --json <path>          write the full report
   --params <file>        JSON override for EngramParams (needs the feature)
-  --baseline <file>      baseline report on the same seeds; adds the objective
+  --baseline <file>      baseline report on the same seeds; adds the objective. Repeat it, one per world,
+                         for --climb and --sensitivity, which score and mix every baseline's world
+                         (${CLIMB_WORLDS.join(" and ")} is the intended mix)
   --use-signal <mode>    auto|none|legacy|engram (default auto: engram if recordUse exists, else none)
   --query-mode <mode>    hybrid|lexical (default hybrid)
   --climb                coordinate hill-climb on tune seeds (needs --baseline)
   --sensitivity <frac>   score --params and each key moved by +-frac on tune seeds (needs --baseline; writes --out)
-  --baseline-test <file> baseline report on test seeds; only then is the climb result scored on test seeds
+  --baseline-test <file> baseline report on test seeds, one per world; only then is the climb result scored on test seeds
   --budget <n>           climb evaluation budget (default 40)
   --restarts <n>         random restarts after the defaults start (default 2)
   --climb-seed <n>       climb RNG seed (default 1)
@@ -1131,6 +1416,8 @@ const USAGE = `usage: bun scripts/memt-engram-eval.ts [options]
   --latency-guard on|off climb only: off drops the p95 penalty, which params cannot move (default on)
   --start <file>         climb only: JSON params restart 0 starts from (default: DEFAULT_ENGRAM_PARAMS)
   --parallel <n>         climb only: moves evaluated at once, best improving one taken (default 1)
+  --latency-passes <n>   timed passes over the test queries (default ${LATENCY_PASSES}; climbs and sensitivity
+                         runs without the latency guard use 0)
   --quiet                no table on stdout`;
 
 function parseCli(argv: readonly string[]): Cli {
@@ -1140,8 +1427,8 @@ function parseCli(argv: readonly string[]): Cli {
     seeds: "tune",
     json: null,
     params: null,
-    baseline: null,
-    baselineTest: null,
+    baseline: [],
+    baselineTest: [],
     useSignal: "auto",
     queryMode: "hybrid",
     climb: false,
@@ -1156,6 +1443,7 @@ function parseCli(argv: readonly string[]): Cli {
     start: null,
     parallel: 1,
     quiet: false,
+    latencyPasses: LATENCY_PASSES,
     out: "engram-climb.json",
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -1177,8 +1465,8 @@ function parseCli(argv: readonly string[]): Cli {
       case "--world": cli.world = value(); worldConfigFor(cli.world); break;
       case "--json": cli.json = value(); break;
       case "--params": cli.params = value(); break;
-      case "--baseline": cli.baseline = value(); break;
-      case "--baseline-test": cli.baselineTest = value(); break;
+      case "--baseline": cli.baseline.push(value()); break;
+      case "--baseline-test": cli.baselineTest.push(value()); break;
       case "--use-signal": {
         const v = value();
         if (v !== "auto" && v !== "none" && v !== "legacy" && v !== "engram") throw new Error(`bad --use-signal ${v}`);
@@ -1206,6 +1494,7 @@ function parseCli(argv: readonly string[]): Cli {
       case "--jobs": cli.jobs = Math.max(1, int()); break;
       case "--keys": cli.keys = value().split(",").map((k) => k.trim()).filter((k) => k.length > 0); break;
       case "--quiet": cli.quiet = true; break;
+      case "--latency-passes": cli.latencyPasses = int(); break;
       case "--start": cli.start = value(); break;
       case "--parallel": cli.parallel = Math.max(1, int()); break;
       case "--latency-guard": {
@@ -1224,6 +1513,7 @@ function parseCli(argv: readonly string[]): Cli {
 function parseSeeds(spec: string): { name: string; seeds: readonly number[] } {
   if (spec === "tune") return { name: "tune", seeds: TUNE_SEEDS };
   if (spec === "test") return { name: "test", seeds: TEST_SEEDS };
+  if (spec === "final") return { name: "final", seeds: FINAL_SEEDS };
   const seeds = spec.split(",").map((s) => Number(s.trim()));
   if (seeds.length === 0 || seeds.some((s) => !Number.isSafeInteger(s))) {
     throw new Error(`bad --seeds ${spec}`);
@@ -1235,13 +1525,21 @@ function readJson<T>(path: string): T {
   return JSON.parse(readFileSync(path, "utf8")) as T;
 }
 
+/** One baseline report per world, in the order given. */
+function readBaselines(paths: readonly string[]): Report[] {
+  const reports = paths.map((path) => readJson<Report>(path));
+  const worlds = reports.map((r) => r.harness.world);
+  if (new Set(worlds).size !== worlds.length) throw new Error(`two baselines for one world: ${worlds.join(", ")}`);
+  return reports;
+}
+
 async function main(): Promise<void> {
   const cli = parseCli(process.argv.slice(2));
   const log = cli.quiet ? () => {} : (line: string) => process.stderr.write(`${line}\n`);
   const loaded = await loadMemt(cli.memt);
 
   if (cli.climb) {
-    if (cli.baseline === null) throw new Error("--climb needs --baseline <tune baseline report>");
+    if (cli.baseline.length === 0) throw new Error("--climb needs --baseline <tune baseline report>");
     await climb(
       loaded,
       {
@@ -1250,8 +1548,8 @@ async function main(): Promise<void> {
         climbSeed: cli.climbSeed,
         trailPath: cli.trail,
         outPath: cli.out,
-        baselineTune: readJson<Report>(cli.baseline),
-        baselineTest: cli.baselineTest !== null ? readJson<Report>(cli.baselineTest) : null,
+        baselinesTune: readBaselines(cli.baseline),
+        baselinesTest: cli.baselineTest.length > 0 ? readBaselines(cli.baselineTest) : null,
         queryMode: cli.queryMode,
         jobs: cli.jobs ?? 5,
         keys: cli.keys,
@@ -1265,13 +1563,13 @@ async function main(): Promise<void> {
   }
 
   if (cli.sensitivity !== null) {
-    if (cli.baseline === null) throw new Error("--sensitivity needs --baseline <tune baseline report>");
+    if (cli.baseline.length === 0) throw new Error("--sensitivity needs --baseline <tune baseline report>");
     await sensitivity(
       loaded,
       {
         center: cli.params === null ? {} : readJson<Record<string, unknown>>(cli.params),
         perturb: cli.sensitivity,
-        baselineTune: readJson<Report>(cli.baseline),
+        baselinesTune: readBaselines(cli.baseline),
         queryMode: cli.queryMode,
         jobs: cli.jobs ?? 5,
         parallel: cli.parallel,
@@ -1300,11 +1598,21 @@ async function main(): Promise<void> {
     loaded,
     seeds,
     name,
-    { world: cli.world, useSignal, queryMode: cli.queryMode, engramParams, paramsSource: cli.params, jobs: cli.jobs ?? 1 },
+    {
+      world: cli.world,
+      useSignal,
+      queryMode: cli.queryMode,
+      engramParams,
+      paramsSource: cli.params,
+      jobs: cli.jobs ?? 1,
+      latencyPasses: cli.latencyPasses,
+    },
     log,
   );
-  if (cli.baseline !== null) {
-    report = { ...report, objective: objectiveDetail(report, readJson<Report>(cli.baseline)) };
+  if (cli.baseline.length > 0) {
+    const baseline = readBaselines(cli.baseline).find((b) => b.harness.world === cli.world);
+    if (baseline === undefined) throw new Error(`no --baseline for world ${cli.world}`);
+    report = { ...report, objective: objectiveDetail(report, baseline) };
   }
   if (cli.json !== null) {
     mkdirSync(dirname(resolve(cli.json)), { recursive: true });

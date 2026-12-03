@@ -342,6 +342,7 @@ interface EngramFactsRow {
   trace_spaced_uses: number | null;
   trace_last_used_at: string | null;
   link_count: number;
+  outcompeted: number;
 }
 
 type ExperienceHitRow = ExperienceMetaRow & EngramFactsRow;
@@ -354,6 +355,7 @@ interface EngramFacts {
   readonly standing: boolean;
   readonly isLesson: boolean;
   readonly linkCount: number;
+  readonly outcompeted: number;
   readonly trace: TraceState | null;
 }
 
@@ -414,16 +416,26 @@ const countedLinksSql = (near: "source_id" | "target_id", far: "source_id" | "ta
      WHERE l.${near} = e.id AND l.relation != 'contradicts'
        AND ${sensitivityRankSql("o.sensitivity")} <= ${sensitivityRankSql("e.sensitivity")})`;
 
+/**
+ * Distinct close competitors used since the engram's last use, so a burst of
+ * reports from many sessions counts once. Under the same rule as the link
+ * count, only competitors no more sensitive than the engram count.
+ */
+const OUTCOMPETED_SQL = `(SELECT count(DISTINCT i.cause_id) FROM engram_interference i JOIN experiences c ON c.id = i.cause_id
+     WHERE i.experience_id = e.id AND i.at > t.last_used_at
+       AND ${sensitivityRankSql("c.sensitivity")} <= ${sensitivityRankSql("e.sensitivity")})`;
+
 const ENGRAM_FACT_COLS = `e.standing AS standing, e.is_lesson AS is_lesson,
   t.strength AS trace_strength, t.stability AS trace_stability,
   t.accessibility AS trace_accessibility, t.as_of_lived_hours AS trace_as_of,
   t.use_count AS trace_use_count, t.spaced_uses AS trace_spaced_uses,
   t.last_used_at AS trace_last_used_at,
-  ${countedLinksSql("source_id", "target_id")} + ${countedLinksSql("target_id", "source_id")} AS link_count`;
+  ${countedLinksSql("source_id", "target_id")} + ${countedLinksSql("target_id", "source_id")} AS link_count,
+  ${OUTCOMPETED_SQL} AS outcompeted`;
 const ENGRAM_FACT_JOIN = "LEFT JOIN engram_trace t ON t.experience_id = e.id";
 const LEGACY_FACT_COLS = `0 AS standing, 0 AS is_lesson, NULL AS trace_strength, NULL AS trace_stability,
   NULL AS trace_accessibility, NULL AS trace_as_of, NULL AS trace_use_count,
-  NULL AS trace_spaced_uses, NULL AS trace_last_used_at, 0 AS link_count`;
+  NULL AS trace_spaced_uses, NULL AS trace_last_used_at, 0 AS link_count, 0 AS outcompeted`;
 
 const MAX_USE_IDS_PER_CALL = 100;
 const MAX_SESSION_KEY_LENGTH = 200;
@@ -435,12 +447,18 @@ const SPREAD_HOPS = 2;
 /** Hop-2 expansion starts from at most this many hop-1 neighbours, strongest first. */
 const SPREAD_MAX_FRONTIER = 50;
 
+/** Two engrams are similar at cosine >= this when both carry embeddings of one size, at token overlap >= the other otherwise. */
+const SIMILAR_MIN_COSINE = 0.7;
+const SIMILAR_MIN_OVERLAP = 0.3;
+
 const CONSOLIDATE_MAX_ENGRAMS = 100;
 const CONSOLIDATE_NEW_LINKS_PER_ENGRAM = 5;
 /** Same-scope candidates compared with each examined engram, most recently updated first. */
 const CONSOLIDATE_CANDIDATES_PER_ENGRAM = 200;
-const CONSOLIDATE_MIN_COSINE = 0.7;
-const CONSOLIDATE_MIN_OVERLAP = 0.3;
+
+/** A use logs at most this many competitors, the most similar among the most recently used candidates. */
+const INTERFERENCE_MAX_COMPETITORS = 5;
+const INTERFERENCE_CANDIDATES = 200;
 
 const QUESTIONS_PER_PASS = 2;
 const QUESTION_MIN_AGE_LIVED_HOURS = 24;
@@ -1109,6 +1127,7 @@ function factsFromRow(row: EngramFactsRow): EngramFacts {
     standing: row.standing === 1,
     isLesson: row.is_lesson === 1,
     linkCount: row.link_count,
+    outcompeted: row.outcompeted,
     trace:
       row.trace_strength === null
         ? null
@@ -1136,6 +1155,7 @@ function projectFacts(
     createdLivedHours: livedHoursAt(clock, facts.createdAtMs),
     nowLivedHours: livedHoursAt(clock, nowMs),
     linkCount: facts.linkCount,
+    outcompeted: facts.outcompeted,
     standing: facts.standing,
     isLesson: facts.isLesson,
     params,
@@ -1172,6 +1192,13 @@ function isEngramLinkRelation(value: unknown): value is EngramLinkRelation {
 /** A bank-owned lived clock; only `markLivedHour` appends to it. */
 interface ScopeClock extends LivedClock {
   readonly hours: number[];
+}
+
+interface CompetitorRow {
+  id: string;
+  condition: string;
+  recommendation: string;
+  embedding: Uint8Array | null;
 }
 
 interface UseReplayRow {
@@ -1304,6 +1331,35 @@ interface ConsolidateRow {
   is_lesson: number;
 }
 
+interface SimilarityFeatures {
+  readonly tokens: Set<string>;
+  readonly unit: Float32Array | null;
+}
+
+function similarityFeatures(row: {
+  readonly condition: string;
+  readonly recommendation: string;
+  readonly embedding: Uint8Array | null;
+}): SimilarityFeatures {
+  return {
+    tokens: tokenizeNormalized(`${row.condition} ${row.recommendation}`),
+    unit:
+      row.embedding !== null && row.embedding.byteLength > 0
+        ? normalizeToUnitFloat32(decodeFloat32Vector(row.embedding))
+        : null,
+  };
+}
+
+/** Cosine when both carry embeddings of one size, token overlap otherwise; null below that measure's threshold. */
+function similarity(a: SimilarityFeatures, b: SimilarityFeatures): number | null {
+  if (a.unit !== null && b.unit !== null && a.unit.length === b.unit.length) {
+    const cosine = unitDotPacked(a.unit, b.unit, 0, a.unit.length);
+    return cosine >= SIMILAR_MIN_COSINE ? cosine : null;
+  }
+  const overlap = jaccardSimilarity(a.tokens, b.tokens);
+  return overlap >= SIMILAR_MIN_OVERLAP ? overlap : null;
+}
+
 const QUESTION_COLS = `q.id, q.experience_id, q.kind, q.status, q.asked_at, q.surfaced_count,
   q.answered_at, q.verdict, e.condition, e.recommendation`;
 
@@ -1387,6 +1443,8 @@ export class ExperienceBank {
   private stmtMarkInternalized: Statement<unknown, [string, string, string]> | null = null;
   private stmtMarkLivedHour: Statement<unknown, [string, number]> | null = null;
   private stmtLatestLivedHour: Statement<{ hour: number }, [string]> | null = null;
+  private stmtCompetitors: Statement<CompetitorRow, [string, string, string, string, string]> | null = null;
+  private stmtInsertInterference: Statement<unknown, [string, string, string, string]> | null = null;
   private stmtInsertUse: Statement<unknown, [string, string, string]> | null = null;
   private stmtUsesOf: Statement<{ used_at: string }, [string]> | null = null;
   private stmtUpsertTrace: Statement<unknown, SQLQueryBindings[]> | null = null;
@@ -1665,6 +1723,18 @@ export class ExperienceBank {
     );
     this.stmtLatestLivedHour = this.db.query(
       "SELECT hour FROM engram_lived_hours WHERE scope_key = ? ORDER BY hour DESC LIMIT 1",
+    );
+    this.stmtCompetitors = this.db.query(
+      `SELECT e.id, e.condition, e.recommendation, e.embedding
+       FROM experiences e JOIN engram_trace t ON t.experience_id = e.id
+       WHERE e.domain = ? AND e.scope_key = ? AND e.sensitivity = ? AND e.id != ?
+         AND e.standing = 0 AND e.is_lesson = 0 AND e.outcome != 'superseded'
+         AND NOT EXISTS (SELECT 1 FROM engram_uses u WHERE u.experience_id = e.id AND u.session_key = ?)
+       ORDER BY t.last_used_at DESC, e.id ASC
+       LIMIT ${INTERFERENCE_CANDIDATES}`,
+    );
+    this.stmtInsertInterference = this.db.query(
+      "INSERT OR IGNORE INTO engram_interference (experience_id, cause_id, session_key, at) VALUES (?, ?, ?, ?)",
     );
     this.stmtInsertUse = this.db.query(
       "INSERT OR IGNORE INTO engram_uses (experience_id, session_key, used_at) VALUES (?, ?, ?)",
@@ -3027,6 +3097,7 @@ export class ExperienceBank {
         ? normalizeSessionKey(options.sessionKey ?? `verify:${usedAt.slice(0, 10)}`)
         : null;
 
+    let outcompeted: readonly string[] = [];
     const reinforced = this.writeTransaction((): boolean => {
       this.stmtUpdateOutcome!.run(
         outcome,
@@ -3049,10 +3120,14 @@ export class ExperienceBank {
         this.indexExperienceSources(id, options.addCitations);
       }
       this.markLivedHour(existing.scope_key, now);
-      return (
-        sessionKey !== null &&
-        this.reinforceInTx(id, existing.created_at, sessionKey, usedAt, this.loadScopeClock(existing.scope_key))
-      );
+      if (
+        sessionKey === null ||
+        !this.reinforceInTx(id, existing.created_at, sessionKey, usedAt, this.loadScopeClock(existing.scope_key))
+      ) {
+        return false;
+      }
+      outcompeted = this.interfereInTx(id, sessionKey, usedAt);
+      return true;
     })();
     const nextUseCount = existing.use_count + (reinforced ? 1 : 0);
 
@@ -3069,7 +3144,7 @@ export class ExperienceBank {
       now,
       null,
     );
-    if (reinforced) this.syncEngramFacts([id]);
+    if (reinforced) this.syncEngramFacts([id, ...outcompeted]);
     if (outcome === "superseded") {
       const scopeKey = `${existing.domain}\0${existing.scope_key}`;
       const scopeEntries = this.dedupScopeCache.get(scopeKey);
@@ -3157,6 +3232,31 @@ export class ExperienceBank {
     );
   }
 
+  /**
+   * Logs that `causeId`, just reinforced in `sessionKey`, was used instead of
+   * its closest competitors: up to five already-used engrams of the same
+   * domain, scope and sensitivity, similar to it as consolidation judges
+   * similarity, that are neither standing, lessons nor superseded and were not
+   * themselves used in this session. Equal sensitivity keeps a hidden engram's
+   * use from showing in a visible one's trace. Returns the competitors logged.
+   */
+  private interfereInTx(causeId: string, sessionKey: string, at: string): string[] {
+    const cause = this.stmtGetByIdFull.get(causeId);
+    if (cause === null) return [];
+    const own = similarityFeatures(cause);
+    const scored: { readonly id: string; readonly similarity: number }[] = [];
+    for (const row of this.stmtCompetitors!.all(cause.domain, cause.scope_key, cause.sensitivity, causeId, sessionKey)) {
+      const value = similarity(own, similarityFeatures(row));
+      if (value !== null) scored.push({ id: row.id, similarity: value });
+    }
+    scored.sort((a, b) => b.similarity - a.similarity || compareIds(a.id, b.id));
+    const logged: string[] = [];
+    for (const { id } of scored.slice(0, INTERFERENCE_MAX_COMPETITORS)) {
+      if (this.stmtInsertInterference!.run(id, causeId, sessionKey, at).changes > 0) logged.push(id);
+    }
+    return logged;
+  }
+
   /** Inserts the link or, when it exists, adds the reinforcement to its weight. Co-activation is stored in one direction. */
   private upsertLinkInTx(
     a: string,
@@ -3187,8 +3287,9 @@ export class ExperienceBank {
 
   /**
    * Records that an agent acted on these engrams in one session: logs each
-   * use, reinforces each engram at most once per session, and links the
-   * first few engrams of the call to each other as co-activated.
+   * use, reinforces each engram at most once per session, logs the close
+   * competitors each fresh use outcompeted, and links the first few engrams
+   * of the call to each other as co-activated.
    */
   recordUse(input: RecordUseInput): RecordUseResult {
     const sessionKey = normalizeSessionKey(input.sessionKey);
@@ -3202,21 +3303,25 @@ export class ExperienceBank {
     }
     const usedAt = requireValidDate(input.now ?? new Date()).toISOString();
     this.ensureWriteStatements();
-    const result = this.writeTransaction(() => this.recordUseInTx(ids, sessionKey, usedAt, ceiling))();
-    this.syncEngramFacts([...result.reinforced, ...result.alreadyThisSession]);
+    const touched = new Set<string>();
+    const result = this.writeTransaction(() => this.recordUseInTx(ids, sessionKey, usedAt, ceiling, touched))();
+    this.syncEngramFacts([...result.reinforced, ...result.alreadyThisSession, ...touched]);
     return result;
   }
 
   /**
    * A pair is linked only when at least one of the two is new to this
    * session, so each pair is reinforced at most once per session however
-   * often the same ids are reported again.
+   * often the same ids are reported again. Competitors are logged after every
+   * engram of the call is reinforced, so engrams used together never
+   * outcompete each other. `outcompeted` collects the competitors logged.
    */
   private recordUseInTx(
     ids: readonly string[],
     sessionKey: string,
     usedAt: string,
     ceiling: MemtSensitivity | undefined,
+    outcompeted: Set<string>,
   ): RecordUseResult {
     const reinforced: string[] = [];
     const alreadyThisSession: string[] = [];
@@ -3250,6 +3355,9 @@ export class ExperienceBank {
         } else {
           alreadyThisSession.push(id);
         }
+      }
+      for (const id of fresh) {
+        for (const competitor of this.interfereInTx(id, sessionKey, usedAt)) outcompeted.add(competitor);
       }
       const linked = present.slice(0, this.engramParams.coActivationLimit);
       for (let i = 0; i < linked.length; i += 1) {
@@ -3522,8 +3630,9 @@ export class ExperienceBank {
    * One consolidation pass over at most 100 engrams, least recently examined
    * first: links each to up to five similar engrams of the same domain, scope
    * and sensitivity, retires questions shown too often, and queues up to two
-   * questions for the faintest eligible engrams of the batch. A system action:
-   * it marks no lived day, and an immediate second pass adds nothing new.
+   * questions for the eligible engrams of the batch that are no longer
+   * active: fading before dormant, the faintest first within each. A system
+   * action: it marks no lived day, and an immediate second pass adds nothing new.
    */
   consolidate(input: ConsolidatePassInput = {}): ConsolidatePassReport {
     const ceiling = input.sensitivityCeiling ?? "private";
@@ -3557,19 +3666,10 @@ export class ExperienceBank {
          ORDER BY e.updated_at DESC, e.id ASC
          LIMIT ${CONSOLIDATE_CANDIDATES_PER_ENGRAM}`,
       );
-      const features = new Map<string, { tokens: Set<string>; unit: Float32Array | null }>();
-      const featuresOf = (row: ConsolidateRow) => {
+      const features = new Map<string, SimilarityFeatures>();
+      const featuresOf = (row: ConsolidateRow): SimilarityFeatures => {
         let f = features.get(row.id);
-        if (f === undefined) {
-          f = {
-            tokens: tokenizeNormalized(`${row.condition} ${row.recommendation}`),
-            unit:
-              row.embedding !== null && row.embedding.byteLength > 0
-                ? normalizeToUnitFloat32(decodeFloat32Vector(row.embedding))
-                : null,
-          };
-          features.set(row.id, f);
-        }
+        if (f === undefined) features.set(row.id, (f = similarityFeatures(row)));
         return f;
       };
 
@@ -3578,16 +3678,8 @@ export class ExperienceBank {
         const own = featuresOf(row);
         const similar: { readonly id: string; readonly similarity: number }[] = [];
         for (const candidate of stmtCandidates.all(row.domain, row.scope_key, row.sensitivity, row.id)) {
-          const other = featuresOf(candidate);
-          const similarity =
-            own.unit !== null && other.unit !== null && own.unit.length === other.unit.length
-              ? unitDotPacked(own.unit, other.unit, 0, own.unit.length)
-              : jaccardSimilarity(own.tokens, other.tokens);
-          const threshold =
-            own.unit !== null && other.unit !== null && own.unit.length === other.unit.length
-              ? CONSOLIDATE_MIN_COSINE
-              : CONSOLIDATE_MIN_OVERLAP;
-          if (similarity >= threshold) similar.push({ id: candidate.id, similarity });
+          const value = similarity(own, featuresOf(candidate));
+          if (value !== null) similar.push({ id: candidate.id, similarity: value });
         }
         similar.sort((a, b) => b.similarity - a.similarity || compareIds(a.id, b.id));
         let formed = 0;
@@ -3626,7 +3718,7 @@ export class ExperienceBank {
           asked.add(`${q.experience_id}\0${q.kind}`);
         }
       }
-      const eligible: { readonly id: string; readonly kind: EngramQuestionKind; readonly accessibility: number }[] = [];
+      const eligible: { readonly id: string; readonly kind: EngramQuestionKind; readonly trace: EngramTrace }[] = [];
       for (const row of batch) {
         if (row.standing === 1 || row.is_lesson === 1) continue;
         const kind: EngramQuestionKind = row.outcome === "verified" ? "fact" : "lesson";
@@ -3637,10 +3729,13 @@ export class ExperienceBank {
         const clock = clockOf(facts.scopeKey);
         if (livedHoursBetween(clock, facts.createdAtMs, now.getTime()) < QUESTION_MIN_AGE_LIVED_HOURS) continue;
         const trace = projectFacts(facts, clock, now.getTime(), params);
-        if (trace.accessibility >= params.fadingBelow) continue;
-        eligible.push({ id: row.id, kind, accessibility: trace.accessibility });
+        if (trace.state !== "active") eligible.push({ id: row.id, kind, trace });
       }
-      eligible.sort((a, b) => a.accessibility - b.accessibility || compareIds(a.id, b.id));
+      const dormantLast = (t: EngramTrace) => (t.state === "dormant" ? 1 : 0);
+      eligible.sort(
+        (a, b) =>
+          dormantLast(a.trace) - dormantLast(b.trace) || a.trace.strength - b.trace.strength || compareIds(a.id, b.id),
+      );
       let questionsQueued = 0;
       for (const { id, kind } of eligible.slice(0, QUESTIONS_PER_PASS)) {
         questionsQueued += this.stmtInsertQuestion!.run(questionIdFor(id, kind), id, kind, at).changes;
@@ -3713,6 +3808,7 @@ export class ExperienceBank {
     this.ensureWriteStatements();
 
     let changedText = false;
+    const outcompeted = new Set<string>();
     const result = this.writeTransaction((): AnswerQuestionResult => {
       const question = this.questionWithin(input.questionId, input.sensitivityCeiling);
       if (question === null) throw new Error("unknown engram question");
@@ -3744,7 +3840,7 @@ export class ExperienceBank {
         case undefined:
           throw new RangeError("a fact question takes a verdict");
         case "still_true":
-          this.recordUseInTx([source.id], sessionKey, at, input.sensitivityCeiling);
+          this.recordUseInTx([source.id], sessionKey, at, input.sensitivityCeiling, outcompeted);
           close("answered", verdict);
           return { question: this.questionWithin(question.id, input.sensitivityCeiling)! };
         case "changed": {
@@ -3776,7 +3872,7 @@ export class ExperienceBank {
       return { question: this.questionWithin(question.id, input.sensitivityCeiling)! };
     })();
     if (changedText) this.invalidateLocalCaches();
-    else this.syncEngramFacts([result.question.experienceId]);
+    else this.syncEngramFacts([result.question.experienceId, ...outcompeted]);
     return result;
   }
 
@@ -4092,10 +4188,14 @@ export class ExperienceBank {
         }
       }
       const scopes = new Set<string>();
+      const outcompetedBy = this.engramSchema
+        ? this.db.query<{ id: string }, [string]>("SELECT experience_id AS id FROM engram_interference WHERE cause_id = ?")
+        : null;
       for (const id of ids) {
         const scopeKey = this.stmtGetByIdMeta.get(id)?.scope_key;
         if (scopeKey !== undefined) scopes.add(scopeKey);
         for (const row of this.stmtNeighbours!.all(id, id)) neighbours.add(row.id);
+        for (const row of outcompetedBy?.all(id) ?? []) neighbours.add(row.id);
         this.stmtDeleteExp!.run(id);
         this.stmtDeleteFts!.run(id);
       }

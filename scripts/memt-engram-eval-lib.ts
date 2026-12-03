@@ -8,12 +8,15 @@ import { createHash } from "node:crypto";
  */
 
 export const TUNE_SEEDS: readonly number[] = [1101, 1213, 1327, 1439, 1553];
+/** Held out in round one, then scored six times while backing off; round two uses them for validation only. */
 export const TEST_SEEDS: readonly number[] = [7919, 8011, 8123, 8237, 8353];
+/** Drawn fresh for round two (2026-12-02) and scored once, for its final table. */
+export const FINAL_SEEDS: readonly number[] = [2671, 3389, 4507, 5651, 6763];
 
-export type SeedSetName = "tune" | "test";
+export type SeedSetName = "tune" | "test" | "final";
 
 export function seedsFor(name: SeedSetName): readonly number[] {
-  return name === "tune" ? TUNE_SEEDS : TEST_SEEDS;
+  return name === "tune" ? TUNE_SEEDS : name === "test" ? TEST_SEEDS : FINAL_SEEDS;
 }
 
 export function makeRng(seed: number): () => number {
@@ -69,6 +72,15 @@ export interface WorldConfig {
   readonly testParaphrases: number;
   readonly awayGapDays: number;
   readonly consolidateEveryLivedDays: number;
+  /** 0: one scope per topic. n > 0: the topics are dealt into n shared scopes. */
+  readonly sharedScopes: number;
+  /**
+   * Always-on bots, one per shared scope from the first: bot b reports one of
+   * its own engrams used once an hour, from `firstHour` to `lastHour` of every
+   * calendar day, active or not. Needs `sharedScopes` of at least as many.
+   */
+  readonly bots: readonly { readonly firstHour: number; readonly lastHour: number }[];
+  readonly engramsPerBot: number;
 }
 
 export const DEFAULT_WORLD_CONFIG: WorldConfig = Object.freeze({
@@ -107,6 +119,9 @@ export const DEFAULT_WORLD_CONFIG: WorldConfig = Object.freeze({
   testParaphrases: 2,
   awayGapDays: 180,
   consolidateEveryLivedDays: 7,
+  sharedScopes: 0,
+  bots: [],
+  engramsPerBot: 8,
 });
 
 /**
@@ -118,7 +133,16 @@ export const WORLD_VARIANTS: Readonly<Record<string, Partial<WorldConfig>>> = {
   default: {},
   /** S2 with a bad reporter: 40% of uses go to a wrong engram, and the right one is used only twice. */
   "s2-noisy": { s2UsesPerGroup: 2, s2UseNoise: 0.4 },
+  /**
+   * The same content dealt into ten shared scopes of about five topics each,
+   * two of which also host an always-on bot: one writes every hour of every
+   * calendar day, one every hour from 08:00 to 20:00.
+   */
+  shared: { sharedScopes: 10, bots: [{ firstHour: 0, lastHour: 23 }, { firstHour: 8, lastHour: 20 }] },
 };
+
+/** The worlds a climb scores and mixes by default. */
+export const CLIMB_WORLDS: readonly string[] = ["default", "shared"];
 
 export function worldConfigFor(variant: string): WorldConfig {
   const override = WORLD_VARIANTS[variant];
@@ -131,6 +155,7 @@ export const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 
 export type EngramKind =
+  | "bot"
   | "bg"
   | "workhorse"
   | "hub"
@@ -201,6 +226,14 @@ export type Task = SearchUseTask | DirectUseTask;
 
 export type TestScenario = "S1" | "S2" | "S3" | "S4" | "S6" | "S6-spurious";
 
+/** An always-on bot: it reports `keys[i % keys.length]` used in its i-th lived hour. */
+export interface Bot {
+  readonly scope: string;
+  readonly keys: readonly string[];
+  readonly firstHour: number;
+  readonly lastHour: number;
+}
+
 export interface TestQuery {
   readonly scenario: TestScenario;
   readonly query: QuerySpec;
@@ -223,6 +256,12 @@ export interface World {
   readonly evalCalendarDay: number;
   /** Engrams counted as "hot" for the S4 intrusion metric: hot-topic workhorses and hubs. */
   readonly hotKeys: readonly string[];
+  /** Bots run from 09:00 of calendar day 0 through the last active day. */
+  readonly bots: readonly Bot[];
+}
+
+export function botTimeMs(calendarDay: number, hour: number): number {
+  return SIM_START_MS + calendarDay * DAY_MS + hour * HOUR_MS + 20 * 60 * 1000;
 }
 
 export function recordTimeMs(world: World, day: number, ordinal: number): number {
@@ -888,17 +927,71 @@ export function generateWorld(
     ...hotTopics.flatMap((t) => workhorsesByTopic.get(t.index)!.map((w) => w.key)),
   ];
 
+  const shared = shareScopes(seed, config, topics.length, engrams, keyCounter);
   return {
     seed,
     config,
-    engrams,
+    engrams: shared.engrams,
     livedCalendarDays,
     tasks,
     consolidateDays,
     tests,
     evalCalendarDay,
     hotKeys,
+    bots: shared.bots,
   };
+}
+
+/** Bot vocabulary: no filler words, and every word has a letter the generated lexicon never uses, so no query matches it. */
+const BOT_SOURCES = ["heartbeat", "inbox", "digest", "webhook", "harvest", "sweep", "checkpoint", "schedule"] as const;
+const BOT_ITEMS = ["messages", "hooks", "checks", "scans", "sheets", "batches", "snapshots", "receipts"] as const;
+const BOT_ACTIONS = ["Archive", "Forward", "Summarise", "Replay", "Shelve", "Hash", "Stash", "Sort"] as const;
+
+/**
+ * Deals topics into shared scopes and adds the bots, from a stream of its own
+ * so that every other draw, and so the default world, stays as it was.
+ */
+function shareScopes(
+  seed: number,
+  config: WorldConfig,
+  nTopics: number,
+  engrams: readonly EngramSpec[],
+  keyCounter: number,
+): { engrams: EngramSpec[]; bots: Bot[] } {
+  if (config.sharedScopes === 0) {
+    if (config.bots.length > 0) throw new Error("bots need shared scopes");
+    return { engrams: [...engrams], bots: [] };
+  }
+  if (config.bots.length > config.sharedScopes) throw new Error("more bots than shared scopes");
+  const rng = makeRng(seed ^ 0x2545f491);
+  const order = shuffle(rng, Array.from({ length: nTopics }, (_, i) => i));
+  const scopeOfTopic = new Map(order.map((topic, i) => [topic, `g${i % config.sharedScopes}`]));
+  const out = engrams.map((e) => ({ ...e, scope: scopeOfTopic.get(e.topic)! }));
+  const bots = config.bots.map((schedule, b): Bot => {
+    const scope = `g${b}`;
+    const keys: string[] = [];
+    for (let i = 0; i < config.engramsPerBot; i += 1) {
+      keyCounter += 1;
+      const key = `bot-${keyCounter}`;
+      keys.push(key);
+      const k = i % BOT_SOURCES.length;
+      out.push({
+        key,
+        kind: "bot",
+        topic: -1 - b,
+        domain: "automation",
+        scope,
+        condition: `When ${BOT_SOURCES[k]} ${BOT_ITEMS[k]} arrive`,
+        recommendation: `${BOT_ACTIONS[k]} them on bot${b}`,
+        vector: randomUnit(rng, config.dim),
+        recordDay: 0,
+        outcome: "verified",
+        confidence: 0.8,
+      });
+    }
+    return { scope, keys, firstHour: schedule.firstHour, lastHour: schedule.lastHour };
+  });
+  return { engrams: out, bots };
 }
 
 /** Stable digest of a world, vectors included, for determinism checks and reports. */
@@ -917,6 +1010,7 @@ export function worldFingerprint(world: World): string {
     h.update(`${t.scenario}|${t.goldKey}|${t.rivalKey ?? ""}|${t.query.text}|${t.massedDecoy === true}`);
     h.update(new Uint8Array(t.query.vector.buffer));
   }
+  if (world.bots.length > 0) h.update(JSON.stringify(world.bots));
   return h.digest("hex");
 }
 
@@ -993,12 +1087,43 @@ export interface SeedScenarioMetrics {
     readonly maxRankChange: number;
     /**
      * Time lived elsewhere: after the gap one hot scope alone is busy for 30
-     * active days. Share of engrams outside it, among the S1 and S4 top-10s,
-     * whose trace changed (per-scope lived time promises 0), and share of S1
-     * queries whose top-10 changed. Report only; -1 when the tree has no trace.
+     * active days (240 lived hours). Among engrams outside it in the S1 and
+     * S4 top-10s: the share whose trace changed at all, the share whose
+     * lifecycle state changed, and their mean relative loss of accessibility;
+     * and the share of S1 queries whose top-10, with the busy scope's own
+     * engrams left out, changed order. -1 when the tree has no trace.
      */
     readonly busyElsewhereTraceChangedShare: number;
+    readonly busyElsewhereStateChangedShare: number;
+    readonly busyElsewhereAccessibilityLoss: number;
     readonly busyElsewhereS1ChangedShare: number;
+  };
+  /**
+   * Engram lifecycle over the run, measured in lived hours of the engram's
+   * own scope (as the harness itself logged them), sampled once at the end
+   * of every simulated calendar day. -1 throughout on a tree without the trace.
+   */
+  readonly lifecycle: {
+    /** Never-targeted engrams sampled (bg, S1 and S4 golds and negatives) that no noisy use reached. */
+    readonly unusedSampled: number;
+    readonly unusedReachedFadingShare: number;
+    readonly unusedReachedDormantShare: number;
+    /** Over the sampled engrams that went from active to dormant during the run. */
+    readonly fadingHoursMedian: number;
+    readonly fadingHoursMin: number;
+    readonly fadingCalendarDaysMedian: number;
+    /** Share of those whose fading stretch was shorter than LIFECYCLE_MIN_FADING_HOURS. */
+    readonly shortFadeShare: number;
+    /** Of the sampled engrams seen fading, the share with a question queued by the end. */
+    readonly fadingAskedShare: number;
+    /** Of all questions on engrams never used, the share queued while the engram was fading rather than dormant. */
+    readonly askedWhileFadingShare: number;
+    readonly questionsQueued: number;
+    /** Engrams with at least 3 spaced uses, last used within LIFECYCLE_MIN_FADING_HOURS of the end. */
+    readonly recentlyUsedN: number;
+    readonly recentlyUsedActiveShare: number;
+    /** Every engram used at least once (bots' own excluded): share active at the end. */
+    readonly usedActiveShare: number;
   };
   readonly S6: {
     readonly status: "measured" | "not available";
@@ -1087,6 +1212,22 @@ export interface ObjectiveDetail {
 
 /** Absolute slack before a guardrail counts as lost; about 3 flipped queries across 5 seeds. */
 export const GUARD_TOLERANCE = 0.01;
+/**
+ * An unused engram must spend at least this many lived hours of its scope
+ * fading before it goes dormant. No scope lives more than 24 hours a day, so
+ * 72 such hours are at least three calendar days: a daily consolidation pass
+ * meets the engram at least three times while it fades. Any scope quieter
+ * than one that lives every hour gets more calendar days for the same hours.
+ */
+export const LIFECYCLE_MIN_FADING_HOURS = 72;
+/** Lifecycle guards: at most this share of unused engrams may fade too briefly, at least 1 minus it of recently used ones stay active. */
+export const LIFECYCLE_TOLERANCE = 0.05;
+/**
+ * 240 lived hours in one other scope may change the lifecycle state of at
+ * most this share of probed engrams elsewhere, and the top-10 of at most this
+ * share of S1 queries.
+ */
+export const BUSY_ELSEWHERE_LIMIT = 0.05;
 export const LATENCY_RATIO_LIMIT = 1.5;
 export const LATENCY_SLACK_MS = 1;
 
@@ -1116,6 +1257,10 @@ function requireMean(report: ReportLike, scenario: string, metric: string): numb
  *   S4 hot intrusion@5 above baseline plus GUARD_TOLERANCE
  *   search p95 above baseline p95 * LATENCY_RATIO_LIMIT + LATENCY_SLACK_MS
  *   S5 failing on any seed when the candidate has recordUse (lived time promises invariance)
+ *   and, absolute and only where the candidate measured them:
+ *   lifecycle short-fade share above LIFECYCLE_TOLERANCE
+ *   lifecycle recently-used active share below 1 - LIFECYCLE_TOLERANCE
+ *   busy-elsewhere state-changed or S1-changed share above BUSY_ELSEWHERE_LIMIT
  *
  * Gains are bounded by [-1, 1], so any triggered penalty dominates them.
  * Baseline and candidate must cover the same seeds; pairing is what makes small
@@ -1187,6 +1332,18 @@ export function objectiveDetail(
       penalties.push({ name: "S5_awayTime", shortfall: 1 - passRate, penalty: 1 + 10 * (1 - passRate) });
     }
   }
+  const limit = (name: string, scenario: string, metric: string, bound: number, side: "max" | "min"): void => {
+    const v = meanOf(report, scenario, metric);
+    if (v === null || v < 0) return;
+    const shortfall = side === "max" ? v - bound : bound - v;
+    if (shortfall > 1e-12) penalties.push({ name, shortfall, penalty: 1 + 10 * shortfall });
+  };
+  limit("lifecycle_shortFade", "lifecycle", "shortFadeShare", LIFECYCLE_TOLERANCE, "max");
+  if ((meanOf(report, "lifecycle", "recentlyUsedN") ?? 0) > 0) {
+    limit("lifecycle_recentlyUsedActive", "lifecycle", "recentlyUsedActiveShare", 1 - LIFECYCLE_TOLERANCE, "min");
+  }
+  limit("busyElsewhere_state", "S5", "busyElsewhereStateChangedShare", BUSY_ELSEWHERE_LIMIT, "max");
+  limit("busyElsewhere_S1", "S5", "busyElsewhereS1ChangedShare", BUSY_ELSEWHERE_LIMIT, "max");
   const warnings: string[] = [];
   const jobsA = report.harness?.jobs ?? 1;
   const jobsB = baseline.harness?.jobs ?? 1;
@@ -1231,6 +1388,39 @@ export function objective(report: ReportLike, baseline: ReportLike, options: Obj
   return objectiveDetail(report, baseline, options).score;
 }
 
+/**
+ * One objective over several worlds, each report against the baseline of its
+ * own world: each gain is averaged across the worlds, and every penalty of
+ * every world counts, prefixed with its world. One world gives objectiveDetail.
+ */
+export function mixedObjectiveDetail(
+  pairs: readonly { readonly report: ReportLike; readonly baseline: ReportLike }[],
+  options: ObjectiveOptions = {},
+): ObjectiveDetail {
+  if (pairs.length === 0) throw new Error("mixed objective needs at least one world");
+  if (pairs.length === 1) return objectiveDetail(pairs[0]!.report, pairs[0]!.baseline, options);
+  const details = pairs.map(({ report, baseline }) => ({
+    world: report.harness?.world ?? "default",
+    detail: objectiveDetail(report, baseline, options),
+  }));
+  const keys = Object.keys(details[0]!.detail.gains).filter((k) => details.every((d) => k in d.detail.gains));
+  const gains: Record<string, number> = {};
+  for (const k of keys) gains[k] = details.reduce((acc, d) => acc + d.detail.gains[k]!, 0) / details.length;
+  const penalties = details.flatMap((d) => d.detail.penalties.map((p) => ({ ...p, name: `${d.world}:${p.name}` })));
+  const seedConsistency: Record<string, { up: number; down: number; same: number }> = {};
+  for (const d of details) {
+    for (const [k, v] of Object.entries(d.detail.seedConsistency)) seedConsistency[`${d.world}:${k}`] = v;
+  }
+  const meanGain = keys.reduce((acc, k) => acc + gains[k]!, 0) / Math.max(1, keys.length);
+  return {
+    score: meanGain - penalties.reduce((acc, p) => acc + p.penalty, 0),
+    gains,
+    penalties,
+    warnings: details.flatMap((d) => d.detail.warnings.map((w) => `${d.world}: ${w}`)),
+    seedConsistency,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Hill-climb parameter space
 
@@ -1243,27 +1433,26 @@ export interface ParamRange {
 
 /**
  * Declared search ranges, keyed by dotted path into DEFAULT_ENGRAM_PARAMS
- * (names as of packages/memt/src/engram.ts on 2026-12-02, after the
- * margin-gated tie-break and the per-scope hour clock). Only keys present in
+ * (names as of packages/memt/src/engram.ts on 2026-12-02, round two: two
+ * timescales and interference). Only keys present in
  * the loaded defaults are searched. A numeric key that is neither declared nor
  * excluded gets a derived range (deriveRange) and is listed under
  * derivedRangeKeys in the climb output, so a reviewer can pin it here.
  */
 export const PARAM_RANGES: Readonly<Record<string, ParamRange>> = {
-  initialStrength: { min: 0.1, max: 0.9 },
   initialStability: { min: 0, max: 0.5 },
   initialAccessibility: { min: 0.1, max: 0.9 },
   // Per lived hour of the engram's own scope; a quiet scope lives only a few hours a day.
-  decayRate: { min: 0.001, max: 0.5, scale: "log" },
+  accessibilityDecayRate: { min: 0.001, max: 0.5, scale: "log" },
   stabilityProtection: { min: 0, max: 6 },
   linkShieldMax: { min: 0, max: 0.9 },
   linkShieldBase: { min: 0, max: 0.5 },
   linkShieldSlope: { min: 0, max: 0.5 },
-  strengthDecayShare: { min: 0.01, max: 2, scale: "log" },
   graceLivedHours: { min: 0, max: 168, integer: true },
   graceAccessibility: { min: 0, max: 0.8 },
-  useStrengthGain: { min: 0.01, max: 0.2, scale: "log" },
   useAccessibility: { min: 0.3, max: 1 },
+  // Linear so that 0, no interference, stays reachable.
+  interference: { min: 0, max: 0.95 },
   stabilityGainBase: { min: 0.002, max: 0.2, scale: "log" },
   stabilityGainLogSlope: { min: 0, max: 2 },
   stabilityGainCap: { min: 0.005, max: 0.5, scale: "log" },
@@ -1274,7 +1463,6 @@ export const PARAM_RANGES: Readonly<Record<string, ParamRange>> = {
   tieMargin: { min: 0.01, max: 0.6, scale: "log" },
   tieBoostMax: { min: 0.01, max: 1, scale: "log" },
   useCountScale: { min: 0.5, max: 20, scale: "log" },
-  traceAccessibilityShare: { min: 0, max: 1 },
   spreadHopDecay: { min: 0.1, max: 1 },
   spreadSupportsWeight: { min: 0, max: 1 },
   spreadDistilledWeight: { min: 0, max: 1 },
@@ -1287,10 +1475,11 @@ export const PARAM_RANGES: Readonly<Record<string, ParamRange>> = {
  * Keys the climb never moves, with the reason. Outcome weights and the
  * confidence floor: the generator draws outcome and confidence independently of
  * which engram is gold, so a climber would learn "ignore outcome", which is an
- * artefact of the simulator, not a property of real vaults. The state
- * thresholds and the co-activation limit cannot move any metric here (no
- * scenario reports more than two engrams in one call), so searching them only
- * burns budget.
+ * artefact of the simulator, not a property of real vaults. Strength and its
+ * thresholds drive only the lifecycle, never ranking, so the objective could
+ * reach them only through its lifecycle guards; they are set from the
+ * lifecycle report instead. The co-activation limit cannot move any metric
+ * here (no scenario reports more than two engrams in one call).
  */
 export const EXCLUDED_PARAMS: Readonly<Record<string, string>> = {
   confidenceFloor: "simulator draws confidence independently of relevance",
@@ -1298,8 +1487,11 @@ export const EXCLUDED_PARAMS: Readonly<Record<string, string>> = {
   observedWeight: "simulator draws outcome independently of relevance",
   failedWeight: "simulator draws outcome independently of relevance",
   supersededWeight: "simulator draws outcome independently of relevance",
-  fadingBelow: "state label only; no ranking effect measured here",
-  dormantBelow: "state label only; no ranking effect measured here",
+  decayRate: "lifecycle only: strength never reaches ranking; set from the lifecycle report",
+  initialStrength: "lifecycle only: strength never reaches ranking; set from the lifecycle report",
+  useStrengthGain: "lifecycle only: strength never reaches ranking; set from the lifecycle report",
+  fadingBelow: "lifecycle only: strength never reaches ranking; set from the lifecycle report",
+  dormantBelow: "lifecycle only: strength never reaches ranking; set from the lifecycle report",
   coActivationLimit: "no scenario reports more than two engrams per call",
   spreadSupportsWeight: "no scenario forms supports links",
   spreadDistilledWeight: "no scenario answers lesson questions, so no distilled_into links form",
