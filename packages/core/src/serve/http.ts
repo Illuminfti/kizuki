@@ -40,6 +40,7 @@ export interface ServeHttpOptions {
   readonly port?: number;
   readonly token?: string;
   readonly retrieval?: ServeContext["retrieval"];
+  readonly memtBriefing?: ServeContext["memtBriefing"];
 }
 
 interface AppHttpOptions {
@@ -507,6 +508,7 @@ export function startServeHttp(options: ServeHttpOptions | AppHttpOptions): Serv
         const envelope = await dispatchServeTool(
           { db: options.db, vaultPath: options.vaultPath, principal, servingSecrets,
             ...(options.retrieval === undefined ? {} : { retrieval: options.retrieval }),
+            ...(options.memtBriefing === undefined ? {} : { memtBriefing: options.memtBriefing }),
           },
           tool as Tool,
           args,

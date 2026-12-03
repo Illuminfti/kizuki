@@ -260,6 +260,35 @@ function appendTokens(base: string, baseTokens: number, addition: string): numbe
 }
 
 /**
+ * The host's engram briefing as a block that fits `roomTokens` after `header`:
+ * asked once at the room's ASCII-density size and once more scaled to what the
+ * first answer cost. "dropped" when a briefing exists but cannot fit.
+ */
+function engramBriefingBlock(
+  ctx: ServeContext,
+  redactor: Redactor,
+  header: string,
+  headerTokens: number,
+  roomTokens: number,
+): { block: string; tokens: number } | "dropped" | "failed" | null {
+  let maxChars = Math.max(0, roomTokens) * 4;
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const text = ctx.memtBriefing!(ctx, { maxChars });
+      if (text === null) return null;
+      if (text.length === 0) return "dropped";
+      const block = `${redactor.text(text)}\n`;
+      const total = appendTokens(header, headerTokens, block);
+      if (total - headerTokens <= roomTokens) return { block, tokens: total };
+      maxChars = Math.floor((maxChars * roomTokens) / (total - headerTokens));
+    }
+  } catch {
+    return "failed";
+  }
+  return "dropped";
+}
+
+/**
  * Cap a dense canon atom at the code-point/4 size the excerpt limit assumed,
  * then at the remaining legal budget, so the packer can keep later pieces
  * without skipping this one.
@@ -414,7 +443,7 @@ async function servePacket(
           `principal=${redactor.text(principalName(ctx.principal))} purpose=${purpose}` +
           ` budget=${budget} epoch=${epoch} at=${at}\n` +
           `${PACKET_RULES}\n`;
-      const headerTokens = tokens(header);
+      let headerTokens = tokens(header);
       if (headerTokens > budget) {
         throw new ServeError(
           "invalid_arguments",
@@ -427,6 +456,7 @@ async function servePacket(
         timeline: 0,
         claims: 0,
       };
+      let briefingUnits = 0;
       const empty = (): Served<ContextPacketData | ContextPacketDataV2> => {
         const attached = taskArgs === undefined
           ? undefined
@@ -451,7 +481,7 @@ async function servePacket(
                 status: "incomplete",
                 data: {
                   packetMd: taskPacket,
-                  servedUnits: attached?.quoted.length ?? 0,
+                  servedUnits: (attached?.quoted.length ?? 0) + briefingUnits,
                   tokens: tokens(taskPacket),
                   budgetTokens: budget,
                   tokenizer: PACKET_TOKENIZER_ID,
@@ -492,6 +522,15 @@ async function servePacket(
       let retrieval: readonly import("./retrieval-domain").RetrievalDomain[];
       // An explicit `include` asks for exactly those sections.
       const gatherState = profile.session_state && request.include === undefined;
+      // The engram briefing leads the session state and joins the fixed prefix, so every later section budgets around it.
+      const briefing = gatherState && ctx.memtBriefing !== undefined
+        ? engramBriefingBlock(ctx, redactor, header, headerTokens, Math.floor((budget - headerTokens) * SESSION_STATE_SHARE))
+        : null;
+      if (typeof briefing === "object" && briefing !== null) {
+        header += briefing.block;
+        headerTokens = briefing.tokens;
+        briefingUnits = 1;
+      }
       const stateReasons: Partial<Record<SessionSection, SessionEmptyReason>> = {};
       let stateTruncated = false;
       const worldPublications: import("../world/dependencies").WorldDependencies[] = [];
@@ -556,6 +595,7 @@ async function servePacket(
         // The cause stays inside core; the packet degrades instead of failing.
         return empty();
       }
+      if (briefing === "failed") degraded.push("coverage");
 
       if (v2) pieces = scopePacketPieces(ctx, pieces);
       let body = "";
@@ -573,7 +613,7 @@ async function servePacket(
       let soFarTokens = headerTokens;
       let heading = "";
       let noted = false;
-      let truncated = stateTruncated;
+      let truncated = stateTruncated || briefing === "dropped";
       for (const piece of pieces) {
         if (
           types !== undefined &&
@@ -698,7 +738,7 @@ async function servePacket(
         const content: PacketContentV2 = {
           packetMd,
           servedUnits: Object.values(sections).reduce((total, count) => total + count, 0) +
-            Object.values(served).reduce((total, count) => total + count, 0) + taskUnits,
+            Object.values(served).reduce((total, count) => total + count, 0) + taskUnits + briefingUnits,
           tokens: packetTokenCount,
           budgetTokens: budget,
           tokenizer: PACKET_TOKENIZER_ID,

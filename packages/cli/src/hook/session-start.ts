@@ -20,6 +20,7 @@ import { ENVELOPE_V2_SCHEMA, PACKET_V2_SCHEMA } from "@kizuki/core/world";
 import type { CliIo } from "../commands/index";
 import { readConfig, configPath } from "../config";
 import { resolveVault, withVault } from "../context";
+import { memtBriefingPort } from "../memt-briefing";
 import { cliArgs } from "../runtime";
 import { tokenResolver } from "../secrets";
 
@@ -225,6 +226,7 @@ async function readInProcess(io: CliIo, options: SessionStartOptions, request: R
           principal,
           ...(standing === null ? {} : { servingSecrets: [standing] }),
           ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}),
+          memtBriefing: memtBriefingPort(io.env),
         },
         "context_packet", request, { response_contract: ENVELOPE_V2_SCHEMA },
       );

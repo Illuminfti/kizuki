@@ -364,8 +364,8 @@ const worldCommand: Command = lazyCommand(
 const memtCommand: Command = lazyCommand(
   {
     name: "memt",
-    usage: "memt <status|recall|experience|sync|snapshot|deploy-check> [options] [--json]",
-    summary: "inspect, query, record experiences, sync, and verify snapshots in the MemT-1.0 native memory layer",
+    usage: "memt <status|recall|engram|questions|answer|dream|brief|sync|snapshot|deploy-check> [options] [--json]",
+    summary: "record, recall, reinforce and consolidate engrams, brief a session, and sync and verify snapshots in the MemT-1.0 native memory layer",
     schema: {
       options: [
         "--domain",
@@ -386,6 +386,17 @@ const memtCommand: Command = lazyCommand(
         "--name",
         "--url",
         "--model",
+        "--ids",
+        "--session",
+        "--id",
+        "--from",
+        "--to",
+        "--relation",
+        "--question",
+        "--text",
+        "--verdict",
+        "--replacement-recommendation",
+        "--max-chars",
       ],
       flags: [
         "--json",
@@ -394,12 +405,15 @@ const memtCommand: Command = lazyCommand(
         "--no-synthesis",
         "--include-canon-summaries",
         "--require-online",
+        "--on",
+        "--off",
       ],
       defaults: {
         "--ceiling": "private",
         "--sensitivity": "work",
         "--limit": "10",
         "--outcome": "observed",
+        "--max-chars": "2000",
       },
       bounds: {
         "--ceiling": "public|work|personal|private",
@@ -410,6 +424,10 @@ const memtCommand: Command = lazyCommand(
         "--min-confidence": "0..1",
         "--taint": "clean|stale|purged_invalidated",
         "--model": "memt-nano|memt-flash|memt-pro",
+        "--ids": "1..100 comma-separated engram ids",
+        "--relation": "supports|contradicts",
+        "--verdict": "still_true|changed|no_longer_true|unsure|skip",
+        "--max-chars": "200..20000",
       },
     },
   },

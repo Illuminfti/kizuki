@@ -25,6 +25,7 @@ import {
 import { getRunReceipt, recoverRunJournal } from "./receipts";
 import { dueRails, runRail, type RailHooks, type RailHooksV2, type RailRuntime, type RailRuntimeContext, type RailRuntimeV2 } from "./rails";
 import type { RetrievalPort } from "../contracts/retrieval";
+import type { ServeContext } from "../serving/types";
 import { isRailId, listRails } from "./rail-registry";
 import { applyRailPeriod, initServe, listSchedules } from "./schema";
 import { INDEX_CATCH_UP_RAIL, catchUpSchedule, needsIndexCatchUp, pickDueRail } from "./schedule-policy";
@@ -46,6 +47,8 @@ interface ServeDaemonOptionsBase {
   readonly now?: () => string;
   /** HTTP owns no per-rail runtime; this port belongs to the daemon's caller. */
   readonly retrieval?: RetrievalPort;
+  /** The caller's engram briefing for session packets served over HTTP. */
+  readonly memtBriefing?: ServeContext["memtBriefing"];
   readonly crashAfter?: CrashPoint;
   readonly http?: boolean;
   readonly port?: number;
@@ -202,6 +205,7 @@ export async function runServeDaemon(
       host: config.bind_host,
       port: options.port ?? config.bind_port,
       ...(retrieval === undefined ? {} : { retrieval }),
+      ...(options.memtBriefing === undefined ? {} : { memtBriefing: options.memtBriefing }),
     });
     try {
       writeServeEndpoint(vaultPath, { host: http.host, port: http.port, instance_id: ownMarker.instance_id });
