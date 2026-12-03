@@ -1756,3 +1756,30 @@ rebuildable SQLite layer at `<vault>/.kizuki/ontology.sqlite`:
   compiled ontology in Apache Ossie-compatible YAML or JSON.
 - `ontology import --file FILE [--json]`: imports an Ossie YAML or JSON
   semantic model into the local ontology store.
+
+## model
+
+```text
+usage: kizuki model login chatgpt [--no-browser] [--device-code] [--model ID] [--json] | model logout chatgpt [--json] | model status [--json]
+```
+
+Connect Kizuki's model port to your own ChatGPT subscription, inspect session
+and rate-limit health, or revoke stored tokens and stop subscription rails.
+Tokens are stored privately in Kizuki's own credential store outside the vault
+and `serve.toml` with single-refresher locking, never copied from external CLI
+stores. Retention is declared as `logged_and_trained`, and switching to this
+provider requires a new source grant revision. See
+[ChatGPT subscription inference](chatgpt-subscription.md).
+
+## history
+
+```text
+usage: kizuki history [--node HANDLE] [--budget-bytes N] [--day YYYY-MM-DD] [--since RFC3339] [--until RFC3339] [--subject ID] [--connector ID] [--kind ID] [--limit N] [--expand EVENT_ID [--offset N] [--span N] [--integrity SHA256]] [--json]
+```
+
+Navigate authorized chronological ledger history as a deterministic, extractive
+binary tree bounded by an explicit UTF-8 byte budget (`128..8192`, default
+`2048`). Traversal handles (`ht1:...`) are bound to the authorized snapshot and
+fail closed on revocation, purge, grant narrowing, or principal changes. Use
+`--expand EVENT_ID --integrity SHA256` to recover original leaf text through
+existing integrity-checked timeline expansion. See [history tree navigation](history.md).

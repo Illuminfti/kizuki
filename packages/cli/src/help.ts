@@ -9,10 +9,10 @@ export type HelpTopic = Pick<Command, "name" | "usage" | "summary" | "schema">;
 
 const GROUPS: readonly { title: string; names: readonly string[] }[] = [
   { title: "Start", names: ["app", "init", "import", "doctor"] },
-  { title: "Recall", names: ["query", "context", "world", "memt", "ontology", "attention", "reflex"] },
+  { title: "Recall", names: ["query", "context", "history", "world", "memt", "ontology", "attention", "reflex"] },
   { title: "Sources", names: ["connect", "backfill", "sync"] },
   { title: "Correct", names: ["tell", "undo", "audit"] },
-  { title: "Run", names: ["serve", "models", "agent", "hook"] },
+  { title: "Run", names: ["serve", "model", "models", "agent", "hook"] },
   { title: "Custody", names: ["purge", "backup", "export", "restore", "rebuild", "recover", "verify"] },
   { title: "Meta", names: ["version", "parity"] },
 ];
@@ -32,6 +32,11 @@ const EXAMPLES: Readonly<Record<string, readonly string[]>> = {
     `${INVOCATION} context --purpose recall --query "acme" --budget 1200`,
     `${INVOCATION} context --since 2020-01-01T00:00:00.000Z --until 2030-01-01T00:00:00.000Z --query "Atlas"`,
     `${INVOCATION} context --json`,
+  ],
+  history: [
+    `${INVOCATION} history --budget-bytes 1024`,
+    `${INVOCATION} history --node ht1:HANDLE --budget-bytes 2048`,
+    `${INVOCATION} history --expand EVENT_ID --integrity SHA256`,
   ],
   world: [
     `${INVOCATION} world --operation situation --ref TOKEN`,
@@ -100,6 +105,12 @@ const EXAMPLES: Readonly<Record<string, readonly string[]>> = {
   serve: [
     `${INVOCATION} serve --once --no-http`,
     `${INVOCATION} serve status`,
+  ],
+  model: [
+    `${INVOCATION} model login chatgpt`,
+    `${INVOCATION} model login chatgpt --no-browser --model gpt-5.4-mini`,
+    `${INVOCATION} model status --json`,
+    `${INVOCATION} model logout chatgpt`,
   ],
   models: [
     `${INVOCATION} models list`,
