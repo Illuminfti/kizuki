@@ -398,9 +398,13 @@ export function projectTrace(input: ProjectTraceInput): EngramTrace {
   const base = input.trace ?? initialTrace(input.createdLivedHours, params);
   const dt = Math.max(0, input.nowLivedHours - base.asOfLivedHours);
   const shield = decayShield(base.stability, input.linkCount, params);
+  const outcompeted = Math.max(
+    0,
+    input.outcompeted !== undefined && Number.isFinite(input.outcompeted) ? input.outcompeted : 0,
+  );
   let accessibility =
     base.accessibility * Math.exp(-params.accessibilityDecayRate * shield * dt) *
-    (1 - params.interference) ** (input.outcompeted ?? 0);
+    (1 - params.interference) ** outcompeted;
   let strength = base.strength * Math.exp(-params.decayRate * shield * dt);
   const age = input.nowLivedHours - input.createdLivedHours;
   if (age >= 0 && age < params.graceLivedHours) {

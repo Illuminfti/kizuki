@@ -244,7 +244,7 @@ async function readInProcess(io: CliIo, options: SessionStartOptions, request: R
 /** Another copy of this CLI reads the vault, so a stalled read can be killed at the deadline. */
 async function readInChild(io: CliIo, options: SessionStartOptions, vault: string, input: string, ms: number): Promise<HookResult> {
   const env: Record<string, string> = {};
-  for (const key of ["HOME", "XDG_CONFIG_HOME", "KIZUKI_CONFIG", "TMPDIR", "TEMP", "TMP"]) {
+  for (const key of ["HOME", "XDG_CONFIG_HOME", "KIZUKI_CONFIG", "KIZUKI_MEMT_ENABLED", "TMPDIR", "TEMP", "TMP"]) {
     const value = io.env[key];
     if (value !== undefined) env[key] = value;
   }

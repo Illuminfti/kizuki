@@ -8787,7 +8787,9 @@
       state.memtData = data;
       const exps = Array.isArray(data.experiences) ? data.experiences : [];
       const st = data.status || {};
-      const verifiedCount = st.verified !== undefined ? st.verified : exps.filter((e) => e.verified !== false).length;
+      const verifiedCount = st.experiences?.verified !== undefined
+        ? st.experiences.verified
+        : (st.verified !== undefined ? st.verified : exps.filter((e) => e.outcome === 'verified' || e.verified === true).length);
       setNavCount('nav-count-memt', String(verifiedCount));
       $('#memt-status-meta').textContent = verifiedCount + ' verified engrams indexed across active domains.';
       renderMemtDomainPills(exps);
@@ -9348,7 +9350,7 @@
           $('#chat-memt-domain').value = '';
           $('#chat-memt-condition').value = '';
           $('#chat-memt-verification').value = '';
-          showToast('Saved procedural recipe to MemT', 'success');
+          showToast('Saved engram to MemT', 'success');
           loadMemt();
           loadPulseTelemetry();
         } else if (mode === 'tell') {
@@ -9456,8 +9458,8 @@
       { title: 'Mind Graph Topology', sub: 'Interactive force-directed world graph & inspector', badge: 'View', action: () => switchView('graph') },
       { title: 'Live Event Stream', sub: 'Chronological events across connected pipelines', badge: 'View', action: () => switchView('stream') },
       { title: 'World Atlas', sub: 'Resume, changed, stale, commitments, questions, people', badge: 'View', action: () => switchView('atlas') },
-      { title: 'MemT Procedural Library', sub: 'Verified operating rules and repeatable recipes', badge: 'View', action: () => switchView('memt') },
-      { title: 'Open Multi-Turn Mind Chat', sub: 'Ask Mind, anchor facts, save recipes, run reflex check', badge: '\u2318J', badgeClass: 'badge-amber', action: () => openChatModal({ mode: 'ask' }) },
+      { title: 'Engrams (MemT Living Memory)', sub: 'Living operating rules, trace strength, fading questions, and briefings', badge: 'View', action: () => switchView('memt') },
+      { title: 'Open Multi-Turn Mind Chat', sub: 'Ask Mind, anchor facts, save engrams, run reflex check', badge: '\u2318J', badgeClass: 'badge-amber', action: () => openChatModal({ mode: 'ask' }) },
       {
         title: 'Create New Vault Note',
         sub: 'Draft a markdown note in owner-notes/',

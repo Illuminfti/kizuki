@@ -91,3 +91,25 @@ test("namespace factoring retains existing patterns and contradictory type const
     for(const value of [...values, null, {}, 0]) expect(after(value).valid).toBe(before(value).valid);
   }
 });
+
+test("pure-type anyOf compaction preserves Draft-07 validation equivalence across edge cases", () => {
+  const provider = new AjvJsonSchemaValidator();
+  const cases: Record<string, unknown>[] = [
+    { anyOf: [{ type: "string" }, { type: "null" }] },
+    { anyOf: [{ type: "string" }, { type: "object" }, { type: "string" }] },
+    { anyOf: [{ type: "number" }] },
+    { anyOf: [{ type: "string" }, { type: "object", properties: { a: { type: "number" } }, required: ["a"], additionalProperties: false }, { type: "null" }] },
+    { type: "string", anyOf: [{ type: "string" }, { type: "null" }] },
+    { anyOf: [] },
+  ];
+  const samples: unknown[] = ["hi", null, 42, {}, { a: 1 }, { a: "bad" }, true, []];
+  for (const schema of cases) {
+    const compact = compactToolSchema(schema);
+    const before = provider.getValidator(schema);
+    const after = provider.getValidator(compact);
+    for (const sample of samples) expect(after(sample).valid).toBe(before(sample).valid);
+  }
+  expect(compactToolSchema({ anyOf: [{ type: "string" }, { type: "null" }] })).toEqual({ type: ["string", "null"] });
+  expect(compactToolSchema({ anyOf: [{ type: "number" }] })).toEqual({ type: "number" });
+  expect(compactToolSchema({ type: "string", anyOf: [{ type: "string" }, { type: "null" }] })).toHaveProperty("anyOf");
+});

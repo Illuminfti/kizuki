@@ -2211,7 +2211,7 @@ export class ExperienceBank {
       input.confidence ?? (outcome === "verified" ? 0.85 : 0.6),
     );
     const citations = mergeCitations([], input.citations ?? []);
-    const now = input.now ?? new Date().toISOString();
+    const now = input.now === undefined ? new Date().toISOString() : requireValidDate(new Date(input.now)).toISOString();
     const dedupKey = computeDedupKey(domain, scopeKey, condition, recommendation);
 
     let embeddingBlob: Uint8Array | null = null;
@@ -2395,8 +2395,16 @@ export class ExperienceBank {
         mergedUnit,
       );
       if (this.engramSchema && mergedSensitivity !== duplicateRow.sensitivity) {
-        // Link counts depend on the sensitivity of both ends.
-        this.syncEngramFacts([dupId, ...this.stmtNeighbours!.all(dupId, dupId).map((row) => row.id)]);
+        // Link counts and competitor interference depend on sensitivity of both ends.
+        const outcompetedIds = this.db
+          .query<{ id: string }, [string]>("SELECT experience_id AS id FROM engram_interference WHERE cause_id = ?")
+          .all(dupId)
+          .map((row) => row.id);
+        this.syncEngramFacts([
+          dupId,
+          ...this.stmtNeighbours!.all(dupId, dupId).map((row) => row.id),
+          ...outcompetedIds,
+        ]);
       }
 
       const updated: ExperienceRecord = Object.freeze({
@@ -2501,9 +2509,10 @@ export class ExperienceBank {
         `invalid sensitivityCeiling: ${String(input.sensitivityCeiling)}`,
       );
     }
-    const limit = Math.max(1, Math.min(100, input.limit ?? 10));
+    const rawLimit = input.limit ?? 10;
+    const limit = Math.max(1, Math.min(100, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 10));
     const rrfK = input.rrfK ?? 60;
-    const now = input.now ?? new Date();
+    const now = requireValidDate(input.now ?? new Date());
     const params = resolveEngramParams(input.engramParams, this.engramParams);
     const clockOf = this.livedClocks();
     const nowMs = now.getTime();
@@ -3072,7 +3081,7 @@ export class ExperienceBank {
 
     this.ensureWriteStatements();
 
-    const now = options.now ?? new Date().toISOString();
+    const now = options.now === undefined ? new Date().toISOString() : requireValidDate(new Date(options.now)).toISOString();
     const nextConfidence =
       options.confidence !== undefined
         ? clampConfidence(options.confidence)
@@ -3450,26 +3459,29 @@ export class ExperienceBank {
     sensitivityCeiling?: MemtSensitivity,
   ): EngramLink[] {
     if (!this.engramSchema) return [];
-    const cap = Math.max(1, Math.min(MAX_LINKS_OF, Math.floor(limit)));
+    const cap = Math.max(1, Math.min(MAX_LINKS_OF, Number.isFinite(limit) ? Math.floor(limit) : 20));
     const allowed = allowedSensitivitiesForCeiling(sensitivityCeiling ?? "private");
     const placeholders = allowed.map(() => "?").join(", ");
     return this.db
       .query<LinkRow, SQLQueryBindings[]>(
         `SELECT l.source_id, l.target_id, l.relation, l.weight, l.formed_at, l.formed_by
          FROM engram_links l
+         JOIN experiences s ON s.id = ?
          JOIN experiences n ON n.id = CASE WHEN l.source_id = ? THEN l.target_id ELSE l.source_id END
-         WHERE (l.source_id = ? OR l.target_id = ?) AND n.sensitivity IN (${placeholders})
+         WHERE (l.source_id = ? OR l.target_id = ?)
+           AND s.sensitivity IN (${placeholders})
+           AND n.sensitivity IN (${placeholders})
          ORDER BY l.weight DESC, l.formed_at ASC, l.source_id ASC, l.target_id ASC
          LIMIT ?`,
       )
-      .all(id, id, id, ...allowed, cap)
+      .all(id, id, id, id, ...allowed, ...allowed, cap)
       .map(linkFromRow);
   }
 
   /**
    * Recomputes every cached trace from the use log under the bank's dynamics,
    * or under `engramParams` when an evaluator replays the log with other ones.
-   * A maintenance action: it marks no lived day.
+   * A maintenance action: it marks no lived hour.
    */
   rebuildTraces(
     input: { readonly engramParams?: Partial<EngramParams> } = {},
@@ -3546,7 +3558,7 @@ export class ExperienceBank {
     /** neighbour id -> root (direct hit) id -> summed arrival */
     const arrivals = new Map<string, Map<string, number>>();
     let frontier = new Map<string, Map<string, number>>(
-      hits.map((h) => [h.experience.id, new Map([[h.experience.id, h.score / topScore]])]),
+      hits.slice(0, 100).map((h) => [h.experience.id, new Map([[h.experience.id, h.score / topScore]])]),
     );
     for (let hop = 1; hop <= SPREAD_HOPS && frontier.size > 0; hop += 1) {
       let nodes = [...frontier.entries()];
@@ -3633,7 +3645,7 @@ export class ExperienceBank {
    * and sensitivity, retires questions shown too often, and queues up to two
    * questions for the eligible engrams of the batch that are no longer
    * active: fading before dormant, the faintest first within each. A system
-   * action: it marks no lived day, and an immediate second pass adds nothing new.
+   * action: it marks no lived hour, and an immediate second pass adds nothing new.
    */
   consolidate(input: ConsolidatePassInput = {}): ConsolidatePassReport {
     const ceiling = input.sensitivityCeiling ?? "private";
@@ -3697,7 +3709,11 @@ export class ExperienceBank {
       const questionsRetired = this.db
         .query(
           `UPDATE engram_questions SET status = 'retired'
-           WHERE status = 'open' AND surfaced_count >= ${QUESTION_MAX_SURFACINGS}
+           WHERE status = 'open'
+             AND (
+               surfaced_count >= ${QUESTION_MAX_SURFACINGS}
+               OR experience_id IN (SELECT id FROM experiences WHERE outcome = 'superseded')
+             )
              AND experience_id IN (SELECT id FROM experiences WHERE sensitivity ${sensIn})`,
         )
         .run(...allowed).changes;
@@ -3753,7 +3769,8 @@ export class ExperienceBank {
       throw new Error(`invalid sensitivityCeiling: ${String(input.sensitivityCeiling)}`);
     }
     if (!this.engramSchema) return [];
-    const limit = Math.max(1, Math.min(MAX_OPEN_QUESTIONS, Math.floor(input.limit ?? 5)));
+    const rawLimit = input.limit ?? 5;
+    const limit = Math.max(1, Math.min(MAX_OPEN_QUESTIONS, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 5));
     const allowed = allowedSensitivitiesForCeiling(input.sensitivityCeiling);
     const clauses = [
       "q.status = 'open'",
@@ -3797,7 +3814,7 @@ export class ExperienceBank {
   /**
    * Closes an open question with the agent's answer. A lesson answer records
    * a lesson engram distilled from the source; fact verdicts reinforce,
-   * replace or supersede it. A use-class write: it marks the lived day.
+   * replace or supersede it. A use-class write: it marks the lived hour.
    */
   answerQuestion(input: AnswerQuestionInput): AnswerQuestionResult {
     const sessionKey = normalizeSessionKey(input.sessionKey);
@@ -3858,7 +3875,7 @@ export class ExperienceBank {
           close("answered", verdict);
           changedText = true;
           return {
-            question: this.questionWithin(question.id, input.sensitivityCeiling)!,
+            question: this.questionWithin(question.id, input.sensitivityCeiling, { includeSuperseded: true })!,
             replacement,
             supersededId: source.id,
           };
@@ -3867,7 +3884,10 @@ export class ExperienceBank {
           this.stmtSupersede!.run(at, source.id);
           close("answered", verdict);
           changedText = true;
-          return { question: this.questionWithin(question.id, input.sensitivityCeiling)!, supersededId: source.id };
+          return {
+            question: this.questionWithin(question.id, input.sensitivityCeiling, { includeSuperseded: true })!,
+            supersededId: source.id,
+          };
       }
       close("answered", "unsure");
       return { question: this.questionWithin(question.id, input.sensitivityCeiling)! };
@@ -3985,17 +4005,22 @@ export class ExperienceBank {
     );
   }
 
-  private questionWithin(questionId: string, ceiling: MemtSensitivity): EngramQuestion | null {
+  private questionWithin(
+    questionId: string,
+    ceiling: MemtSensitivity,
+    opts?: { readonly includeSuperseded?: boolean },
+  ): EngramQuestion | null {
     if (!isMemtSensitivity(ceiling)) {
       throw new Error(`invalid sensitivityCeiling: ${String(ceiling)}`);
     }
     if (!this.engramSchema) return null;
     const allowed = allowedSensitivitiesForCeiling(ceiling);
+    const supersededClause = opts?.includeSuperseded ? "" : "AND e.outcome != 'superseded' ";
     const row = this.db
       .query<QuestionRow, SQLQueryBindings[]>(
         `SELECT ${QUESTION_COLS} FROM engram_questions q
          JOIN experiences e ON e.id = q.experience_id
-         WHERE q.id = ? AND e.sensitivity IN (${allowed.map(() => "?").join(", ")})`,
+         WHERE q.id = ? ${supersededClause}AND e.sensitivity IN (${allowed.map(() => "?").join(", ")})`,
       )
       .get(questionId, ...allowed);
     return row === null ? null : questionFromRow(row);
@@ -4180,51 +4205,58 @@ export class ExperienceBank {
       return { purgedIds: [], purgedCount: 0 };
     }
     this.ensureWriteStatements();
+    const prevSecureDelete = this.db.query<{ secure_delete: number }, []>("PRAGMA secure_delete").get()?.secure_delete ?? 0;
+    this.db.exec("PRAGMA secure_delete = ON");
     const neighbours = new Set<string>();
     const ceiling = options?.sensitivityCeiling;
     let visiblePurgedCount = 0;
-    const toPurge = this.writeTransaction((): string[] => {
-      const ids = [...toPurgeSet];
-      for (let i = 0; i < ids.length; i += 1) {
-        for (const lesson of this.stmtLessonsOf!.all(ids[i]!)) {
-          if (!toPurgeSet.has(lesson.id)) {
-            toPurgeSet.add(lesson.id);
-            ids.push(lesson.id);
+    let toPurge: string[];
+    try {
+      toPurge = this.writeTransaction((): string[] => {
+        const ids = [...toPurgeSet];
+        for (let i = 0; i < ids.length; i += 1) {
+          for (const lesson of this.stmtLessonsOf!.all(ids[i]!)) {
+            if (!toPurgeSet.has(lesson.id)) {
+              toPurgeSet.add(lesson.id);
+              ids.push(lesson.id);
+            }
           }
         }
-      }
-      const scopes = new Set<string>();
-      const outcompetedBy = this.engramSchema
-        ? this.db.query<{ id: string }, [string]>("SELECT experience_id AS id FROM engram_interference WHERE cause_id = ?")
-        : null;
-      for (const id of ids) {
-        const meta = this.stmtGetByIdMeta.get(id);
-        if (meta !== null) {
-          scopes.add(meta.scope_key);
-          if (
-            ceiling === undefined ||
-            (isMemtSensitivity(meta.sensitivity) && withinSensitivityCeiling(meta.sensitivity, ceiling))
-          ) {
-            visiblePurgedCount += 1;
+        const scopes = new Set<string>();
+        const outcompetedBy = this.engramSchema
+          ? this.db.query<{ id: string }, [string]>("SELECT experience_id AS id FROM engram_interference WHERE cause_id = ?")
+          : null;
+        for (const id of ids) {
+          const meta = this.stmtGetByIdMeta.get(id);
+          if (meta !== null) {
+            scopes.add(meta.scope_key);
+            if (
+              ceiling === undefined ||
+              (isMemtSensitivity(meta.sensitivity) && withinSensitivityCeiling(meta.sensitivity, ceiling))
+            ) {
+              visiblePurgedCount += 1;
+            }
+          }
+          for (const row of this.stmtNeighbours!.all(id, id)) neighbours.add(row.id);
+          for (const row of outcompetedBy?.all(id) ?? []) neighbours.add(row.id);
+          this.stmtDeleteExp!.run(id);
+          this.stmtDeleteFts!.run(id);
+        }
+        // A scope left with no engram keeps no trace of its name or its hours.
+        if (this.engramSchema) {
+          const dropHours = this.db.query<unknown, [string]>(
+            `DELETE FROM engram_lived_hours WHERE scope_key = ?1
+               AND NOT EXISTS (SELECT 1 FROM experiences WHERE scope_key = ?1)`,
+          );
+          for (const scopeKey of scopes) {
+            if (dropHours.run(scopeKey).changes > 0) this.livedClockCache?.byScope.delete(scopeKey);
           }
         }
-        for (const row of this.stmtNeighbours!.all(id, id)) neighbours.add(row.id);
-        for (const row of outcompetedBy?.all(id) ?? []) neighbours.add(row.id);
-        this.stmtDeleteExp!.run(id);
-        this.stmtDeleteFts!.run(id);
-      }
-      // A scope left with no engram keeps no trace of its name or its hours.
-      if (this.engramSchema) {
-        const dropHours = this.db.query<unknown, [string]>(
-          `DELETE FROM engram_lived_hours WHERE scope_key = ?1
-             AND NOT EXISTS (SELECT 1 FROM experiences WHERE scope_key = ?1)`,
-        );
-        for (const scopeKey of scopes) {
-          if (dropHours.run(scopeKey).changes > 0) this.livedClockCache?.byScope.delete(scopeKey);
-        }
-      }
-      return ids;
-    })();
+        return ids;
+      })();
+    } finally {
+      if (prevSecureDelete === 0) this.db.exec("PRAGMA secure_delete = OFF");
+    }
     for (const id of toPurge) neighbours.delete(id);
     this.syncEngramFacts(neighbours);
 

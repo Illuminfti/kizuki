@@ -1062,7 +1062,7 @@ export function createMemtBridge(
         args["resume_cursor"] !== undefined);
     const requiredTools: Tool[] =
       ENGRAM_READ_ACTIONS.has(action) || (action === "progress" && !isProgressWrite)
-        ? ["search"]
+        ? ["search", "context_packet"]
         : needsCorrectionAuthority
           ? ["propose", "correct"]
           : ["propose"];

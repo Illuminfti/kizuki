@@ -1703,16 +1703,19 @@ Living engram memory (`@kizuki/memt`):
   sensitivity ceilings.
 - `memt questions [--scope-key K] [--domain D] [--ceiling L] [--limit N] [--json]`:
   lists open pull-based questions for fading engrams and surfaces the first
-  question (3 unanswered showings retire a question).
+  question in the CLI (3 unanswered showings retire a question). Over MCP,
+  `memt_experience(action="questions")` surfaces up to `limit` questions when
+  the caller has `propose` or owner access, and stays read-only when the caller
+  only holds `search` + `context_packet`.
 - `memt answer --question ID --session S (--text "..." | --verdict still_true|changed|no_longer_true|unsure|skip) [--replacement-recommendation "..."] [--ceiling L] [--json]`:
   distills a lesson engram from a fading engram or records a fact-check verdict.
 - `memt dream [--ceiling L] [--json]`: deterministic, zero-model consolidation
   pass (fail-closed purge catch-up from `event_purges`, bounded link discovery,
   and fading question queueing). Marks no lived hours.
-- `memt brief [--scope-key K] [--ceiling L] [--max-chars N] [--json]`:
+- `memt brief [--scope-key K] [--domain D] [--ceiling L] [--max-chars N] [--json]`:
   strictly read-only session continuity briefing (standing engrams, recent
   activity, distilled lessons, and one open question).
-- `memt sync [--domain D] [--partition P] [--dry-run] [--include-canon-summaries] [--json]`:
+- `memt sync [--domain D] [--partition P] [--ceiling L] [--min-confidence N] [--dry-run] [--include-canon-summaries] [--json]`:
   internalizes uninternalized engrams into MemT-1.0 KV snapshots when the
   optional GPU backend is online; remains safe and non-destructive offline.
 - `memt snapshot <list|verify|export> ...`: lists stored partitions, validates

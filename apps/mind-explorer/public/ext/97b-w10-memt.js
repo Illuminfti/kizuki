@@ -46,6 +46,7 @@
     observer: null,
     expanded: new Set(),
     usesTracked: false,
+    hasTraces: true,
   };
 
   try {
@@ -469,7 +470,7 @@
       title: S.openQuestionsCount > 0 ? 'Jump to open questions' : '',
     });
 
-    const canDream = S.engineOk && !!B();
+    const canDream = S.engineOk && S.hasTraces && !!B();
     const cell4 = statCell({
       label: st.dreamBusy ? 'Consolidating...' : 'Dream pass',
       value: st.dreamBusy ? '...' : (S.mode === 'native-gpu' ? 'GPU' : 'Run'),
@@ -601,9 +602,10 @@
     const sortBtns = SORTS.map((s) =>
       '<button type="button" class="w10m-seg-btn" data-w10m-sort="' + s.id + '" aria-pressed="' + (o.sort === s.id) + '">' + k.esc(s.label) + '</button>'
     ).join('');
+    const showStateFilters = o.hasTraces !== false;
     return '<div class="w10m-count" role="status" aria-live="polite">' + (o.countHtml || '') + '</div>' +
       '<div class="w10m-tools">' +
-        '<div class="w10m-seg" role="group" aria-label="Filter by engram state">' + stateBtns + '</div>' +
+        (showStateFilters ? '<div class="w10m-seg" role="group" aria-label="Filter by engram state">' + stateBtns + '</div>' : '') +
         '<div class="w10m-toggles" role="group" aria-label="Evidence filters">' +
           '<button type="button" class="w10m-toggle" data-w10m-toggle="proof" aria-pressed="' + !!o.needProof + '">' + k.icon('check', 12) + 'Has proof</button>' +
           '<button type="button" class="w10m-toggle" data-w10m-toggle="cites" aria-pressed="' + !!o.needCites + '">' + k.icon('link', 12) + 'Has citations</button>' +
@@ -760,7 +762,7 @@
       foot.insertBefore(facts, foot.firstChild);
 
       const actions = foot.querySelector('.memt-card-actions');
-      if (actions && exp.id && !o.staticPreview) {
+      if (tr && actions && exp.id && !o.staticPreview) {
         const pinBtn = document.createElement('button');
         pinBtn.type = 'button';
         pinBtn.className = 'btn-ghost btn-sm w10m-pin-btn' + (standing ? ' is-pinned' : '');
@@ -834,10 +836,11 @@
       sorted.forEach((el) => frag.appendChild(el));
       list.insertBefore(frag, list.firstChild);
     }
+    const effectiveStateFilter = st.hasTraces ? st.stateFilter : 'all';
     let shown = 0;
     for (const el of cards) {
       const hide = !!el.dataset.w10 && (
-        !matchesStateFilter(el, st.stateFilter) ||
+        !matchesStateFilter(el, effectiveStateFilter) ||
         (st.needProof && el.dataset.w10Proof !== '1') ||
         (st.needCites && el.dataset.w10Cites === '0')
       );
@@ -867,7 +870,7 @@
         const dom = activeDomain();
         const q = (r.querySelector('#memt-search') || {}).value || '';
         const parts = [];
-        if (st.stateFilter !== 'all') parts.push(st.stateFilter);
+        if (effectiveStateFilter !== 'all') parts.push(effectiveStateFilter);
         if (dom !== 'all') parts.push(dom);
         if (q.trim()) parts.push('"' + q.trim() + '"');
         count.innerHTML = countHtml(shown, exps().length, total, parts);
@@ -950,7 +953,7 @@
       if (onDone) onDone(res);
       st.data = null;
       await bridge.reload();
-      await load();
+      if (!st.loading && !st.data) await load();
     } catch (err) {
       bridge.toast((err && err.message) || 'Engram action failed', 'error');
     }
@@ -1184,8 +1187,11 @@
   function load() {
     return fetchData()
       .then(() => {
-        st.usesTracked = summarize(exps(), st.data.status, questions()).usesTracked;
+        const sum = summarize(exps(), st.data.status, questions());
+        st.usesTracked = sum.usesTracked;
+        st.hasTraces = sum.hasTraces;
         renderHero();
+        renderToolbar();
         decorateList();
       })
       .catch(() => { renderHero(); applyListState(); });

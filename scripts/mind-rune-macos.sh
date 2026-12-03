@@ -166,19 +166,24 @@ function run(argv) {
 JXA
 }
 
+find_bundle_pid() {
+  local target="$1"
+  ps -axo pid=,comm= | awk -v exe="$target" '$2 == exe { print $1; exit }'
+}
+
 smoke() {
   require_app
   local exe="$APP/Contents/MacOS/$EXECUTABLE" pid="" counts
   log "headless suite from the bundle"
   "$exe" --headless --out "$out_dir/headless-shots"
 
-  pgrep -f "^$exe" >/dev/null && die "an instance of this bundle is already running"
+  [[ -z "$(find_bundle_pid "$exe")" ]] || die "an instance of this bundle is already running"
   log "opening the bundle with no arguments"
   local launch_log="$out_dir/launch-stderr.log"
   rm -f -- "$launch_log"
   open -n -F --stderr "$launch_log" "$APP"
   for _ in $(seq 1 30); do
-    pid="$(pgrep -f "^$exe" | head -n 1 || true)"
+    pid="$(find_bundle_pid "$exe" || true)"
     [[ -n "$pid" ]] && break
     sleep 1
   done

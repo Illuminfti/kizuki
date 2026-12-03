@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { setGrant } from "@kizuki/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMemtEngine, defaultMemtRegistryPath } from "@kizuki/memt";
@@ -258,10 +259,10 @@ describe("engrams over memt_experience, memt_recall and context_packet", () => {
     expect(packetMd.match(/## Engrams/g)).toHaveLength(1);
   });
 
-  test("every engram write fails closed without the write grant, while reads stay open to search", async () => {
+  test("every engram write fails closed without the write grant, while reads require search + context_packet", async () => {
     const { running, engine } = liveWithEngine();
     const owner = await connect(running.owner(), engine);
-    const reader = await connect(running.agent("search-only"), engine);
+    const searchOnly = await connect(running.agent("search-only"), engine);
     const id = await engram(owner, {
       domain: "ops",
       sensitivity: "public",
@@ -277,6 +278,21 @@ describe("engrams over memt_experience, memt_recall and context_packet", () => {
       recommendation: "wipe the scanner glass with alcohol",
     });
     const before = (await traceOf(owner, id)).trace;
+
+    // search-only lacks context_packet, so even read-only memt_experience actions must fail closed.
+    for (const args of [
+      { action: "trace", id },
+      { action: "questions" },
+      { action: "search", query: "printer" },
+    ]) {
+      const refused = refusal(await call(searchOnly, "memt_experience", args));
+      expect(refused.error).toBe("tool_not_granted");
+      expect(refused.message).toBe("tool not granted");
+    }
+
+    // Granting search + context_packet (without propose) opens read-only actions while keeping every write closed.
+    setGrant(running.db, "search-only", { ceiling: "private", tools: ["search", "context_packet"] });
+    const reader = await connect(running.agent("search-only"), engine);
 
     for (const args of [
       { action: "used", ids: [id] },

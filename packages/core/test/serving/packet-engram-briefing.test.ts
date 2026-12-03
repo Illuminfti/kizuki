@@ -143,3 +143,48 @@ test("the owner's v1 session packet carries the same briefing", async () => {
     scene.dispose();
   }
 });
+
+test("v1 etag covers the briefing and dense CJK briefings resize cleanly within budget", async () => {
+  const scene = await hiddenScene();
+  try {
+    const first = (
+      await dispatchServeTool(
+        { db: scene.db, vaultPath: scene.vaultPath, principal: OWNER, memtBriefing: port(() => BRIEFING) },
+        "context_packet",
+        { budget_tokens: 1_000, capabilities: ["delta"], retain_prefix: true },
+      )
+    ).data as ContextPacketData;
+    const unchanged = (
+      await dispatchServeTool(
+        { db: scene.db, vaultPath: scene.vaultPath, principal: OWNER, memtBriefing: port(() => BRIEFING) },
+        "context_packet",
+        { budget_tokens: 1_000, capabilities: ["delta"], retain_prefix: true, prior_hash: first.packet_hash },
+      )
+    ).data as ContextPacketData;
+    expect(unchanged.delivery).toBe("unchanged");
+    expect(unchanged.packet_md).not.toContain("## Engrams");
+    expect(unchanged.packet_md.endsWith("UNCHANGED\n")).toBe(true);
+
+    const changed = (
+      await dispatchServeTool(
+        { db: scene.db, vaultPath: scene.vaultPath, principal: OWNER, memtBriefing: port(() => `${BRIEFING}\n- "exp_b"`) },
+        "context_packet",
+        { budget_tokens: 1_000, capabilities: ["delta"], retain_prefix: true, prior_hash: first.packet_hash },
+      )
+    ).data as ContextPacketData;
+    expect(changed.delivery).toBe("full");
+    expect(changed.packet_hash).not.toBe(first.packet_hash);
+
+    const cjk = `## Engrams\n${"記憶痕跡保持検証".repeat(250)}`;
+    const calls: PortCall[] = [];
+    const resized = await packetOf({
+      ...scene.reader,
+      memtBriefing: port((maxChars) => (cjk.length <= maxChars ? cjk : cjk.slice(0, maxChars)), calls),
+    }, { budget_tokens: 200 });
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    expect(calls[1]!.maxChars).toBeLessThan(calls[0]!.maxChars);
+    expect(resized.data.tokens).toBeLessThanOrEqual(200);
+  } finally {
+    scene.dispose();
+  }
+});

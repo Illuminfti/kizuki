@@ -23,7 +23,7 @@ RULE = "=" * 78
 def license_files(directory):
     found = []
     for entry in sorted(directory.iterdir(), key=lambda p: p.name.lower()):
-        if entry.is_file() and entry.name.lower().startswith(LICENSE_PREFIXES):
+        if not entry.is_symlink() and entry.is_file() and entry.name.lower().startswith(LICENSE_PREFIXES):
             found.append(entry)
     return found
 

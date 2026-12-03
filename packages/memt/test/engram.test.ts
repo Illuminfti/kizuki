@@ -1227,4 +1227,66 @@ describe("schema", () => {
       db.close();
     }
   });
+
+  test("dedup sensitivity upgrade updates vector-cache visibility and clears cross-ceiling interference", () => {
+    const bank = new ExperienceBank({ dbPath: ":memory:" });
+    try {
+      const target = engram(bank, {
+        scope_key: "pool",
+        sensitivity: "work",
+        condition: "stale pool config",
+        recommendation: "old pool knob",
+        embedding: [1, 0, 0, 0],
+      });
+      const competitor = engram(bank, {
+        scope_key: "pool",
+        sensitivity: "work",
+        condition: "stale pool config replacement",
+        recommendation: "new pool knob",
+        embedding: [0.8, 0.6, 0, 0],
+      });
+      expect(competitor).not.toBe(target);
+      // Use target first so competitor's later use logs competitor interference against target.
+      bank.recordUse({ ids: [target], sessionKey: "s0", now: at(0, 13) });
+      bank.recordUse({ ids: [competitor], sessionKey: "s1", now: at(0, 14) });
+
+      // Populate vector cache before sensitivity upgrade and record target's demoted accessibility.
+      const beforeHits = bank.searchExperiences({
+        query: "stale pool",
+        queryVector: [1, 0, 0, 0],
+        sensitivityCeiling: "work",
+        now: at(0, 15),
+      });
+      expect(beforeHits.map((h) => h.experience.id)).toContain(competitor);
+      const beforeTargetAcc = beforeHits.find((h) => h.experience.id === target)!.trace.accessibility;
+
+      // Re-record competitor at private sensitivity (same dedup key upgrades sensitivity).
+      const upgraded = bank.recordExperience({
+        domain: "ops",
+        scope_key: "pool",
+        sensitivity: "private",
+        condition: "stale pool config replacement",
+        recommendation: "new pool knob",
+        embedding: [0.8, 0.6, 0, 0],
+        now: at(0, 15).toISOString(),
+      });
+      expect(upgraded.experience.id).toBe(competitor);
+      expect(upgraded.experience.sensitivity).toBe("private");
+
+      // Work ceiling vector search must hide the upgraded competitor AND refresh target's cached
+      // vector-cache interference count so its accessibility recovers immediately.
+      const afterHits = bank.searchExperiences({
+        query: "stale pool",
+        queryVector: [1, 0, 0, 0],
+        sensitivityCeiling: "work",
+        now: at(0, 15),
+      });
+      expect(afterHits.map((h) => h.experience.id)).not.toContain(competitor);
+      const afterTargetAcc = afterHits.find((h) => h.experience.id === target)!.trace.accessibility;
+      expect(afterTargetAcc).toBeGreaterThan(beforeTargetAcc);
+      expect(afterTargetAcc).toBeCloseTo(bank.getTrace(target, at(0, 15))!.accessibility, 10);
+    } finally {
+      bank.close();
+    }
+  });
 });

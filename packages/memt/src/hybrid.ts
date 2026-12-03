@@ -1030,7 +1030,7 @@ export class MemtEngine {
   /**
    * The consolidation pass: purge catch-up for the refs the caller supplies,
    * then the bank's bounded link discovery and question queueing. A system
-   * action that marks no lived day.
+   * action that marks no lived hour.
    */
   consolidate(input: ConsolidateInput = {}): ConsolidateReport {
     const purgedExperiences =

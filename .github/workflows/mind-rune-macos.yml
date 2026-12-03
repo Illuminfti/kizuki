@@ -40,7 +40,7 @@ jobs:
           EVENT_REF: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           if [ -n "$RELEASE_TAG" ]; then
-            [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || { echo "unsupported tag name" >&2; exit 1; }
+            [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] && [[ "$RELEASE_TAG" != *".."* ]] && [[ "$RELEASE_TAG" != *"//"* ]] && [[ "$RELEASE_TAG" != */ ]] && [[ "$RELEASE_TAG" != *. ]] || { echo "unsupported tag name" >&2; exit 1; }
             printf 'ref=refs/tags/%s\ntag=%s\n' "$RELEASE_TAG" "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           else
             printf 'ref=%s\ntag=\n' "$EVENT_REF" >> "$GITHUB_OUTPUT"
@@ -61,7 +61,10 @@ jobs:
           channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
           rustc --version
+      # Never restore mutable caches into a trusted release or tag build that
+      # may run Developer ID signing or notarization.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: ${{ !(github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) }}
         with:
           path: |
             ~/.cargo/registry/index/
@@ -96,16 +99,26 @@ jobs:
           CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: |
+          umask 077
           keychain="$RUNNER_TEMP/kizuki-signing.keychain-db"
+          p12="$RUNNER_TEMP/kizuki-signing.p12"
+          trap 'rm -f -- "$p12"' EXIT
           keychain_password="$(uuidgen)"
-          printf '%s' "$CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/kizuki-signing.p12"
+          printf '%s' "$CERTIFICATE_P12_BASE64" | base64 --decode > "$p12"
           security create-keychain -p "$keychain_password" "$keychain"
           security set-keychain-settings -lut 3600 "$keychain"
           security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$RUNNER_TEMP/kizuki-signing.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          rm -f "$RUNNER_TEMP/kizuki-signing.p12"
+          security import "$p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f -- "$p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          existing_keychains=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line#\"}"
+            line="${line%\"}"
+            [[ -n "$line" ]] && existing_keychains+=("$line")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${existing_keychains[@]}"
           printf 'KIZUKI_MACOS_KEYCHAIN=%s\n' "$keychain" >> "$GITHUB_ENV"
       - name: package the disk image, zip and checksums
         env:
@@ -116,7 +129,9 @@ jobs:
         run: bash scripts/mind-rune-macos.sh package --out "$RUNNER_TEMP/mind-rune-macos"
       - name: remove the temporary keychain
         if: ${{ always() && steps.signing.outputs.sign == 'true' }}
-        run: security delete-keychain "$RUNNER_TEMP/kizuki-signing.keychain-db" || true
+        run: |
+          rm -f -- "$RUNNER_TEMP/kizuki-signing.p12" || true
+          security delete-keychain "$RUNNER_TEMP/kizuki-signing.keychain-db" || true
       - name: retain the disk image, zip and checksums
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

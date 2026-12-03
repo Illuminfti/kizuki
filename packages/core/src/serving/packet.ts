@@ -280,7 +280,8 @@ function engramBriefingBlock(
       const block = `${redactor.text(text)}\n`;
       const total = appendTokens(header, headerTokens, block);
       if (total - headerTokens <= roomTokens) return { block, tokens: total };
-      maxChars = Math.floor((maxChars * roomTokens) / (total - headerTokens));
+      maxChars = Math.floor((Math.min(maxChars, text.length) * roomTokens) / (total - headerTokens));
+      if (maxChars <= 0) return "dropped";
     }
   } catch {
     return "failed";
@@ -456,6 +457,8 @@ async function servePacket(
         timeline: 0,
         claims: 0,
       };
+      const fixedHeader = header;
+      let briefingBlock = "";
       let briefingUnits = 0;
       const empty = (): Served<ContextPacketData | ContextPacketDataV2> => {
         const attached = taskArgs === undefined
@@ -504,8 +507,8 @@ async function servePacket(
             purpose,
             delivery: "full",
             truncated: false,
-            packet_hash: hashBody(taskBody),
-            etag: hashBody(taskBody),
+            packet_hash: hashBody(`${briefingBlock}${taskBody}`),
+            etag: hashBody(`${briefingBlock}${taskBody}`),
             tokenizer: PACKET_TOKENIZER_ID,
             claims_epoch: epoch,
             valid_until: validUntil,
@@ -527,6 +530,7 @@ async function servePacket(
         ? engramBriefingBlock(ctx, redactor, header, headerTokens, Math.floor((budget - headerTokens) * SESSION_STATE_SHARE))
         : null;
       if (typeof briefing === "object" && briefing !== null) {
+        briefingBlock = briefing.block;
         header += briefing.block;
         headerTokens = briefing.tokens;
         briefingUnits = 1;
@@ -782,7 +786,7 @@ async function servePacket(
         };
       }
 
-      const packetHash = hashBody(body);
+      const packetHash = hashBody(`${briefingBlock}${body}`);
       const canDelta = advertised.includes("delta");
       const unchanged =
         canDelta &&
@@ -792,8 +796,10 @@ async function servePacket(
         // Keep unavailable capabilities visible instead of endorsing a cached prefix.
         degraded.length === 0 &&
         status === "current" &&
-        tokens(`${header}UNCHANGED\n`) <= budget;
-      const packet = redactor.join([header, unchanged ? "UNCHANGED\n" : body]);
+        tokens(`${fixedHeader}UNCHANGED\n`) <= budget;
+      const packet = unchanged
+        ? redactor.join([fixedHeader, "UNCHANGED\n"])
+        : redactor.join([header, body]);
       const finalTokens =
         !unchanged && taskArgs === undefined && packet === `${header}${body}`
           ? soFarTokens

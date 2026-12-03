@@ -378,6 +378,21 @@ describe("Kizuki Mind Explorer portable server smoke suite", () => {
 
       const badIdRes = await postInteract({ mode: "memt", input: "", engramAction: "standing", id: "--bad", standing: true });
       expect(badIdRes.status).toBe(400);
+
+      const unknownActRes = await postInteract({ mode: "memt", input: "", engramAction: "bogus" });
+      expect(unknownActRes.status).toBe(400);
+
+      const nonStringIdRes = await postInteract({ mode: "memt", input: "", engramAction: "used", id: 12345 });
+      expect(nonStringIdRes.status).toBe(400);
+
+      const bothAnswerRes = await postInteract({ mode: "memt", input: "", engramAction: "answer", id, verdict: "still_true", answer: "lesson text here" });
+      expect(bothAnswerRes.status).toBe(400);
+
+      const dryDreamRes = await postInteract({ mode: "memt", input: "", engramAction: "dream", dryRun: true });
+      expect(dryDreamRes.status).toBe(200);
+      const dryDreamBody = (await dryDreamRes.json()) as { dryRun?: boolean; action?: string };
+      expect(dryDreamBody.dryRun).toBe(true);
+      expect(dryDreamBody.action).toBe("engram_dream");
     } finally {
       try {
         engramApp?.close();

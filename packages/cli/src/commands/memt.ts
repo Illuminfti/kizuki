@@ -525,9 +525,8 @@ export const memtCommand: Command = {
           ctx.assertCurrent();
           const config = loadMemtConfig(ctx.vaultPath, io.env);
           const hasRegistry = existsSync(config.registryPath);
-          const gpuConfigured = config.enabled && config.url !== null;
 
-          if (!hasRegistry && !gpuConfigured) {
+          if (!hasRegistry) {
             const fused = fuseHybridRecall({
               system2Hits,
               experienceHits: [],
@@ -795,6 +794,10 @@ export const memtCommand: Command = {
         return withReadVault(
           io,
           async ctx => {
+            const config = loadMemtConfig(ctx.vaultPath, io.env);
+            if (!existsSync(config.registryPath)) {
+              return refuse(io, asJson, { subcommand: "experience.verify", id: expId, error: "not_found" }, `engram not found: ${expId}`);
+            }
             const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
             try {
               const markOpts = {
@@ -1194,6 +1197,67 @@ export const memtCommand: Command = {
       return withReadVault(
         io,
         async ctx => {
+          const config = loadMemtConfig(ctx.vaultPath, io.env);
+          if (dryRun && !existsSync(config.registryPath)) {
+            const purgedIds = listPurgedEventIds(ctx.db);
+            let gpuOnline = false;
+            if (config.enabled && config.url !== null) {
+              const client = new MemTClient({
+                baseUrl: config.url,
+                ...(config.apiKey !== null ? { apiKey: config.apiKey } : {}),
+                probeTimeoutMs: config.probeTimeoutMs,
+                timeoutMs: config.probeTimeoutMs,
+              });
+              try {
+                await client.getCapabilities({ timeoutMs: config.probeTimeoutMs });
+                gpuOnline = true;
+              } catch {
+                gpuOnline = false;
+              }
+            }
+            const canonSummaries: string[] = [];
+            if (includeCanonSummaries) {
+              const pages = listCanonPagesReport(ctx.vaultPath).pages;
+              for (const page of pages.slice(0, 64)) {
+                const sens = mapCoreSensitivity(page.data["sensitivity"]);
+                if (!withinSensitivityCeiling(sens, ceiling)) continue;
+                const title = typeof page.data["title"] === "string" ? page.data["title"] : page.relPath;
+                const snippet = page.body.trim().slice(0, 400);
+                if (snippet.length > 0) canonSummaries.push(`[Canon ${page.relPath}] ${title}: ${snippet}`);
+              }
+            }
+            const domains =
+              domainFilter !== undefined
+                ? [domainFilter]
+                : canonSummaries.length > 0
+                  ? [config.defaultPartition]
+                  : [];
+            const plannedPartitions = domains.map(dom => ({
+              domain: dom,
+              partition_key: explicitPartition ?? dom,
+              pending_experiences: 0,
+            }));
+            const mode = gpuOnline ? "native-gpu" : "local-hybrid";
+            const gpuBackend = gpuOnline ? "online" : "offline";
+            const payload = {
+              subcommand: "sync" as const,
+              dry_run: true,
+              mode,
+              gpu_backend: gpuBackend,
+              pending_experiences: 0,
+              canon_summaries: canonSummaries.length,
+              planned_partitions: plannedPartitions,
+              purged_source_candidates: purgedIds.length,
+            };
+            if (asJson) io.out(jsonEnvelope("memt", "ok", payload));
+            else {
+              io.out(
+                `Dry run: mode=${mode} gpu_backend=${gpuBackend} pending_experiences=0 partitions=${plannedPartitions.length}`,
+              );
+            }
+            return 0;
+          }
+
           const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
           try {
             const purgedIds = listPurgedEventIds(ctx.db);

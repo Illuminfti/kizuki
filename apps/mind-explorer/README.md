@@ -27,22 +27,27 @@ Open `http://127.0.0.1:8797` in your browser.
 ## Workspace Views
 
 - **Today**: Daily chronometer, proactive briefing, schedule, inbox radar, open commitments, and pending decision gates.
-- **Flow Deck**: Vault explorer, knowledge graph, markdown reader/editor, and life replay timeline/map.
-- **Board**: Local Agent Board threads, orchestrator queue, decision verdicts, and live mesh canvas.
 - **People**: Relationship radar, cross-channel cadence visuals, dossier cards, and local-only meeting prep drafts.
-- **Taste**: Multi-domain calibration cards, rule synthesis, and autonomous domain gardener console.
+- **Replay**: Private offline life map, GPS trips, contribution calendar, and day stories.
 - **Codex**: Living operating principles, interests, hobbies, projects, and action plane constellation.
+- **Taste**: Multi-domain calibration cards, rule synthesis, and autonomous domain gardener console.
+- **Board**: Local Agent Board threads, orchestrator queue, decision verdicts, and live mesh canvas.
+- **Vault**: Local markdown reader/editor across vault notes and synced sources.
+- **Graph**: Interactive force-directed world graph and node inspector.
+- **Stream**: Chronological live event stream across connected pipelines.
+- **Atlas**: World-model resume, changes, staleness, commitments, questions, and people.
 - **Engrams**: Living engram memory (`@kizuki/memt`) with dual-timescale Strength and Recall Lift trace gauges, read-only open questions deck (lesson distillation and fact checks), session continuity briefing drawer, and Dream consolidation controls.
-- **AI Live**: Local host AI process radar and neural observatory (`Alt+I`).
+- **AI Live & Auto-Ontology**: Local host AI process radar (`Alt+I`) and Auto-Ontology Studio (`Alt+O`).
 
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
-| `1` - `5` | Switch primary workspace views |
+| `G` + key | Jump between workspace views (see `?` for chord map) |
 | `Cmd+K` / `Ctrl+K` | Open unified Command Plane and hybrid search |
+| `Cmd+J` / `Ctrl+J` | Open Multi-Turn Mind Chat |
 | `Alt+I` | Toggle Box AI Live Observatory |
-| `Alt+U` | Toggle UI/UX Studio Drawer |
+| `Alt+O` | Toggle Auto-Ontology Studio |
 | `?` | Show keyboard shortcut reference |
 
 ## Local-Only Privacy Boundary

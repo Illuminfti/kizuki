@@ -66,7 +66,9 @@ it those parts of the block say so and stay empty. Access to the four MemT
 living-engram MCP tools derives from the same core `tools` list without
 widening the grant: `memt_status` requires `system_health`; `memt_recall`
 requires `search` + `context_packet`; `memt_experience` requires `propose` (or
-`search` + `context_packet` for read-only `search`, `questions`, and `trace`);
+`search` + `context_packet` for read-only `search`, `questions`, `trace`, and
+`progress`, with `questions` surfacing only when `propose` or owner access is
+granted);
 `memt_snapshot` requires `system_health` + `propose`. See the
 [agent enrollment guide](agent-enrollment.md) for recovery and revocation. To end
 access later, run `kizuki agent revoke my-harness`.
