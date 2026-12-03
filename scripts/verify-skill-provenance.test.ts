@@ -454,3 +454,114 @@ describe("skill provenance", () => {
     expect(readFileSync(join(insideDir, source), "utf8")).toBe(body);
   });
 });
+
+describe("skill provenance documentation", () => {
+  const docPath = join(root, "docs", "skill-provenance.md");
+
+  type InventoryRow = {
+    readonly id: string;
+    readonly role: string;
+    readonly license: string;
+    readonly canonical: string;
+    readonly hostsCell: string;
+  };
+
+  function parseInventoryRows(markdown: string): Map<string, InventoryRow> {
+    const rows = new Map<string, InventoryRow>();
+    const pattern = /^\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*(.+?)\s*\|$/;
+    for (const line of markdown.split(/\r?\n/)) {
+      const match = pattern.exec(line);
+      if (match === null) continue;
+      const [, id, role, license, canonicalPath, hostsCell] = match;
+      if (
+        id === undefined
+        || role === undefined
+        || license === undefined
+        || canonicalPath === undefined
+        || hostsCell === undefined
+      ) {
+        continue;
+      }
+      expect(rows.has(id)).toBe(false);
+      rows.set(id, { id, role, license, canonical: canonicalPath, hostsCell });
+    }
+    return rows;
+  }
+
+  test("docs/skill-provenance.md exists and matches every locked entry and host adapter", () => {
+    expect(lstatSync(docPath).isFile()).toBe(true);
+    const doc = read(docPath);
+    const lock = parseProvenanceLock(JSON.parse(read(join(root, "scripts", "skill-provenance.lock.json"))));
+    const rows = parseInventoryRows(doc);
+
+    expect([...rows.keys()].sort()).toEqual(lock.entries.map((entry) => entry.id).sort());
+
+    for (const entry of lock.entries) {
+      const row = rows.get(entry.id);
+      if (row === undefined) throw new Error(`missing inventory row for ${entry.id}`);
+      expect(row.role).toBe(entry.role);
+      expect(row.license).toBe(entry.license);
+      expect(row.canonical).toBe(entry.canonical);
+      for (const host of entry.hosts) {
+        expect(row.hostsCell).toContain(`\`${host.path}\` (${host.kind})`);
+      }
+      const documentedHosts = [...row.hostsCell.matchAll(/`([^`]+)`\s+\((pointer|copy)\)/g)];
+      expect(documentedHosts.length).toBe(entry.hosts.length);
+    }
+
+    const kunRow = rows.get("kun");
+    if (kunRow === undefined) throw new Error("missing inventory row for kun");
+    expect(kunRow.role).toBe("vendor-stub");
+    expect(kunRow.license).toBe("unverified-upstream");
+  });
+
+  test("docs/skill-provenance.md records empty copiedUpstream, excluded semantic-algos, and unverified kun", () => {
+    const doc = read(docPath);
+    const normalized = doc.replace(/\s+/g, " ");
+    const lock = parseProvenanceLock(JSON.parse(read(join(root, "scripts", "skill-provenance.lock.json"))));
+
+    expect(lock.copiedUpstream).toEqual([]);
+    expect(normalized).toMatch(/`copiedUpstream` is empty \(`\[\]`\)\*\*: `0` third-party Skillpack files/);
+
+    for (const excluded of lock.excluded) {
+      expect(doc).toContain(`\`${excluded}\``);
+      expect(normalized).toMatch(
+        new RegExp(`\`${excluded}\` is excluded[^.]*never be copied[^.]*relabeled \`MIT\``),
+      );
+    }
+
+    expect(doc).toContain("`kun`");
+    expect(doc).toContain("`unverified-upstream`");
+    expect(normalized).toContain("not an adopted MIT copy");
+  });
+
+  test("docs/skill-provenance.md aligns with routing fixture counts and separates observed checks from unmeasured claims", () => {
+    const doc = read(docPath);
+    const routingFixtures = JSON.parse(read(join(root, "scripts", "skill-routing-fixtures.json"))) as {
+      invented: string[];
+      fixtures: unknown[];
+    };
+
+    const observedHeading = "### Observed offline guarantees";
+    const unmeasuredHeading = "### Unmeasured claims";
+    const observedIndex = doc.indexOf(observedHeading);
+    const unmeasuredIndex = doc.indexOf(unmeasuredHeading);
+    expect(observedIndex).toBeGreaterThan(-1);
+    expect(unmeasuredIndex).toBeGreaterThan(observedIndex);
+
+    const observedSection = doc.slice(observedIndex, unmeasuredIndex).replace(/\s+/g, " ");
+    const unmeasuredSection = doc.slice(unmeasuredIndex).replace(/\s+/g, " ");
+
+    expect(observedSection).toContain(`\`${routingFixtures.fixtures.length}\` offline fixtures`);
+    expect(observedSection).toContain(`\`${routingFixtures.invented.length}\` invented authority capabilities`);
+    expect(observedSection).toContain("SHA-256");
+    expect(observedSection).toContain("Dry-run zero-write preview");
+    expect(observedSection).toContain("Out-of-tree backup, atomic repair, and rollback");
+    expect(observedSection).toContain("Symlink and path-traversal refusal");
+
+    expect(unmeasuredSection).toMatch(/does \*\*not\*\* measure, prove, or claim/i);
+    expect(unmeasuredSection).toContain("Model quality gains");
+    expect(unmeasuredSection).toContain("Autonomous task-completion improvement");
+    expect(unmeasuredSection).toContain("Multi-agent performance multipliers");
+  });
+});
