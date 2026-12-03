@@ -16,7 +16,7 @@ import type {
   ServeContext,
   Tool,
 } from "@kizuki/core";
-import { createRedactor, packetTokens } from "@kizuki/core/internal";
+import { createRedactor, listPurgedEventIds, packetTokens } from "@kizuki/core/internal";
 import type { MemtHealthSnapshot } from "@kizuki/core/internal";
 import { ENVELOPE_V2_SCHEMA } from "@kizuki/core/world";
 import type { EnvelopeV2 } from "@kizuki/core/world";
@@ -1497,11 +1497,15 @@ export function createMemtBridge(
     }
 
     if (action === "consolidate") {
-      const report = engine.consolidate({ sensitivityCeiling: ceiling });
+      const report = engine.consolidate({
+        purgedSourceRefs: listPurgedEventIds(ctx.db),
+        sensitivityCeiling: ceiling,
+      });
       return {
         schema: "kizuki.memt-experience/v1",
         action: "consolidate",
         ceiling,
+        purged: report.purged,
         examined: report.examined,
         links_formed: report.linksFormed,
         questions_queued: report.questionsQueued,

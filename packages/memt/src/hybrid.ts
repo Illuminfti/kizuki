@@ -575,6 +575,7 @@ export interface MemtPurgeResult {
   readonly experiences: {
     readonly purgedIds: readonly string[];
     readonly purgedCount: number;
+    readonly visiblePurgedCount?: number;
   };
   readonly collaboration: PurgeCollaborationResult;
 }
@@ -1032,10 +1033,14 @@ export class MemtEngine {
    * action that marks no lived day.
    */
   consolidate(input: ConsolidateInput = {}): ConsolidateReport {
-    const purged =
+    const purgedExperiences =
       input.purgedSourceRefs !== undefined && input.purgedSourceRefs.length > 0
-        ? this.purgeSources(input.purgedSourceRefs).experiences.purgedCount
-        : 0;
+        ? this.purgeSources(
+            input.purgedSourceRefs,
+            input.sensitivityCeiling === undefined ? undefined : { sensitivityCeiling: input.sensitivityCeiling },
+          ).experiences
+        : null;
+    const purged = purgedExperiences === null ? 0 : (purgedExperiences.visiblePurgedCount ?? purgedExperiences.purgedCount);
     return { ...this.experiences.consolidate(input), purged };
   }
 
@@ -1055,12 +1060,15 @@ export class MemtEngine {
     return this.experiences.briefing(input);
   }
 
-  purgeSources(sourceIds: readonly string[]): MemtPurgeResult {
+  purgeSources(
+    sourceIds: readonly string[],
+    options?: { readonly sensitivityCeiling?: MemtSensitivity },
+  ): MemtPurgeResult {
     const snapshots = this.snapshots.invalidateForPurgedSources(sourceIds);
     for (const partitionKey of snapshots.invalidatedPartitions) {
       this.loadedSnapshotByPartition.delete(partitionKey);
     }
-    const experiences = this.experiences.purgeBySourceRefs(sourceIds);
+    const experiences = this.experiences.purgeBySourceRefs(sourceIds, options);
     const collaboration = this.collaboration.purgeBySourceRefs(sourceIds);
     return { snapshots, experiences, collaboration };
   }

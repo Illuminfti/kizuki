@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { OWNER, listCanonPagesReport, serveSearch } from "@kizuki/core";
+import { listPurgedEventIds } from "@kizuki/core/internal";
 import {
   ENGRAM_ANSWER_VERDICTS,
   EXPERIENCE_OUTCOMES,
@@ -225,20 +226,6 @@ function parseCitationsOption(raw: string | undefined): string[] {
     .split(/[,\s]+/)
     .map(item => item.trim())
     .filter(item => item.length > 0);
-}
-
-function purgedEventIdsFromVaultDb(db: Database): string[] {
-  const hasTable =
-    db
-      .query<{ ok: number }, []>(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='event_purges' LIMIT 1",
-      )
-      .get() !== null;
-  if (!hasTable) return [];
-  return db
-    .query<{ event_id: string }, []>("SELECT DISTINCT event_id FROM event_purges")
-    .all()
-    .map(row => row.event_id);
 }
 
 function latestEventWatermark(db: Database): string {
@@ -570,7 +557,7 @@ export const memtCommand: Command = {
 
           const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
           try {
-            const purgedIds = purgedEventIdsFromVaultDb(ctx.db);
+            const purgedIds = listPurgedEventIds(ctx.db);
             if (purgedIds.length > 0) engine.purgeSources(purgedIds);
 
             const recalled = await engine.recall({
@@ -1135,7 +1122,7 @@ export const memtCommand: Command = {
             const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
             try {
               report = engine.consolidate({
-                purgedSourceRefs: purgedEventIdsFromVaultDb(ctx.db),
+                purgedSourceRefs: listPurgedEventIds(ctx.db),
                 sensitivityCeiling: ceiling,
               });
             } finally {
@@ -1209,7 +1196,7 @@ export const memtCommand: Command = {
         async ctx => {
           const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
           try {
-            const purgedIds = purgedEventIdsFromVaultDb(ctx.db);
+            const purgedIds = listPurgedEventIds(ctx.db);
             const purged =
               !dryRun && purgedIds.length > 0
                 ? engine.purgeSources(purgedIds)
@@ -1539,7 +1526,7 @@ export const memtCommand: Command = {
         async ctx => {
           const engine: MemtEngine = createMemtEngine(ctx.vaultPath, { env: io.env });
           try {
-            const purgedIds = purgedEventIdsFromVaultDb(ctx.db);
+            const purgedIds = listPurgedEventIds(ctx.db);
             if (purgedIds.length > 0) engine.purgeSources(purgedIds);
 
             const status = await engine.probe({ force: true });

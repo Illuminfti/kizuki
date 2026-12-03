@@ -32,7 +32,27 @@ export function compactToolSchema(schema: Record<string, unknown>, options: { om
               flat.push(entry);
             }
           }
-          node[key] = flat;
+          // JSON Schema Draft-07 accepts `type: ["a", "b"]` in place of `anyOf: [{type:"a"}, {type:"b"}]`.
+          const pureTypes: string[] = [];
+          const rest: unknown[] = [];
+          for (const entry of flat) {
+            const raw = object(entry) && Object.keys(entry).length === 1 ? entry["type"] : undefined;
+            if (typeof raw === "string") {
+              if (!pureTypes.includes(raw)) pureTypes.push(raw);
+            } else if (Array.isArray(raw) && raw.length > 0 && raw.every((t) => typeof t === "string")) {
+              for (const t of raw as string[]) if (!pureTypes.includes(t)) pureTypes.push(t);
+            } else {
+              rest.push(entry);
+            }
+          }
+          if (rest.length === 0 && pureTypes.length > 0 && !Object.hasOwn(node, "type")) {
+            delete node["anyOf"];
+            node["type"] = pureTypes.length === 1 ? pureTypes[0] : pureTypes;
+          } else if (pureTypes.length >= 2) {
+            node[key] = [{ type: pureTypes }, ...rest];
+          } else {
+            node[key] = flat;
+          }
         } else {
           node[key] = compacted;
         }

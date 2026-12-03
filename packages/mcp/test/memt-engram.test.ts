@@ -72,7 +72,7 @@ async function engram(client: Client, fields: Record<string, unknown>): Promise<
  */
 function seedOld(
   engine: MemtEngine,
-  fields: { condition: string; recommendation: string; outcome: "verified" | "observed"; sensitivity: MemtSensitivity; domain: string },
+  fields: { condition: string; recommendation: string; outcome: "verified" | "observed"; sensitivity: MemtSensitivity; domain: string; citations?: string[] },
 ): string {
   const hoursAgo = (hours: number) => new Date(Date.now() - hours * HOUR);
   const id = engine.experiences.recordExperience({
@@ -194,7 +194,7 @@ describe("engrams over memt_experience, memt_recall and context_packet", () => {
       const report = ok(await call(agent, "memt_experience", { action: "consolidate" }));
       expect(report["ceiling"]).toBe("personal");
       expect(Object.keys(report).sort()).toEqual(
-        ["action", "ceiling", "examined", "links_formed", "questions_queued", "questions_retired", "schema"],
+        ["action", "ceiling", "examined", "links_formed", "purged", "questions_queued", "questions_retired", "schema"],
       );
       queued += report["questions_queued"] as number;
     }
@@ -479,5 +479,83 @@ describe("engrams over memt_experience, memt_recall and context_packet", () => {
     expect(refusal(await call(owner, "memt_experience", { action: "link", source: id, target: id, relation: "supports" })).message).toBe(
       "invalid arguments: source and target must differ",
     );
+  });
+
+  test("consolidate runs purge catch-up from event_purges, cascades to lessons, and scopes the reported purged count to the caller's ceiling", async () => {
+    const { running, engine } = liveWithEngine();
+    const owner = await connect(running.owner(), engine);
+    const agent = await connect(running.agent("reader-personal"), engine);
+
+    engine.experiences.recordExperience({
+      domain: "kettle",
+      scope_key: "personal",
+      sensitivity: "personal",
+      condition: "cited personal engram for purge",
+      recommendation: "should vanish after consolidate",
+      outcome: "verified",
+      citations: ["event:ev_purged_personal"],
+      confidence: 0.9,
+    });
+    const privateCited = engine.experiences.recordExperience({
+      domain: "kettle",
+      scope_key: "secret",
+      sensitivity: "private",
+      condition: "cited private engram for purge",
+      recommendation: "must vanish physically without leaking count to personal agent",
+      outcome: "verified",
+      citations: ["event:ev_purged_private"],
+      confidence: 0.9,
+    });
+
+    // Distill a lesson from a fading engram that cites "event:ev_purged_lesson_src"
+    const lessonSrcId = seedOld(engine, {
+      domain: "kettle",
+      sensitivity: "personal",
+      condition: "source engram slated for lesson cascade purge",
+      recommendation: "distill and then purge source",
+      outcome: "observed",
+      citations: ["event:ev_purged_lesson_src"],
+    });
+    const pass = ok(await call(owner, "memt_experience", { action: "consolidate" }));
+    expect(pass["purged"]).toBe(0);
+    const qs = ok(await call(owner, "memt_experience", { action: "questions", limit: 20 }))["questions"] as Question[];
+    const lessonQ = qs.find((q) => q.engram_id === lessonSrcId);
+    expect(lessonQ).toBeDefined();
+    const answered = ok(await call(owner, "memt_experience", {
+      action: "answer",
+      id: lessonQ!.id,
+      answer: "Always verify lesson cascade purges cleanly with its source engram.",
+    }));
+    const lessonId = (answered["lesson"] as { id: string }).id;
+    expect(engine.experiences.getExperience(lessonId)).not.toBeNull();
+
+    // Mark the private event purged in the vault ledger; a personal-ceiling agent calls consolidate.
+    running.db.query(
+      `INSERT INTO event_purges (receipt_id, event_id, connector_id, reason, purged_at)
+       VALUES (?, ?, 'fixture', 'owner_erasure', '2026-10-02T00:00:00Z')`,
+    ).run("rcpt_purge_priv", "ev_purged_private");
+
+    const agentPass = ok(await call(agent, "memt_experience", { action: "consolidate" }));
+    expect(agentPass["purged"]).toBe(0);
+    expect(engine.experiences.getExperience(privateCited.experience.id)).toBeNull();
+
+    // Mark the personal + lesson-source events purged; personal agent sees all 3 personal removals (cited + source + lesson).
+    running.db.query(
+      `INSERT INTO event_purges (receipt_id, event_id, connector_id, reason, purged_at)
+       VALUES (?, ?, 'fixture', 'owner_erasure', '2026-10-02T00:01:00Z')`,
+    ).run("rcpt_purge_pers", "ev_purged_personal");
+    running.db.query(
+      `INSERT INTO event_purges (receipt_id, event_id, connector_id, reason, purged_at)
+       VALUES (?, ?, 'fixture', 'owner_erasure', '2026-10-02T00:02:00Z')`,
+    ).run("rcpt_purge_lsrc", "ev_purged_lesson_src");
+
+    const secondPass = ok(await call(agent, "memt_experience", { action: "consolidate" }));
+    expect(secondPass["purged"]).toBe(3);
+    expect(engine.experiences.getExperience(lessonSrcId)).toBeNull();
+    expect(engine.experiences.getExperience(lessonId)).toBeNull();
+
+    // Idempotent repeat pass reports 0 purged.
+    const repeatPass = ok(await call(agent, "memt_experience", { action: "consolidate" }));
+    expect(repeatPass["purged"]).toBe(0);
   });
 });

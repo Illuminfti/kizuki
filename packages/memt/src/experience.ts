@@ -273,6 +273,7 @@ export interface UninternalizedExperiencesFilter {
 export interface PurgeExperiencesResult {
   readonly purgedIds: readonly string[];
   readonly purgedCount: number;
+  readonly visiblePurgedCount?: number;
 }
 
 export interface ExperienceCountStats {
@@ -4115,7 +4116,10 @@ export class ExperienceBank {
     return updated;
   }
 
-  purgeBySourceRefs(sourceRefs: readonly string[]): PurgeExperiencesResult {
+  purgeBySourceRefs(
+    sourceRefs: readonly string[],
+    options?: { readonly sensitivityCeiling?: MemtSensitivity },
+  ): PurgeExperiencesResult {
     const canonicalTargets = new Set<string>();
     const targetVariants = new Set<string>();
     for (const ref of sourceRefs) {
@@ -4177,6 +4181,8 @@ export class ExperienceBank {
     }
     this.ensureWriteStatements();
     const neighbours = new Set<string>();
+    const ceiling = options?.sensitivityCeiling;
+    let visiblePurgedCount = 0;
     const toPurge = this.writeTransaction((): string[] => {
       const ids = [...toPurgeSet];
       for (let i = 0; i < ids.length; i += 1) {
@@ -4192,8 +4198,16 @@ export class ExperienceBank {
         ? this.db.query<{ id: string }, [string]>("SELECT experience_id AS id FROM engram_interference WHERE cause_id = ?")
         : null;
       for (const id of ids) {
-        const scopeKey = this.stmtGetByIdMeta.get(id)?.scope_key;
-        if (scopeKey !== undefined) scopes.add(scopeKey);
+        const meta = this.stmtGetByIdMeta.get(id);
+        if (meta !== null) {
+          scopes.add(meta.scope_key);
+          if (
+            ceiling === undefined ||
+            (isMemtSensitivity(meta.sensitivity) && withinSensitivityCeiling(meta.sensitivity, ceiling))
+          ) {
+            visiblePurgedCount += 1;
+          }
+        }
         for (const row of this.stmtNeighbours!.all(id, id)) neighbours.add(row.id);
         for (const row of outcompetedBy?.all(id) ?? []) neighbours.add(row.id);
         this.stmtDeleteExp!.run(id);
@@ -4230,6 +4244,7 @@ export class ExperienceBank {
     return {
       purgedIds: Object.freeze(toPurge),
       purgedCount: toPurge.length,
+      ...(ceiling === undefined ? {} : { visiblePurgedCount }),
     };
   }
 

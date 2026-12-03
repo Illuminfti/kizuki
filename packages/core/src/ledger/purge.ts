@@ -1929,6 +1929,15 @@ export async function resumePurge(db: Database, vaultPath: string, receiptId: st
   });
 }
 
+/** Distinct event ids recorded in `event_purges`, empty on ledgers without that table. */
+export function listPurgedEventIds(db: Database): string[] {
+  if (!tableExists(db, "event_purges")) return [];
+  return db
+    .query<{ event_id: string }, []>("SELECT DISTINCT event_id FROM event_purges")
+    .all()
+    .map((row) => row.event_id);
+}
+
 /** A timeout bounds the caller, not ownership of an unsettled external operation. */
 export async function underPurgeFence<T>(db: Database, vaultPath: string, options: PurgeRunOptions, work: (scope: VaultMutationScope, io: CanonIo) => Promise<T>, filter?: PurgeFilter): Promise<T> {
   const io = snapshotCanonIo({ db, vault_path: vaultPath });

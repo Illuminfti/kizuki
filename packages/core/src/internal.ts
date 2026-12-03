@@ -2,6 +2,7 @@
  * Composition-root opener. Not the public policy boundary: callers still go
  * through accept, purge, ingest, and the receipted writer for mutation.
  */
+export { listPurgedEventIds } from "./ledger/purge";
 export { LEDGER_SCHEMA_VERSION, openLedger, openLedgerForServing } from "./ledger/db";
 export { ledgerAccepted, readLedgerMark, sealLedger } from "./ledger/mark";
 export {
