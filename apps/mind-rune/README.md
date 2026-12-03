@@ -10,6 +10,76 @@ Native Rust GPU desktop client for Kizuki Mind OS built on [Anomaly Rune](https:
 - **Mind (`4`)**: 8-axis Taste Calibration Radar, domain ledger, active gardeners, personal Codex overview, and a log-time People Cadence ribbon.
 - **AI Live (`5`)**: 4-lane live worker observatory (`Building`, `Designing`, `Predicting`, `Orchestrating`) wired through a crossing-minimized cubic conduit manifold to shared resources.
 
+## Install on macOS
+
+The `mind-rune-macos` workflow packages Kizuki Mind OS as a Mac app for Apple Silicon (M1 and later) and attaches it to a GitHub release when one is published. There is no Intel build. A release that carries it has three files:
+
+- `kizuki-mind-os-<version>-<commit>-macos-arm64.dmg`: the disk image to download.
+- `kizuki-mind-os-<version>-<commit>-macos-arm64.zip`: the same app as a zip, for scripted installs.
+- `kizuki-mind-os-<version>-<commit>-macos-arm64.SHA256SUMS`: SHA-256 checksums for both.
+
+To install:
+
+1. Download the `.dmg` (and, to check it, the `.SHA256SUMS` file) from [GitHub Releases](https://github.com/Illuminfti/kizuki/releases).
+2. Optionally verify it in Terminal from the download folder: `shasum -a 256 -c --ignore-missing kizuki-mind-os-*-macos-arm64.SHA256SUMS`.
+3. Open the `.dmg`, drag **Kizuki Mind OS** onto the **Applications** folder, then eject the disk image.
+
+### First launch
+
+The app is signed ad hoc, not with an Apple Developer ID, and it is not notarized by Apple. macOS therefore blocks the first launch of a downloaded copy. On macOS 15 (Sequoia) and later, Control-click then Open no longer gets past this; use System Settings:
+
+1. Double-click **Kizuki Mind OS** in Applications. macOS says it cannot verify the app. Click **Done**, not Move to Trash.
+2. Open **System Settings > Privacy & Security** and scroll down to **Security**. Next to the message that Kizuki Mind OS was blocked, click **Open Anyway**. The button stays there for about an hour after the blocked attempt.
+3. Enter your login password, then confirm **Open Anyway** when macOS asks once more.
+
+macOS remembers the exception, so later launches are an ordinary double-click. If you prefer Terminal and have verified the checksum, `xattr -dr com.apple.quarantine "/Applications/Kizuki Mind OS.app"` removes the download quarantine flag and has the same effect.
+
+### What you see
+
+The app opens straight onto its first screen. It does not need Terminal, a working directory or a running server. It boots on a synthetic demo snapshot built into the app (no personal data), so every view has content right away.
+
+With no server running, the status at the top right reads **Snapshot**; hovering it shows "Offline, showing snapshot from <date> and retrying". In the background it retries `http://127.0.0.1:8797` about every 8 seconds, and it contacts no other address. Verdict stamps made while it is not connected are reverted with an inline "Decision write failed" banner, because nothing could store them.
+
+### Connect to Mind Explorer
+
+Start [Mind Explorer](../mind-explorer/README.md) from a source checkout. It serves `http://127.0.0.1:8797` by default:
+
+```bash
+cd apps/mind-explorer
+KIZUKI_VAULT=/path/to/your/vault bun run start
+```
+
+Launch the app, or leave it open. It connects on its next retry and the status changes to **Live** (or **Degraded** when only some endpoints answer). For a server on another address, pass it on the command line. `--args` must come last:
+
+```bash
+open -a "Kizuki Mind OS" --args --api http://127.0.0.1:8800
+```
+
+To browse the demo snapshot with no network attempts at all, use `open -a "Kizuki Mind OS" --args --offline`.
+
+### Build the Mac app yourself
+
+On a Mac with Rust (rustup) and the Xcode command line tools, from the repository root:
+
+```bash
+scripts/mind-rune-macos.sh all
+```
+
+This compiles with the toolchain pinned in `rust-toolchain.toml` and the crates locked in `Cargo.lock`, assembles and ad-hoc signs `Kizuki Mind OS.app`, runs the `--headless` suite and a no-argument launch from inside the bundle, and writes the `.dmg`, `.zip` and `.SHA256SUMS` to `apps/mind-rune/target/macos/`. Run `build`, `smoke` or `package` instead of `all` for a single step. The `.github/workflows/mind-rune-macos.yml` workflow runs the same script on pull requests that touch this app and attaches the files to a release when one is published.
+
+Developer ID signing and notarization are off today. The workflow turns them on by itself for a published release or a tag dispatch (never for pull requests) once these repository secrets exist:
+
+| Secret | Contents |
+| --- | --- |
+| `MACOS_CERTIFICATE_P12_BASE64` | Base64 of the exported "Developer ID Application" certificate and key (`.p12`) |
+| `MACOS_CERTIFICATE_PASSWORD` | Password of that `.p12` |
+| `MACOS_SIGN_IDENTITY` | Signing identity, for example `Developer ID Application: Name (TEAMID)` |
+| `APPLE_NOTARY_APPLE_ID` | Apple ID used for notarization |
+| `APPLE_NOTARY_TEAM_ID` | Apple Developer team ID |
+| `APPLE_NOTARY_PASSWORD` | App-specific password for that Apple ID |
+
+With the first three, the app and disk image are signed with the hardened runtime. With all six, the disk image is also notarized and the ticket is stapled to it and to the app. Locally, the same steps read `KIZUKI_MACOS_SIGN_IDENTITY`, `KIZUKI_MACOS_KEYCHAIN` and `KIZUKI_NOTARY_APPLE_ID` / `KIZUKI_NOTARY_TEAM_ID` / `KIZUKI_NOTARY_PASSWORD`.
+
 ## Quick Start
 
 Run against a local `apps/mind-explorer` server (default `http://127.0.0.1:8797`, booting immediately on the bundled synthetic snapshot while hydrating live data in the background):
@@ -58,3 +128,4 @@ cargo run -- --headless
 - `src/views/`: `flow_deck.rs`, `board.rs`, `today.rs`, `mind.rs`, and `chrome.rs`.
 - `src/headless.rs`: Ephemeral loopback mock HTTP server and deterministic offscreen GPU visual/restraint verification suite.
 - `assets/live-snapshot.json`: 100% synthetic demo dataset so every view renders richly offline with zero personal data.
+- `packaging/macos/`: `Info.plist` template, the app icon drawer (`make_iconset.py`) and the third-party notice collector used by `scripts/mind-rune-macos.sh`.

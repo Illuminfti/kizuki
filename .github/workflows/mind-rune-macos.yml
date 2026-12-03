@@ -1,0 +1,161 @@
+name: mind-rune-macos
+on:
+  pull_request:
+    paths:
+      - apps/mind-rune/**
+      - scripts/mind-rune-macos.sh
+      - .github/workflows/mind-rune-macos.yml
+  push:
+    branches: [main]
+    paths:
+      - apps/mind-rune/**
+      - scripts/mind-rune-macos.sh
+      - .github/workflows/mind-rune-macos.yml
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and attach the macOS app to. Leave empty to build the selected branch without publishing.
+        required: false
+        default: ""
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: mind-rune-macos-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  bundle:
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      artifact: kizuki-mind-os-macos-arm64-${{ steps.commit.outputs.sha }}
+    steps:
+      - name: resolve the source ref
+        id: source
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          EVENT_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || { echo "unsupported tag name" >&2; exit 1; }
+            printf 'ref=refs/tags/%s\ntag=%s\n' "$RELEASE_TAG" "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          else
+            printf 'ref=%s\ntag=\n' "$EVENT_REF" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ steps.source.outputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: record the built commit
+        id: commit
+        run: |
+          test "$(uname -m)" = arm64
+          printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: install the Rust toolchain pinned by rust-toolchain.toml
+        working-directory: apps/mind-rune
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
+          rustc --version
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            apps/mind-rune/target/
+          key: mind-rune-macos-arm64-${{ hashFiles('apps/mind-rune/Cargo.lock', 'apps/mind-rune/rust-toolchain.toml') }}
+      - name: build the app bundle
+        run: bash scripts/mind-rune-macos.sh build --arch arm64 --out "$RUNNER_TEMP/mind-rune-macos"
+      - name: headless suite and a no-argument launch from the bundle
+        run: bash scripts/mind-rune-macos.sh smoke --out "$RUNNER_TEMP/mind-rune-macos" --screenshot "$RUNNER_TEMP/mind-rune-macos/launch.png"
+      # Developer ID signing and notarization run only for a release or a tag
+      # dispatch, never for pull request code, and only when the secrets exist.
+      - name: decide on Developer ID signing and notarization
+        id: signing
+        env:
+          TRUSTED: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
+          HAS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' && secrets.MACOS_SIGN_IDENTITY != '' }}
+          HAS_NOTARY: ${{ secrets.APPLE_NOTARY_APPLE_ID != '' && secrets.APPLE_NOTARY_TEAM_ID != '' && secrets.APPLE_NOTARY_PASSWORD != '' }}
+        run: |
+          sign=false
+          notarize=false
+          if [ "$TRUSTED" = true ] && [ "$HAS_CERTIFICATE" = true ]; then
+            sign=true
+            if [ "$HAS_NOTARY" = true ]; then notarize=true; fi
+          fi
+          echo "Developer ID signing: $sign, notarization: $notarize"
+          printf 'sign=%s\nnotarize=%s\n' "$sign" "$notarize" >> "$GITHUB_OUTPUT"
+      - name: import the Developer ID certificate into a temporary keychain
+        if: ${{ steps.signing.outputs.sign == 'true' }}
+        env:
+          CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/kizuki-signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          printf '%s' "$CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/kizuki-signing.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/kizuki-signing.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/kizuki-signing.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          printf 'KIZUKI_MACOS_KEYCHAIN=%s\n' "$keychain" >> "$GITHUB_ENV"
+      - name: package the disk image, zip and checksums
+        env:
+          KIZUKI_MACOS_SIGN_IDENTITY: ${{ steps.signing.outputs.sign == 'true' && secrets.MACOS_SIGN_IDENTITY || '' }}
+          KIZUKI_NOTARY_APPLE_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_NOTARY_APPLE_ID || '' }}
+          KIZUKI_NOTARY_TEAM_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_NOTARY_TEAM_ID || '' }}
+          KIZUKI_NOTARY_PASSWORD: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_NOTARY_PASSWORD || '' }}
+        run: bash scripts/mind-rune-macos.sh package --out "$RUNNER_TEMP/mind-rune-macos"
+      - name: remove the temporary keychain
+        if: ${{ always() && steps.signing.outputs.sign == 'true' }}
+        run: security delete-keychain "$RUNNER_TEMP/kizuki-signing.keychain-db" || true
+      - name: retain the disk image, zip and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kizuki-mind-os-macos-arm64-${{ steps.commit.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/mind-rune-macos/kizuki-mind-os-*.dmg
+            ${{ runner.temp }}/mind-rune-macos/kizuki-mind-os-*.zip
+            ${{ runner.temp }}/mind-rune-macos/kizuki-mind-os-*.SHA256SUMS
+          retention-days: 7
+          if-no-files-found: error
+      - name: retain the headless renders and the launch screenshot and log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kizuki-mind-os-macos-evidence-${{ steps.commit.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/mind-rune-macos/headless-shots/
+            ${{ runner.temp }}/mind-rune-macos/launch.png
+            ${{ runner.temp }}/mind-rune-macos/launch-stderr.log
+          retention-days: 7
+          if-no-files-found: warn
+  attach:
+    needs: bundle
+    if: ${{ needs.bundle.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.bundle.outputs.artifact }}
+          path: mind-rune-macos
+      - name: verify the checksums
+        working-directory: mind-rune-macos
+        run: sha256sum -c kizuki-mind-os-*.SHA256SUMS
+      - name: attach the disk image, zip and checksums to the release
+        working-directory: mind-rune-macos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.bundle.outputs.tag }}
+        run: gh release upload "$TAG" kizuki-mind-os-*.dmg kizuki-mind-os-*.zip kizuki-mind-os-*.SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
