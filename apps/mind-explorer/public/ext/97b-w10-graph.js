@@ -13,7 +13,7 @@
   var CATS = [
     { id: 'consolidated', label: 'World', plural: 'World objects', one: 'World object', tone: 'orange', glyph: 'ring', icon: 'globe' },
     { id: 'concept', label: 'Concepts', plural: 'Concepts', one: 'Concept', tone: 'cobalt', glyph: 'dot', icon: 'brain' },
-    { id: 'memt', label: 'MemT', plural: 'MemT recipes', one: 'MemT recipe', tone: 'emerald', glyph: 'diamond', icon: 'bolt' },
+    { id: 'memt', label: 'Engrams', plural: 'engrams', one: 'engram', tone: 'emerald', glyph: 'diamond', icon: 'bolt' },
     { id: 'connector', label: 'Sources', plural: 'Sources', one: 'Source', tone: 'violet', glyph: 'square', icon: 'link' },
     { id: 'attention', label: 'Attention', plural: 'Needs attention', one: 'Needs attention', tone: 'rose', glyph: 'dot', icon: 'alert' },
   ];

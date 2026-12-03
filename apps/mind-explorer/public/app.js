@@ -84,9 +84,9 @@
       badgeClass: 'badge-cobalt',
     },
     memt: {
-      label: 'Save Recipe',
-      submit: 'Save Recipe',
-      placeholder: 'Write the verified recommendation to store in MemT...',
+      label: 'Save Engram',
+      submit: 'Save Engram',
+      placeholder: 'Write the verified recommendation to store as an engram...',
       badgeClass: 'badge-teal',
     },
     reflex: {
@@ -8789,11 +8789,11 @@
       const st = data.status || {};
       const verifiedCount = st.verified !== undefined ? st.verified : exps.filter((e) => e.verified !== false).length;
       setNavCount('nav-count-memt', String(verifiedCount));
-      $('#memt-status-meta').textContent = verifiedCount + ' verified procedural recipes indexed across active domains.';
+      $('#memt-status-meta').textContent = verifiedCount + ' verified engrams indexed across active domains.';
       renderMemtDomainPills(exps);
       renderMemtList();
     } catch (err) {
-      if (listEl) listEl.innerHTML = '<div class="empty-state">Failed to load MemT library: ' + escHtml(err.message) + '</div>';
+      if (listEl) listEl.innerHTML = '<div class="empty-state">Failed to load engrams: ' + escHtml(err.message) + '</div>';
     }
   }
 
@@ -8834,7 +8834,7 @@
 
     const listEl = $('#memt-list');
     if (filtered.length === 0) {
-      listEl.innerHTML = '<div class="empty-state">No MemT recipes match the current filter.</div>';
+      listEl.innerHTML = '<div class="empty-state">No engrams match the current filter.</div>';
       return;
     }
 
@@ -8888,7 +8888,7 @@
     }
 
     btn.disabled = true;
-    feedback.textContent = 'Saving recipe to Kizuki MemT...';
+    feedback.textContent = 'Saving engram to Kizuki MemT...';
 
     try {
       const res = await apiPost('/api/interact', {
@@ -8902,10 +8902,10 @@
 
       if (!res.ok) {
         feedback.classList.add('is-error');
-        feedback.textContent = res.error || 'Failed to save MemT recipe.';
+        feedback.textContent = res.error || 'Failed to save engram.';
       } else {
-        feedback.textContent = 'Saved verified recipe to MemT.';
-        showToast('Saved MemT recipe in ' + domain, 'success');
+        feedback.textContent = 'Saved verified engram.';
+        showToast('Saved engram in ' + domain, 'success');
         $('#memt-add-form').reset();
         await Promise.all([loadMemt(), loadPulseTelemetry()]);
         setTimeout(() => {
@@ -8915,11 +8915,17 @@
       }
     } catch (err) {
       feedback.classList.add('is-error');
-      feedback.textContent = err.message || 'Network error while saving recipe.';
+      feedback.textContent = err.message || 'Network error while saving engram.';
     } finally {
       btn.disabled = false;
     }
   }
+
+  window.KizukiMemtBridge = Object.freeze({
+    interact: (payload) => apiPost('/api/interact', payload),
+    reload: () => Promise.all([loadMemt(), loadPulseTelemetry()]),
+    toast: (msg, type) => showToast(msg, type),
+  });
 
   // =========================================================================
   // FULL MULTI-TURN MIND CHAT MODAL (CMD+J - ZERO FLOATING OVERLAP)

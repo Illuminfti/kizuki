@@ -178,6 +178,36 @@ export interface NodeNeighbor {
   predicate: string;
 }
 
+export interface MemtEngramTrace {
+  strength: number;
+  stability: number;
+  accessibility: number;
+  state: "active" | "fading" | "dormant";
+  useCount: number;
+  standing: boolean;
+  isLesson: boolean;
+  linkCount: number;
+  lastUsedAt?: string;
+}
+
+export interface MemtEngramQuestion {
+  id: string;
+  experienceId: string;
+  kind: "lesson" | "fact";
+  status: string;
+  prompt: string;
+  askedAt: string;
+  surfacedCount: number;
+  condition: string;
+  recommendation: string;
+}
+
+export interface MemtEngramBriefing {
+  text: string;
+  truncated?: boolean;
+  sections?: Record<string, number>;
+}
+
 export interface MemtExperience {
   id: string;
   domain: string;
@@ -194,6 +224,7 @@ export interface MemtExperience {
   has_embedding?: boolean;
   created_at?: string;
   updated_at?: string;
+  trace?: MemtEngramTrace | null;
 }
 
 export interface RelatedDocRef {
@@ -272,6 +303,8 @@ export interface AtlasResponse {
 export interface MemtResponse {
   status: Record<string, unknown>;
   experiences: MemtExperience[];
+  questions?: MemtEngramQuestion[];
+  briefing?: MemtEngramBriefing | null;
 }
 
 export interface BriefResponse {
@@ -298,6 +331,12 @@ export interface InteractRequest {
   condition?: string;
   recommendation?: string;
   verification?: string;
+  engramAction?: "dream" | "standing" | "used" | "answer";
+  id?: string;
+  standing?: boolean;
+  session?: string;
+  verdict?: "still_true" | "changed" | "no_longer_true" | "unsure" | "skip";
+  answer?: string;
   nodeId?: string;
   contextDocPath?: string;
   history?: InteractHistoryTurn[];
@@ -1977,6 +2016,8 @@ export class KizukiVaultApi {
   private overviewCache: CacheEntry<OverviewResponse> | null = null;
   private memtStatusCache: CacheEntry<Record<string, unknown>> | null = null;
   private memtListCache: CacheEntry<MemtExperience[]> | null = null;
+  private memtQuestionsCache: CacheEntry<MemtEngramQuestion[]> | null = null;
+  private memtBriefingCache: CacheEntry<MemtEngramBriefing | null> | null = null;
   private graphCache: CacheEntry<{ key: string; data: GraphResponse }> | null = null;
   private docIndexCache: CacheEntry<DocIndexSnapshot> | null = null;
   private docIndexInFlight: Promise<DocIndexSnapshot> | null = null;
@@ -2129,6 +2170,8 @@ export class KizukiVaultApi {
     this.overviewCache = null;
     this.memtStatusCache = null;
     this.memtListCache = null;
+    this.memtQuestionsCache = null;
+    this.memtBriefingCache = null;
     this.graphCache = null;
     this.docIndexCache = null;
     this.antigravityCache = null;
@@ -2385,14 +2428,18 @@ export class KizukiVaultApi {
     };
   }
 
+  private kizukiArgs(...args: string[]): string[] {
+    return this.kizukiBin.endsWith(".ts") ? ["bun", this.kizukiBin, ...args] : [this.kizukiBin, ...args];
+  }
+
   private async getMemtStatusRaw(): Promise<Record<string, unknown>> {
     const now = Date.now();
     if (this.memtStatusCache && this.memtStatusCache.expiresAt > now) {
       return this.memtStatusCache.value;
     }
     const res = await execCommand(
-      [this.kizukiBin, "memt", "status", "--vault", this.vaultPath, "--json"],
-      5000
+      this.kizukiArgs("memt", "status", "--vault", this.vaultPath, "--json"),
+      10000
     );
     if (res.ok) {
       try {
@@ -2416,8 +2463,7 @@ export class KizukiVaultApi {
       return this.memtListCache.value.slice(0, limit);
     }
     const res = await execCommand(
-      [
-        this.kizukiBin,
+      this.kizukiArgs(
         "memt",
         "experience",
         "list",
@@ -2426,8 +2472,8 @@ export class KizukiVaultApi {
         "--limit",
         String(Math.max(limit, 50)),
         "--json",
-      ],
-      6000
+      ),
+      10000
     );
     if (res.ok) {
       try {
@@ -2444,12 +2490,116 @@ export class KizukiVaultApi {
     return [];
   }
 
+  /** Strictly read-only peek at open engram questions without incrementing surfaced_count or touching an absent registry. */
+  private async getMemtQuestions(limit = 8): Promise<MemtEngramQuestion[]> {
+    const now = Date.now();
+    if (this.memtQuestionsCache && this.memtQuestionsCache.expiresAt > now) {
+      return this.memtQuestionsCache.value.slice(0, limit);
+    }
+    const registryPath = join(this.vaultPath, ".kizuki", "memt", "registry.sqlite");
+    try {
+      await stat(registryPath);
+    } catch {
+      return [];
+    }
+    let db: Database | null = null;
+    try {
+      db = new Database(registryPath, { readonly: true });
+      const hasTable = db
+        .query<{ ok: number }, []>(
+          "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='engram_questions' LIMIT 1",
+        )
+        .get();
+      if (!hasTable) return [];
+      const rows = db
+        .query<
+          {
+            id: string;
+            experience_id: string;
+            kind: "lesson" | "fact";
+            status: string;
+            asked_at: string;
+            surfaced_count: number;
+            condition: string;
+            recommendation: string;
+          },
+          [number]
+        >(
+          `SELECT q.id, q.experience_id, q.kind, q.status, q.asked_at, q.surfaced_count,
+                  e.condition, e.recommendation
+             FROM engram_questions q
+             JOIN experiences e ON e.id = q.experience_id
+            WHERE q.status = 'open'
+            ORDER BY q.asked_at ASC
+            LIMIT ?`,
+        )
+        .all(Math.max(limit, 8));
+      const list: MemtEngramQuestion[] = rows.map((row) => ({
+        id: row.id,
+        experienceId: row.experience_id,
+        kind: row.kind,
+        status: row.status,
+        prompt:
+          row.kind === "fact"
+            ? "Is this still true?"
+            : "This engram is fading. What did it teach you?",
+        askedAt: row.asked_at,
+        surfacedCount: row.surfaced_count,
+        condition: row.condition,
+        recommendation: row.recommendation,
+      }));
+      this.memtQuestionsCache = { value: list, expiresAt: now + 10_000 };
+      return list.slice(0, limit);
+    } catch {
+      return [];
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async getMemtBriefing(): Promise<MemtEngramBriefing | null> {
+    const now = Date.now();
+    if (this.memtBriefingCache && this.memtBriefingCache.expiresAt > now) {
+      return this.memtBriefingCache.value;
+    }
+    const res = await execCommand(
+      this.kizukiArgs("memt", "brief", "--vault", this.vaultPath, "--json"),
+      10000
+    );
+    if (res.ok) {
+      try {
+        const parsed = JSON.parse(res.stdout) as {
+          data?: { text?: string; truncated?: boolean; sections?: Record<string, number> };
+        };
+        const text = typeof parsed.data?.text === "string" ? parsed.data.text : "";
+        const briefing: MemtEngramBriefing | null = text
+          ? {
+              text,
+              truncated: parsed.data?.truncated === true,
+              ...(parsed.data?.sections ? { sections: parsed.data.sections } : {}),
+            }
+          : null;
+        this.memtBriefingCache = { value: briefing, expiresAt: now + 10_000 };
+        return briefing;
+      } catch {
+        // fallback below
+      }
+    }
+    return null;
+  }
+
   async getMemt(): Promise<MemtResponse> {
-    const [status, experiences] = await Promise.all([
+    const [status, experiences, questions, briefing] = await Promise.all([
       this.getMemtStatusRaw(),
       this.getMemtExperiences(50),
+      this.getMemtQuestions(8),
+      this.getMemtBriefing(),
     ]);
-    return { status, experiences };
+    return { status, experiences, questions, briefing };
   }
 
   private async getBridgeStats(): Promise<{ inkling_calls: number; inkling_tokens: number }> {
@@ -4599,6 +4749,149 @@ export class KizukiVaultApi {
     }
 
     if (mode === "memt") {
+      const engramAction = req.engramAction;
+      if (engramAction === "dream") {
+        const res = await execCommand(
+          this.kizukiArgs("memt", "dream", "--vault", this.vaultPath, "--json"),
+          12000
+        );
+        if (!res.ok) {
+          throw new Error(cleanText(res.stderr || res.stdout || "kizuki memt dream failed", 300));
+        }
+        this.invalidateCaches();
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(res.stdout) as Record<string, unknown>;
+        } catch {
+          parsed = { raw: res.stdout.trim() };
+        }
+        return {
+          ok: true,
+          mode: "memt",
+          action: "engram_dream",
+          receipt: parsed,
+          summary: "Completed engram consolidation pass.",
+        };
+      }
+
+      if (engramAction === "standing") {
+        const id = (req.id || "").trim();
+        if (!id || id.startsWith("-") || !/^[A-Za-z0-9_.:-]+$/.test(id) || typeof req.standing !== "boolean") {
+          throw new BadRequestError("valid id and boolean standing are required for engramAction=standing");
+        }
+        const res = await execCommand(
+          this.kizukiArgs(
+            "memt",
+            "engram",
+            "standing",
+            "--id",
+            id,
+            req.standing ? "--on" : "--off",
+            "--vault",
+            this.vaultPath,
+            "--json",
+          ),
+          8000
+        );
+        if (!res.ok) {
+          throw new Error(cleanText(res.stderr || res.stdout || "kizuki memt engram standing failed", 300));
+        }
+        this.invalidateCaches();
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(res.stdout) as Record<string, unknown>;
+        } catch {
+          parsed = { raw: res.stdout.trim() };
+        }
+        return {
+          ok: true,
+          mode: "memt",
+          action: "engram_standing",
+          receipt: parsed,
+          summary: `${req.standing ? "Pinned" : "Unpinned"} standing engram ${id}.`,
+        };
+      }
+
+      if (engramAction === "used") {
+        const id = (req.id || "").trim();
+        if (!id || id.startsWith("-") || !/^[A-Za-z0-9_.:-]+$/.test(id)) {
+          throw new BadRequestError("valid id is required for engramAction=used");
+        }
+        const rawSession = (req.session || `explorer-${new Date().toISOString().slice(0, 10)}`).trim();
+        const session = rawSession && !rawSession.startsWith("-") ? rawSession.slice(0, 128) : `explorer-${new Date().toISOString().slice(0, 10)}`;
+        const res = await execCommand(
+          this.kizukiArgs(
+            "memt",
+            "engram",
+            "used",
+            "--ids",
+            id,
+            "--session",
+            session,
+            "--vault",
+            this.vaultPath,
+            "--json",
+          ),
+          8000
+        );
+        if (!res.ok) {
+          throw new Error(cleanText(res.stderr || res.stdout || "kizuki memt engram used failed", 300));
+        }
+        this.invalidateCaches();
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(res.stdout) as Record<string, unknown>;
+        } catch {
+          parsed = { raw: res.stdout.trim() };
+        }
+        return {
+          ok: true,
+          mode: "memt",
+          action: "engram_used",
+          receipt: parsed,
+          summary: `Recorded use for engram ${id}.`,
+        };
+      }
+
+      if (engramAction === "answer") {
+        const id = (req.id || "").trim();
+        const verdict = req.verdict;
+        const allowedVerdicts = new Set(["still_true", "changed", "no_longer_true", "unsure", "skip"]);
+        const answer = (req.answer || "").trim();
+        if (
+          !id ||
+          id.startsWith("-") ||
+          !/^[A-Za-z0-9_.:-]+$/.test(id) ||
+          (verdict !== undefined && !allowedVerdicts.has(verdict)) ||
+          (!verdict && !answer)
+        ) {
+          throw new BadRequestError("valid id and either verdict or answer are required for engramAction=answer");
+        }
+        const rawSession = (req.session || `explorer-${new Date().toISOString().slice(0, 10)}`).trim();
+        const session = rawSession && !rawSession.startsWith("-") ? rawSession.slice(0, 128) : `explorer-${new Date().toISOString().slice(0, 10)}`;
+        const args = ["memt", "answer", "--question", id, "--session", session, "--vault", this.vaultPath, "--json"];
+        if (verdict) args.push("--verdict", verdict);
+        if (answer) args.push(`--text=${stripEmDashes(answer)}`);
+        const res = await execCommand(this.kizukiArgs(...args), 10000);
+        if (!res.ok) {
+          throw new Error(cleanText(res.stderr || res.stdout || "kizuki memt answer failed", 300));
+        }
+        this.invalidateCaches();
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(res.stdout) as Record<string, unknown>;
+        } catch {
+          parsed = { raw: res.stdout.trim() };
+        }
+        return {
+          ok: true,
+          mode: "memt",
+          action: "engram_answer",
+          receipt: parsed,
+          summary: `Answered engram question ${id}.`,
+        };
+      }
+
       const domain = (req.domain || "general").trim() || "general";
       const condition = (req.condition || input).trim();
       const recommendation = (req.recommendation || input).trim();
@@ -4627,8 +4920,7 @@ export class KizukiVaultApi {
       }
 
       const res = await execCommand(
-        [
-          this.kizukiBin,
+        this.kizukiArgs(
           "memt",
           "experience",
           "add",
@@ -4649,7 +4941,7 @@ export class KizukiVaultApi {
           "--verification",
           stripEmDashes(verification),
           "--json",
-        ],
+        ),
         8000
       );
 
@@ -4669,7 +4961,7 @@ export class KizukiVaultApi {
         mode: "memt",
         action: "memt_experience_add",
         receipt: parsed,
-        summary: `Added verified MemT experience in domain "${domain}".`,
+        summary: `Added verified engram in domain "${domain}".`,
       };
     }
 
