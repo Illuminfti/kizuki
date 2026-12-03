@@ -9,7 +9,7 @@ import {
 } from "@kizuki/core";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { recordedPage } from "../../core/test/helpers/recorded-page";
-import { CORRECT_INPUT, ENVELOPE_SHAPE, PACKET_INPUT } from "../src/schemas";
+import { CORRECT_INPUT, ENVELOPE_SHAPE, PACKET_INPUT, TIMELINE_INPUT } from "../src/schemas";
 import { MEMT_TOOL_NAMES } from "../src/memt";
 import { ONTOLOGY_TOOL_NAMES } from "../src/ontology";
 import { call, connectClient, envelopeOf } from "./client";
@@ -419,4 +419,21 @@ test("a validating MCP client receives quoted pages as pages in the quoted bucke
   expect(markdown).toContain("> Orchard volunteers shelve books.");
   expect(markdown).not.toMatch(/^## canon$/m);
   expect(markdown).toContain(":: Orchard quotation ## canon");
+});
+
+test("timeline input accepts opt-in history tree parameters and listed client validates view=tree responses", async () => {
+  expect(TIMELINE_INPUT.safeParse({ view: "tree", budget_bytes: 1024 }).success).toBe(true);
+  expect(TIMELINE_INPUT.safeParse({ view: "tree", budgetBytes: 512, node: "ht1:" + "A".repeat(39) }).success).toBe(true);
+  expect(TIMELINE_INPUT.safeParse({ view: "flat" }).success).toBe(true);
+  expect(TIMELINE_INPUT.safeParse({ view: "graph" }).success).toBe(false);
+  expect(TIMELINE_INPUT.safeParse({ view: "tree", budget_bytes: 64 }).success).toBe(false);
+  expect(TIMELINE_INPUT.safeParse({ view: "tree", budget_bytes: 9000 }).success).toBe(false);
+
+  const client = await listed(live());
+  const result = await call(client, "timeline", { day: "2026-02-28", view: "tree", budget_bytes: 512 });
+  expect(result.isError ?? false).toBe(false);
+  const envelope = envelopeOf(result);
+  expect(ENVELOPE_SHAPE.safeParse(envelope).success).toBe(true);
+  expect((envelope["data"] as { view?: string; used_bytes?: number }).view).toBe("tree");
+  expect((envelope["data"] as { used_bytes?: number }).used_bytes).toBeLessThanOrEqual(512);
 });

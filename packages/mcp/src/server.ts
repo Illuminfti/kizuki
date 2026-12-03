@@ -45,7 +45,7 @@ export const TOOL_DESCRIPTIONS: Record<Tool, string> = {
   search: `Search canon/ledger (scope=canon|ledger|all); subject refs filter first. ${TAINT_RULE}`,
   get_page: `Read canon note by PageRef (v2) or id/path (v1). ${TAINT_RULE}`,
   query_entities: `List canon notes by entity type/name. ${TAINT_RULE}`,
-  timeline: `Read captures by time or ref; offset/span expand text. ${TAINT_RULE}`,
+  timeline: `Read captures by time or ref; view=tree drills down, offset/span expand text. ${TAINT_RULE}`,
   context_packet: `Build bounded Markdown brief (budget_tokens); v2 typed refs/priorView, v1 task_event_id/delta. ${TAINT_RULE}`,
   graph_neighbors: `Read links around PageRef/RawSubjectRef/EventVersionRef (v2) or id (v1). ${TAINT_RULE}`,
   system_health: `Read health, rail/vector/MemT status, backlog, permitted counts. ${TAINT_RULE}`,

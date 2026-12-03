@@ -42,4 +42,29 @@ export { trimServingCaches } from "./serving/canon";
 export { packetTokens } from "./serving/packet-tokenizer";
 export { createEngramEvidenceAuthorizer } from "./serving/engram-auth";
 export type { EngramAuthCandidate } from "./serving/engram-auth";
+export {
+  HISTORY_DEFAULT_BUDGET_BYTES,
+  HISTORY_HANDLE_PREFIX,
+  HISTORY_MAX_BUDGET_BYTES,
+  HISTORY_MAX_SCAN,
+  HISTORY_MIN_BUDGET_BYTES,
+  HISTORY_TREE_SCHEMA,
+  isHistoryTreeData,
+  readHistoryTree,
+  truncateUtf8,
+} from "./serving/history";
+export type {
+  HistoryTreeArgs,
+  HistoryTreeArgsV2,
+  HistoryTreeChildRef,
+  HistoryTreeChildRefV2,
+  HistoryTreeCoverage,
+  HistoryTreeData,
+  HistoryTreeDataV2,
+  HistoryTreeLeafRef,
+  HistoryTreeLeafRefV2,
+  HistoryTreeNode,
+  HistoryTreeNodeV2,
+  HistoryTreeView,
+} from "./serving/history";
 export type { MemtHealthSnapshot } from "./serving/types";
