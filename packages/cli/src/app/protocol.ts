@@ -167,6 +167,18 @@ export interface AppCatalogEntry {
     fields: string[];
     required_fields: string[];
 }
+export interface AppOperationAuth {
+    provider: string;
+    flow: 'pkce_loopback' | 'device_code';
+    destination: string;
+    requested_access: string;
+    auth_url: string;
+    browser_opened: boolean;
+    user_code: string | null;
+    ssh_port_forward: string | null;
+    auth_notices: string[];
+    cancellation: string;
+}
 export interface AppOperation {
     id: string;
     kind: string;
@@ -178,6 +190,7 @@ export interface AppOperation {
         errors: number;
         suppressed?: number;
     } | null;
+    auth?: AppOperationAuth | null;
     result: {
         message: string;
         source_key?: string;

@@ -35,6 +35,17 @@ const DEFAULT_REFRESH_SKEW_MS = 60_000;
 const MAX_DISCOVERY_BYTES = 256 * 1024;
 const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 
+export interface ChatGptAuthorizationPrompt {
+  readonly flow: "pkce_loopback" | "device_code";
+  readonly provider: string;
+  readonly authorizationUrl: string;
+  readonly destination: string;
+  readonly requestedAccess: readonly string[];
+  readonly browserOpened: boolean;
+  readonly userCode: string | null;
+  readonly sshPortForward: string | null;
+}
+
 export interface ChatGptLoginOptions extends ChatGptStoreOptions {
   readonly endpoints?: ChatGptAuthEndpointOverrides;
   readonly transport?: OAuthTransport;
@@ -44,6 +55,7 @@ export interface ChatGptLoginOptions extends ChatGptStoreOptions {
   readonly requireDeviceCode?: boolean;
   readonly openUrl?: (url: string) => Promise<void>;
   readonly notify?: (message: string) => void;
+  readonly onAuthorization?: (prompt: ChatGptAuthorizationPrompt) => void;
   /** Optional interactive headless callback/code input for SSH/headless sessions without port forwarding. */
   readonly readManualCallback?: () => Promise<string | null>;
   readonly timeoutMs?: number;
@@ -58,6 +70,7 @@ export interface ChatGptRefreshOptions extends ChatGptStoreOptions {
   readonly skewMs?: number;
   readonly forceRefresh?: boolean;
   readonly previousAccessToken?: string;
+  readonly deadlineMs?: number;
 }
 
 export interface ChatGptLogoutOptions extends ChatGptStoreOptions {
@@ -74,6 +87,10 @@ export interface ChatGptLogoutResult {
 
 function base64url(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("base64url");
+}
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -291,6 +308,12 @@ async function postFormSafe(
     if (isRedirect) {
       throw new ChatGptSubscriptionError("redirect_refused", "ChatGPT OAuth endpoint attempted an HTTP redirect", false);
     }
+    const isTimeout =
+      (error instanceof DOMException && error.name === "TimeoutError") ||
+      (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"));
+    if (isTimeout) {
+      throw new ChatGptSubscriptionError("timeout", "ChatGPT OAuth request timed out", true);
+    }
     throw new ChatGptSubscriptionError(
       "network",
       redactSecrets(`ChatGPT OAuth transport failed: ${raw}`, secrets),
@@ -351,27 +374,57 @@ async function loginWithDeviceCode(
   ) {
     throw new ChatGptSubscriptionError("invalid_response", "device authorization response is missing required fields", false);
   }
-  assertSafeEndpointUrl(verificationUri, "verification_uri");
+  const verifiedUri = assertSafeEndpointUrl(verificationUri, "verification_uri");
   if (verificationUriComplete !== undefined) {
     if (!isNonEmptyString(verificationUriComplete)) {
       throw new ChatGptSubscriptionError("invalid_response", "verification_uri_complete is invalid", false);
     }
-    assertSafeEndpointUrl(verificationUriComplete, "verification_uri_complete");
+    const verifiedComplete = assertSafeEndpointUrl(
+      verificationUriComplete,
+      "verification_uri_complete",
+      { allowQuery: true },
+    );
+    if (verifiedComplete.origin !== verifiedUri.origin) {
+      throw new ChatGptSubscriptionError(
+        "invalid_endpoint",
+        "verification_uri_complete must share the same origin as verification_uri",
+        false,
+      );
+    }
   }
 
   let intervalSec =
     typeof rawInterval === "number" && Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : 5;
   const deadlineMs = Math.min(now().getTime() + timeoutMs, now().getTime() + expiresIn * 1000);
+  const authDestination = `${verifiedUri.origin}${verifiedUri.pathname}`;
+
+  options.onAuthorization?.({
+    flow: "device_code",
+    provider: "ChatGPT (OpenAI)",
+    authorizationUrl: verificationUriComplete ?? verificationUri,
+    destination: authDestination,
+    requestedAccess: endpoints.scopes,
+    browserOpened: false,
+    userCode,
+    sshPortForward: null,
+  });
 
   notify(
     `Open ${verificationUriComplete ?? verificationUri} in a browser and enter code: ${userCode}`,
   );
 
+  const signal = options.signal;
   const secrets = [deviceCode];
   while (now().getTime() < deadlineMs) {
+    if (isAborted(signal)) {
+      throw new ChatGptSubscriptionError("aborted", "ChatGPT sign-in was cancelled", false);
+    }
     const remaining = deadlineMs - now().getTime();
     if (remaining <= 0) break;
-    await wait(Math.min(intervalSec * 1000, remaining));
+    await raceWithAbort(wait(Math.min(intervalSec * 1000, remaining)), signal);
+    if (isAborted(signal)) {
+      throw new ChatGptSubscriptionError("aborted", "ChatGPT sign-in was cancelled", false);
+    }
     if (now().getTime() >= deadlineMs) break;
 
     const poll = await postFormSafe(
@@ -444,12 +497,85 @@ function callbackPortFromRedirect(redirectUri: string): string | null {
   }
 }
 
+function raceWithAbort<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return work;
+  if (signal.aborted) {
+    return Promise.reject(new ChatGptSubscriptionError("aborted", "ChatGPT sign-in was cancelled", false));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(new ChatGptSubscriptionError("aborted", "ChatGPT sign-in was cancelled", false));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+function raceRefreshWithCallerLimits<T>(
+  work: Promise<T>,
+  deadlineAtMs: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (deadlineAtMs === undefined && signal === undefined) return work;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = (): void => {
+      // Allow a synchronous 200 response from the same turn to settle first so rotated tokens persist.
+      queueMicrotask(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false));
+      });
+    };
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    if (deadlineAtMs !== undefined) {
+      const remaining = Math.max(0, deadlineAtMs - Date.now());
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new ChatGptSubscriptionError("timeout", "ChatGPT credential refresh timed out", true));
+      }, remaining);
+    }
+    work.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
 async function loginWithPkceLoopback(
   endpoints: ChatGptAuthEndpoints,
   hostId: string,
   transport: OAuthTransport,
   options: ChatGptLoginOptions,
 ): Promise<ChatGptTokenRecord> {
+  const signal = options.signal;
+  if (isAborted(signal)) {
+    throw new ChatGptSubscriptionError("aborted", "ChatGPT sign-in was cancelled", false);
+  }
   const now = options.now ?? (() => new Date());
   const rng = options.randomBytes ?? ((n: number) => new Uint8Array(randomBytes(n)));
   const notify = options.notify ?? (() => {});
@@ -473,6 +599,8 @@ async function loginWithPkceLoopback(
       codeChallenge: pkce.challenge,
       hostId,
     });
+    const parsedAuthUrl = new URL(authUrl);
+    const authDestination = `${parsedAuthUrl.origin}${parsedAuthUrl.pathname}`;
 
     const callbackPromise = listener.callback();
     void callbackPromise.catch(() => undefined);
@@ -488,6 +616,18 @@ async function loginWithPkceLoopback(
     }
 
     const port = callbackPortFromRedirect(listener.redirect_uri);
+    const sshPortForward = port !== null ? `ssh -L ${port}:127.0.0.1:${port} <host>` : null;
+    options.onAuthorization?.({
+      flow: "pkce_loopback",
+      provider: "ChatGPT (OpenAI)",
+      authorizationUrl: authUrl,
+      destination: authDestination,
+      requestedAccess: endpoints.scopes,
+      browserOpened: openedBrowser,
+      userCode: null,
+      sshPortForward,
+    });
+
     if (!openedBrowser) {
       notify(
         options.noBrowser
@@ -495,9 +635,9 @@ async function loginWithPkceLoopback(
           : "No desktop browser could be opened on this machine.",
       );
       notify(`Open this URL to sign in with ChatGPT:\n${authUrl}`);
-      if (port !== null) {
+      if (sshPortForward !== null) {
         notify(
-          `If signing in from another machine over SSH, forward the loopback callback port first:\n  ssh -L ${port}:127.0.0.1:${port} <host>`,
+          `If signing in from another machine over SSH, forward the loopback callback port first:\n  ${sshPortForward}`,
         );
       }
     } else {
@@ -521,7 +661,8 @@ async function loginWithPkceLoopback(
     }
 
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const landed = await Promise.race([
+    let onAbort: (() => void) | undefined;
+    const waitPromises: Promise<URL>[] = [
       Promise.race(racers),
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(
@@ -529,8 +670,24 @@ async function loginWithPkceLoopback(
           timeoutMs,
         );
       }),
-    ]).finally(() => {
+    ];
+    if (signal !== undefined) {
+      waitPromises.push(
+        new Promise<never>((_resolve, reject) => {
+          if (signal.aborted) {
+            reject(new ChatGptSubscriptionError("aborted", "ChatGPT sign-in was cancelled", false));
+            return;
+          }
+          onAbort = () => reject(new ChatGptSubscriptionError("aborted", "ChatGPT sign-in was cancelled", false));
+          signal.addEventListener("abort", onAbort, { once: true });
+        }),
+      );
+    }
+    const landed = await Promise.race(waitPromises).finally(() => {
       if (timer !== undefined) clearTimeout(timer);
+      if (signal !== undefined && onAbort !== undefined) {
+        signal.removeEventListener("abort", onAbort);
+      }
     });
 
     const returnedState = landed.searchParams.get("state");
@@ -658,6 +815,16 @@ export async function loginChatGptSubscription(
 export async function ensureValidAccessToken(
   options: ChatGptRefreshOptions = {},
 ): Promise<{ readonly accessToken: string; readonly record: ChatGptTokenRecord; readonly refreshed: boolean }> {
+  const signal = options.signal;
+  if (isAborted(signal)) {
+    throw new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false);
+  }
+  const deadlineAtMs =
+    options.deadlineMs === undefined ? undefined : Date.now() + Math.max(0, options.deadlineMs);
+  if (deadlineAtMs !== undefined && deadlineAtMs <= Date.now()) {
+    throw new ChatGptSubscriptionError("timeout", "ChatGPT credential refresh timed out", true);
+  }
+
   const now = options.now ?? (() => new Date());
   const skewMs = options.skewMs ?? DEFAULT_REFRESH_SKEW_MS;
 
@@ -676,50 +843,97 @@ export async function ensureValidAccessToken(
     }
   }
 
-  return withRefreshLock(async () => {
-    const latest = readChatGptTokens(options);
-    if (latest === null) {
-      throw new ChatGptSubscriptionError(
-        "unauthenticated",
-        "ChatGPT subscription is not signed in; run: kizuki model login chatgpt",
-        false,
-      );
-    }
-    const latestExpiresMs = Date.parse(latest.expires_at);
-    if (!options.forceRefresh && Number.isFinite(latestExpiresMs) && latestExpiresMs - skewMs > now().getTime()) {
-      return { accessToken: latest.access_token, record: latest, refreshed: false };
-    }
-    if (
-      options.forceRefresh &&
-      options.previousAccessToken !== undefined &&
-      latest.access_token !== options.previousAccessToken &&
-      Number.isFinite(latestExpiresMs) &&
-      latestExpiresMs - skewMs > now().getTime()
-    ) {
-      return { accessToken: latest.access_token, record: latest, refreshed: false };
-    }
-    if (latest.refresh_token === null) {
-      updateChatGptHealthState(
-        {
-          signed_in: true,
-          has_refresh_token: false,
-          last_error_code: "refresh_rejected",
-          last_error_at: now().toISOString(),
-        },
-        options,
-      );
-      throw new ChatGptSubscriptionError(
-        "refresh_rejected",
-        "ChatGPT session has no refresh token; run: kizuki model login chatgpt",
-        false,
-      );
-    }
+  const remainingBeforeLock =
+    deadlineAtMs === undefined ? undefined : Math.max(0, deadlineAtMs - Date.now());
+  if (remainingBeforeLock !== undefined && remainingBeforeLock <= 0) {
+    throw new ChatGptSubscriptionError("timeout", "ChatGPT credential refresh timed out", true);
+  }
+  const effectiveLockTimeoutMs =
+    remainingBeforeLock === undefined
+      ? options.lockTimeoutMs
+      : options.lockTimeoutMs === undefined
+        ? remainingBeforeLock
+        : Math.min(options.lockTimeoutMs, remainingBeforeLock);
 
-    const endpoints = resolveChatGptEndpoints(options.endpoints);
-    const transport = options.transport ?? loopbackTransport();
-    const secrets = [latest.refresh_token, latest.access_token];
-    try {
-      const response = await postFormSafe(
+  const persistStoreOptions: ChatGptStoreOptions = {
+    ...(options.env === undefined ? {} : { env: options.env }),
+    ...(options.credentialsDir === undefined ? {} : { credentialsDir: options.credentialsDir }),
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.lockTimeoutMs === undefined ? {} : { lockTimeoutMs: options.lockTimeoutMs }),
+    ...(options.lockStaleMs === undefined ? {} : { lockStaleMs: options.lockStaleMs }),
+  };
+
+  return withRefreshLock(
+    async () => {
+      const latest = readChatGptTokens(persistStoreOptions);
+      if (latest === null) {
+        throw new ChatGptSubscriptionError(
+          "unauthenticated",
+          "ChatGPT subscription is not signed in; run: kizuki model login chatgpt",
+          false,
+        );
+      }
+      const latestExpiresMs = Date.parse(latest.expires_at);
+      if (!options.forceRefresh && Number.isFinite(latestExpiresMs) && latestExpiresMs - skewMs > now().getTime()) {
+        if (isAborted(signal)) {
+          throw new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false);
+        }
+        if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
+          throw new ChatGptSubscriptionError("timeout", "ChatGPT credential refresh timed out", true);
+        }
+        return { accessToken: latest.access_token, record: latest, refreshed: false };
+      }
+      if (
+        options.forceRefresh &&
+        options.previousAccessToken !== undefined &&
+        latest.access_token !== options.previousAccessToken &&
+        Number.isFinite(latestExpiresMs) &&
+        latestExpiresMs - skewMs > now().getTime()
+      ) {
+        if (isAborted(signal)) {
+          throw new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false);
+        }
+        if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
+          throw new ChatGptSubscriptionError("timeout", "ChatGPT credential refresh timed out", true);
+        }
+        return { accessToken: latest.access_token, record: latest, refreshed: false };
+      }
+      if (latest.refresh_token === null) {
+        updateChatGptHealthState(
+          {
+            signed_in: true,
+            has_refresh_token: false,
+            last_error_code: "refresh_rejected",
+            last_error_at: now().toISOString(),
+          },
+          persistStoreOptions,
+        );
+        throw new ChatGptSubscriptionError(
+          "refresh_rejected",
+          "ChatGPT session has no refresh token; run: kizuki model login chatgpt",
+          false,
+        );
+      }
+      if (isAborted(signal)) {
+        throw new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false);
+      }
+      const remainingForHttp =
+        deadlineAtMs === undefined ? undefined : deadlineAtMs - Date.now();
+      if (remainingForHttp !== undefined && remainingForHttp <= 0) {
+        throw new ChatGptSubscriptionError("timeout", "ChatGPT credential refresh timed out", true);
+      }
+
+      const endpoints = resolveChatGptEndpoints(options.endpoints);
+      const transport =
+        options.transport ??
+        loopbackTransport(
+          remainingForHttp === undefined ? {} : { postTimeoutMs: Math.max(1, remainingForHttp) },
+        );
+      const secrets = [latest.refresh_token, latest.access_token];
+      let persistedInLock = false;
+      let refreshedRecord: ChatGptTokenRecord | null = null;
+
+      const refreshCall = postFormSafe(
         transport,
         endpoints.tokenEndpoint,
         {
@@ -731,53 +945,119 @@ export async function ensureValidAccessToken(
         },
         secrets,
       );
-      const refreshed = parseTokenRecordFromResponse(
-        endpoints,
-        latest.host_id,
-        response.status,
-        response.body,
-        now(),
-        latest,
-      );
-      writeChatGptTokens(refreshed, options);
-      updateChatGptHealthState(
-        {
-          signed_in: true,
-          has_refresh_token: refreshed.refresh_token !== null,
-          expires_at: refreshed.expires_at,
-          account_email: refreshed.account_email,
-          plan_type: refreshed.plan_type,
-          host_id: refreshed.host_id,
-          last_error_code: null,
-          last_error_at: null,
-        },
-        options,
-      );
-      return { accessToken: refreshed.access_token, record: refreshed, refreshed: true };
-    } catch (error) {
-      const failure =
-        error instanceof ChatGptSubscriptionError
-          ? new ChatGptSubscriptionError(
-              error.code,
-              redactSecrets(error.message, secrets),
-              error.retryable,
-              { retryAfterMs: error.retryAfterMs, capReached: error.capReached, ...(error.status === undefined ? {} : { status: error.status }) },
-            )
-          : new ChatGptSubscriptionError(
-              "provider_error",
-              redactSecrets(error instanceof Error ? error.message : String(error), secrets),
-              false,
-            );
-      updateChatGptHealthState(
-        {
-          last_error_code: failure.code,
-          last_error_at: now().toISOString(),
-        },
-        options,
-      );
-      throw failure;
-    }
-  }, options);
+
+      try {
+        const response = await raceRefreshWithCallerLimits(refreshCall, deadlineAtMs, signal);
+        const refreshed = parseTokenRecordFromResponse(
+          endpoints,
+          latest.host_id,
+          response.status,
+          response.body,
+          now(),
+          latest,
+        );
+        // Always persist a rotated refresh token atomically before surfacing any caller abort/deadline error.
+        writeChatGptTokens(refreshed, persistStoreOptions);
+        updateChatGptHealthState(
+          {
+            signed_in: true,
+            has_refresh_token: refreshed.refresh_token !== null,
+            expires_at: refreshed.expires_at,
+            account_email: refreshed.account_email,
+            plan_type: refreshed.plan_type,
+            host_id: refreshed.host_id,
+            last_error_code: null,
+            last_error_at: null,
+          },
+          persistStoreOptions,
+        );
+        persistedInLock = true;
+        refreshedRecord = refreshed;
+      } catch (error) {
+        if (!persistedInLock) {
+          // If the caller timed out or aborted while the HTTP refresh remained in flight,
+          // still capture and persist any rotated token if the server responds 200 later.
+          void refreshCall.then(
+            (lateResponse) => {
+              if (persistedInLock || lateResponse.status !== 200) return;
+              let lateRecord: ChatGptTokenRecord;
+              try {
+                lateRecord = parseTokenRecordFromResponse(
+                  endpoints,
+                  latest.host_id,
+                  lateResponse.status,
+                  lateResponse.body,
+                  now(),
+                  latest,
+                );
+              } catch {
+                return;
+              }
+              return withRefreshLock(async () => {
+                const onDisk = readChatGptTokens(persistStoreOptions);
+                if (onDisk === null || onDisk.refresh_token !== latest.refresh_token) return;
+                writeChatGptTokens(lateRecord, persistStoreOptions);
+                updateChatGptHealthState(
+                  {
+                    signed_in: true,
+                    has_refresh_token: lateRecord.refresh_token !== null,
+                    expires_at: lateRecord.expires_at,
+                    account_email: lateRecord.account_email,
+                    plan_type: lateRecord.plan_type,
+                    host_id: lateRecord.host_id,
+                    last_error_code: null,
+                    last_error_at: null,
+                  },
+                  persistStoreOptions,
+                );
+              }, persistStoreOptions).catch(() => undefined);
+            },
+            () => undefined,
+          );
+        }
+
+        const failure =
+          error instanceof ChatGptSubscriptionError
+            ? new ChatGptSubscriptionError(
+                error.code,
+                redactSecrets(error.message, secrets),
+                error.retryable,
+                {
+                  retryAfterMs: error.retryAfterMs,
+                  capReached: error.capReached,
+                  ...(error.status === undefined ? {} : { status: error.status }),
+                },
+              )
+            : new ChatGptSubscriptionError(
+                "provider_error",
+                redactSecrets(error instanceof Error ? error.message : String(error), secrets),
+                false,
+              );
+        if (failure.code !== "aborted") {
+          updateChatGptHealthState(
+            {
+              last_error_code: failure.code,
+              last_error_at: now().toISOString(),
+            },
+            persistStoreOptions,
+          );
+        }
+        throw failure;
+      }
+
+      if (isAborted(signal)) {
+        throw new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false);
+      }
+      if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
+        throw new ChatGptSubscriptionError("timeout", "ChatGPT credential refresh timed out", true);
+      }
+      return { accessToken: refreshedRecord.access_token, record: refreshedRecord, refreshed: true };
+    },
+    {
+      ...options,
+      ...(effectiveLockTimeoutMs === undefined ? {} : { lockTimeoutMs: effectiveLockTimeoutMs }),
+    },
+  );
 }
 
 export async function refreshAccessToken(
@@ -853,10 +1133,13 @@ export async function logoutChatGptSubscription(
         signed_in: false,
         has_refresh_token: false,
         expires_at: null,
+        account_email: null,
+        plan_type: null,
         rate_limited_until: null,
         usage_cap_reached: false,
         last_error_code: null,
         last_error_at: null,
+        last_ok_at: null,
         updated_at: now().toISOString(),
       },
       options,

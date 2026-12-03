@@ -147,9 +147,6 @@ export async function inspectModelBinding(
       if (!isPlainObject(value) || value["id"] !== CHATGPT_SUBSCRIPTION_PROVIDER_ID) {
         runtimeError("chatgpt-subscription configuration changed");
       }
-      const rest = { ...value };
-      delete rest["id"];
-      parseChatGptSubscriptionConfig(rest);
     },
     { reconcile: false },
   );
@@ -305,9 +302,6 @@ async function bindChatGptModel(
       if (!isPlainObject(value) || value["id"] !== CHATGPT_SUBSCRIPTION_PROVIDER_ID) {
         runtimeError("chatgpt-subscription configuration expected");
       }
-      const rest = { ...value };
-      delete rest["id"];
-      parseChatGptSubscriptionConfig(rest);
     });
   } catch (error) {
     const hint = serveTomlModeHint(options.vaultPath);

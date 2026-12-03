@@ -45,6 +45,25 @@ export const CHATGPT_SUBSCRIPTION_LLM_DESCRIPTOR: PortDescriptor = validatePortD
 });
 
 export const DEFAULT_MAX_RESPONSES_BYTES = 2 * 1024 * 1024;
+export const MAX_RATE_LIMIT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const TOOL_REJECT = "rejected: tool_call_in_response";
+const FORBIDDEN_EFFECT_KEYS = new Set([
+  "tool_calls",
+  "function_call",
+  "function_calls",
+  "tool_call_id",
+  "audio",
+  "image",
+  "images",
+  "file",
+  "files",
+  "attachment",
+  "attachments",
+  "data",
+]);
+const ALLOWED_TEXT_PART_KEYS = new Set(["type", "text", "annotations", "logprobs"]);
+const EFFECT_SSE_EVENT_RE =
+  /(?:^|\.)(?:function_call(?:_arguments)?|mcp_call(?:_arguments)?|mcp_list_tools|mcp_approval(?:_request|_response)?|computer_call|file_search_call|web_search_call|code_interpreter_call(?:_code)?|image_generation_call|custom_tool_call(?:_input)?|local_shell_call|tool_call|tool_use|audio(?:_transcript)?|image|refusal)(?:$|\.)/i;
 const DEFAULT_INSTRUCTIONS = "You are a helpful assistant.";
 const ROLES = new Set(["system", "user", "assistant"]);
 const MAX_MESSAGES = 32;
@@ -185,16 +204,46 @@ export function buildResponsesRequestBody(
   };
 }
 
+function clampCooldownMs(ms: number): number | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return null;
+  return Math.min(Math.round(ms), MAX_RATE_LIMIT_COOLDOWN_MS);
+}
+
+function parseSecondsCooldown(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  const ms = value * 1000;
+  if (!Number.isFinite(ms)) return MAX_RATE_LIMIT_COOLDOWN_MS;
+  return Math.min(Math.round(ms), MAX_RATE_LIMIT_COOLDOWN_MS);
+}
+
+function computeCooldownUntilIso(nowMs: number, retryAfterMs: number | null): string {
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const clamped =
+    retryAfterMs === null
+      ? DEFAULT_RATE_LIMIT_COOLDOWN_MS
+      : (clampCooldownMs(retryAfterMs) ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS);
+  const candidate = new Date(safeNow + clamped);
+  if (!Number.isFinite(candidate.getTime())) {
+    return new Date(Date.now() + DEFAULT_RATE_LIMIT_COOLDOWN_MS).toISOString();
+  }
+  return candidate.toISOString();
+}
+
 function parseRetryAfterHeader(value: string | null): number | null {
   if (value === null || value.length === 0) return null;
-  if (/^\d+$/.test(value.trim())) {
-    const seconds = Number(value.trim());
-    if (!Number.isSafeInteger(seconds) || seconds < 0) return null;
-    return seconds * 1000;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds) || seconds < 0) return null;
+    return parseSecondsCooldown(seconds);
   }
-  const when = Date.parse(value);
-  if (Number.isNaN(when)) return null;
-  return Math.max(0, when - Date.now());
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  const when = Date.parse(trimmed);
+  if (!Number.isFinite(when)) return null;
+  const delta = when - Date.now();
+  if (!Number.isFinite(delta) || delta < 0) return null;
+  return clampCooldownMs(delta);
 }
 
 function extractErrorMeta(text: string): {
@@ -209,11 +258,8 @@ function extractErrorMeta(text: string): {
     const code = isNonEmptyString(errObj["code"]) ? errObj["code"] : null;
     const type = isNonEmptyString(errObj["type"]) ? errObj["type"] : null;
     const resetSec =
-      typeof errObj["resets_in_seconds"] === "number" && Number.isFinite(errObj["resets_in_seconds"])
-        ? Math.max(0, Math.round(errObj["resets_in_seconds"] * 1000))
-        : typeof errObj["retry_after_seconds"] === "number" && Number.isFinite(errObj["retry_after_seconds"])
-          ? Math.max(0, Math.round(errObj["retry_after_seconds"] * 1000))
-          : null;
+      parseSecondsCooldown(errObj["resets_in_seconds"]) ??
+      parseSecondsCooldown(errObj["retry_after_seconds"]);
     return { code, type, retryAfterMs: resetSec };
   } catch {
     return { code: null, type: null, retryAfterMs: null };
@@ -347,23 +393,144 @@ function parseUsage(raw: unknown): LlmUsage {
   return { input_tokens: input, output_tokens: output };
 }
 
-function extractTextFromOutputArray(output: unknown): string {
-  if (!Array.isArray(output)) return "";
-  const parts: string[] = [];
-  for (const item of output) {
-    if (!isPlainObject(item)) continue;
-    if (typeof item["text"] === "string") {
-      parts.push(item["text"]);
+function rejectToolCall(): never {
+  throw new PortError("not_supported", TOOL_REJECT, false);
+}
+
+function rejectEffectFields(value: Record<string, unknown>): void {
+  for (const [key, field] of Object.entries(value)) {
+    if (!FORBIDDEN_EFFECT_KEYS.has(key)) continue;
+    if (field !== undefined && field !== null && !(Array.isArray(field) && field.length === 0)) {
+      rejectToolCall();
     }
-    const content = item["content"];
-    if (!Array.isArray(content)) continue;
-    for (const block of content) {
-      if (isPlainObject(block) && typeof block["text"] === "string") {
-        parts.push(block["text"]);
+  }
+}
+
+function validateContentPart(part: unknown): string {
+  if (!isPlainObject(part)) rejectToolCall();
+  rejectEffectFields(part);
+  if ((part["type"] !== "output_text" && part["type"] !== "text") || typeof part["text"] !== "string") {
+    rejectToolCall();
+  }
+  for (const [key, value] of Object.entries(part)) {
+    if (!ALLOWED_TEXT_PART_KEYS.has(key)) rejectToolCall();
+    if (key === "annotations" || key === "logprobs") {
+      if (value !== undefined && value !== null && !(Array.isArray(value) && value.length === 0)) {
+        rejectToolCall();
       }
     }
   }
+  return part["text"];
+}
+
+function validateOutputItem(item: unknown): string {
+  if (!isPlainObject(item)) rejectToolCall();
+  rejectEffectFields(item);
+  const itemType = item["type"];
+  if (itemType === "reasoning") {
+    if (
+      (item["call_id"] !== undefined && item["call_id"] !== null) ||
+      (item["arguments"] !== undefined && item["arguments"] !== null)
+    ) {
+      rejectToolCall();
+    }
+    const summary = item["summary"];
+    if (summary !== undefined && summary !== null) {
+      if (!Array.isArray(summary)) rejectToolCall();
+      for (const entry of summary) {
+        if (!isPlainObject(entry)) rejectToolCall();
+        rejectEffectFields(entry);
+        if (entry["type"] !== undefined && entry["type"] !== "summary_text") rejectToolCall();
+      }
+    }
+    const reasoningContent = item["content"];
+    if (reasoningContent !== undefined && reasoningContent !== null) {
+      if (!Array.isArray(reasoningContent)) rejectToolCall();
+      for (const entry of reasoningContent) {
+        if (!isPlainObject(entry)) rejectToolCall();
+        rejectEffectFields(entry);
+        if (
+          entry["type"] !== undefined &&
+          entry["type"] !== "reasoning_text" &&
+          entry["type"] !== "summary_text" &&
+          entry["type"] !== "text"
+        ) {
+          rejectToolCall();
+        }
+      }
+    }
+    return "";
+  }
+  if (itemType !== "message") {
+    rejectToolCall();
+  }
+  if (item["role"] !== undefined && item["role"] !== "assistant") {
+    rejectToolCall();
+  }
+  if (item["refusal"] !== undefined && item["refusal"] !== null) {
+    rejectToolCall();
+  }
+  const content = item["content"];
+  if (content === undefined) {
+    if (typeof item["text"] === "string") return item["text"];
+    return "";
+  }
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    rejectToolCall();
+  }
+  const parts: string[] = [];
+  for (const part of content) {
+    parts.push(validateContentPart(part));
+  }
   return parts.join("");
+}
+
+function validateOutputArray(output: unknown): string {
+  if (output === undefined) return "";
+  if (!Array.isArray(output)) rejectToolCall();
+  const parts: string[] = [];
+  for (const item of output) {
+    const text = validateOutputItem(item);
+    if (text.length > 0) parts.push(text);
+  }
+  return parts.join("");
+}
+
+function assertCompletedStatus(resp: Record<string, unknown>): void {
+  const status = resp["status"];
+  if (status === "incomplete") {
+    throw new PortError("unavailable", "rejected: response_incomplete", false);
+  }
+  if (status === "failed") {
+    throw new PortError("unavailable", "rejected: response_failed", false);
+  }
+  if (status === "cancelled") {
+    throw new PortError("unavailable", "rejected: response_cancelled", false);
+  }
+  if (status !== undefined && status !== "completed") {
+    throw new PortError("unavailable", "rejected: response_incomplete", false);
+  }
+  if (resp["incomplete_details"] !== undefined && resp["incomplete_details"] !== null) {
+    throw new PortError("unavailable", "rejected: response_incomplete", false);
+  }
+}
+
+function validateCompletedResponseObject(resp: Record<string, unknown>): string {
+  rejectEffectFields(resp);
+  assertCompletedStatus(resp);
+  // Validate every output item before reading output_text so effect-bearing items are never ignored.
+  const extracted = validateOutputArray(resp["output"]);
+  if (typeof resp["output_text"] === "string" && resp["output_text"].length > 0) {
+    return resp["output_text"];
+  }
+  return extracted;
+}
+
+function isEffectBearingSseEvent(name: string): boolean {
+  return name.length > 0 && EFFECT_SSE_EVENT_RE.test(name);
 }
 
 function classifyCapOrRateLimit(code: string | null, type: string | null): {
@@ -412,18 +579,18 @@ export function parseResponsesSsePayload(
     if (isPlainObject(parsed["error"])) {
       const code = isNonEmptyString(parsed["error"]["code"]) ? parsed["error"]["code"] : null;
       const type = isNonEmptyString(parsed["error"]["type"]) ? parsed["error"]["type"] : null;
+      const resetSec =
+        parseSecondsCooldown(parsed["error"]["resets_in_seconds"]) ??
+        parseSecondsCooldown(parsed["error"]["retry_after_seconds"]);
       const { isRateLimit, isUsageCap } = classifyCapOrRateLimit(code, type);
       throw new ChatGptSubscriptionError(
         isUsageCap ? "usage_limit_reached" : isRateLimit ? "rate_limited" : "provider_error",
         `ChatGPT Responses error${code ? ` (${code})` : ""}`,
         isRateLimit,
-        { capReached: isUsageCap },
+        { retryAfterMs: resetSec, capReached: isUsageCap },
       );
     }
-    const text =
-      typeof parsed["output_text"] === "string" && parsed["output_text"].length > 0
-        ? parsed["output_text"]
-        : extractTextFromOutputArray(parsed["output"]);
+    const text = validateCompletedResponseObject(parsed);
     if (text.length === 0) {
       throw new ChatGptSubscriptionError("invalid_response", "Responses API returned empty output", false);
     }
@@ -453,7 +620,10 @@ export function parseResponsesSsePayload(
         dataLines.push(line.slice("data:".length).trimStart());
       }
     }
-    if (dataLines.length === 0) continue;
+    if (dataLines.length === 0) {
+      if (isEffectBearingSseEvent(eventName)) rejectToolCall();
+      continue;
+    }
     const rawData = dataLines.join("\n").trim();
     if (rawData === "[DONE]" || rawData.length === 0) continue;
 
@@ -465,8 +635,24 @@ export function parseResponsesSsePayload(
     }
     if (!isPlainObject(payload)) continue;
 
+    rejectEffectFields(payload);
     const kind = isNonEmptyString(payload["type"]) ? payload["type"] : eventName;
-    if (kind === "response.output_text.delta") {
+    if (isEffectBearingSseEvent(kind) || isEffectBearingSseEvent(eventName)) {
+      rejectToolCall();
+    }
+
+    if (kind === "response.output_item.added" || kind === "response.output_item.done") {
+      validateOutputItem(payload["item"]);
+    } else if (kind === "response.content_part.added" || kind === "response.content_part.done") {
+      validateContentPart(payload["part"]);
+    } else if (kind === "response.created" || kind === "response.in_progress") {
+      if (isPlainObject(payload["response"])) {
+        rejectEffectFields(payload["response"]);
+        if (payload["response"]["output"] !== undefined) {
+          validateOutputArray(payload["response"]["output"]);
+        }
+      }
+    } else if (kind === "response.output_text.delta") {
       if (typeof payload["delta"] === "string") {
         deltas.push(payload["delta"]);
       }
@@ -475,25 +661,22 @@ export function parseResponsesSsePayload(
         doneText = payload["text"];
       }
     } else if (kind === "response.completed") {
-      sawCompleted = true;
       const resp = isPlainObject(payload["response"]) ? payload["response"] : payload;
+      const extracted = validateCompletedResponseObject(resp);
+      sawCompleted = true;
       if (isNonEmptyString(resp["model"])) responseModel = resp["model"];
       usage = parseUsage(resp["usage"]);
-      if (typeof resp["output_text"] === "string" && resp["output_text"].length > 0) {
-        completedText = resp["output_text"];
-      } else {
-        const extracted = extractTextFromOutputArray(resp["output"]);
-        if (extracted.length > 0) completedText = extracted;
-      }
+      if (extracted.length > 0) completedText = extracted;
+    } else if (kind === "response.incomplete") {
+      throw new PortError("unavailable", "rejected: response_incomplete", false);
     } else if (kind === "response.failed" || kind === "error") {
       const resp = isPlainObject(payload["response"]) ? payload["response"] : payload;
       const errObj = isPlainObject(resp["error"]) ? resp["error"] : isPlainObject(payload["error"]) ? payload["error"] : payload;
       const code = isNonEmptyString(errObj["code"]) ? errObj["code"] : null;
       const type = isNonEmptyString(errObj["type"]) ? errObj["type"] : null;
       const resetSec =
-        typeof errObj["resets_in_seconds"] === "number" && Number.isFinite(errObj["resets_in_seconds"])
-          ? Math.max(0, Math.round(errObj["resets_in_seconds"] * 1000))
-          : null;
+        parseSecondsCooldown(errObj["resets_in_seconds"]) ??
+        parseSecondsCooldown(errObj["retry_after_seconds"]);
       const { isRateLimit, isUsageCap } = classifyCapOrRateLimit(code, type);
       throw new ChatGptSubscriptionError(
         isUsageCap ? "usage_limit_reached" : isRateLimit ? "rate_limited" : "provider_error",
@@ -504,10 +687,10 @@ export function parseResponsesSsePayload(
     }
   }
 
-  const text = deltas.length > 0 ? deltas.join("") : doneText.length > 0 ? doneText : completedText;
-  if (!sawCompleted && text.length === 0) {
-    throw new ChatGptSubscriptionError("invalid_response", "Responses SSE stream ended without completion or output", false);
+  if (!sawCompleted) {
+    throw new PortError("unavailable", "rejected: response_incomplete", false);
   }
+  const text = deltas.length > 0 ? deltas.join("") : doneText.length > 0 ? doneText : completedText;
   if (text.length === 0) {
     throw new ChatGptSubscriptionError("invalid_response", "Responses SSE stream completed with empty text", false);
   }
@@ -533,8 +716,11 @@ function isRetryableHttpStatus(status: number): boolean {
 }
 
 function subscriptionErrorToPortError(error: ChatGptSubscriptionError): PortError {
-  if (error.code === "timeout") {
+  if (error.code === "timeout" || error.code === "lock_timeout") {
     return new PortError("timeout", error.message, true);
+  }
+  if (error.code === "aborted") {
+    return new PortError("unavailable", "model request aborted", false);
   }
   return new PortError("unavailable", error.message, error.retryable);
 }
@@ -645,8 +831,17 @@ export function createChatGptSubscriptionPort(
 
       let tokenInfo: Awaited<ReturnType<typeof ensureValidAccessToken>>;
       try {
-        tokenInfo = await ensureValidAccessToken(refreshBaseOptions);
+        const remainingBeforeAuth = deadline - Date.now();
+        if (remainingBeforeAuth <= 0) {
+          throw new PortError("timeout", "model request timed out", true);
+        }
+        tokenInfo = await ensureValidAccessToken({
+          ...refreshBaseOptions,
+          deadlineMs: remainingBeforeAuth,
+          ...(signal === undefined ? {} : { signal }),
+        });
       } catch (error) {
+        if (error instanceof PortError) throw error;
         if (error instanceof ChatGptSubscriptionError) {
           throw subscriptionErrorToPortError(error);
         }
@@ -699,11 +894,17 @@ export function createChatGptSubscriptionPort(
             });
             return parsed;
           } catch (error) {
+            if (error instanceof PortError) {
+              updateChatGptHealthState(
+                { last_error_code: "invalid_response", last_error_at: now().toISOString() },
+                options,
+              );
+              throw error;
+            }
             if (error instanceof ChatGptSubscriptionError) {
               const isCapOrRate = error.code === "usage_limit_reached" || error.code === "rate_limited";
               if (isCapOrRate) {
-                const cooldownMs = error.retryAfterMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS;
-                const untilIso = new Date(now().getTime() + cooldownMs).toISOString();
+                const untilIso = computeCooldownUntilIso(now().getTime(), error.retryAfterMs);
                 updateChatGptHealthState(
                   {
                     rate_limited_until: untilIso,
@@ -773,15 +974,22 @@ export function createChatGptSubscriptionPort(
         if (result.status === 401 && !refreshedAfter401) {
           refreshedAfter401 = true;
           try {
+            const remainingForRefresh = deadline - Date.now();
+            if (remainingForRefresh <= 0) {
+              throw new PortError("timeout", "model request timed out", true);
+            }
             tokenInfo = await ensureValidAccessToken({
               ...refreshBaseOptions,
               forceRefresh: true,
               previousAccessToken: tokenInfo.accessToken,
+              deadlineMs: remainingForRefresh,
+              ...(signal === undefined ? {} : { signal }),
             });
             secrets.push(tokenInfo.accessToken);
             if (tokenInfo.record.refresh_token !== null) secrets.push(tokenInfo.record.refresh_token);
             continue;
           } catch (error) {
+            if (error instanceof PortError) throw error;
             if (error instanceof ChatGptSubscriptionError) {
               throw subscriptionErrorToPortError(error);
             }
@@ -789,10 +997,11 @@ export function createChatGptSubscriptionPort(
           }
         }
 
+        const safeRetryAfterMs =
+          result.retryAfterMs === null ? null : clampCooldownMs(result.retryAfterMs);
         const { isRateLimit, isUsageCap } = classifyCapOrRateLimit(result.errorCode, result.errorType);
         if (result.status === 429 || isRateLimit) {
-          const retryAfterMs = result.retryAfterMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS;
-          const untilIso = new Date(now().getTime() + retryAfterMs).toISOString();
+          const untilIso = computeCooldownUntilIso(now().getTime(), safeRetryAfterMs);
           const errorCode = isUsageCap ? "usage_limit_reached" : "rate_limited";
           updateChatGptHealthState(
             {
@@ -803,7 +1012,7 @@ export function createChatGptSubscriptionPort(
             },
             options,
           );
-          const backoff = result.retryAfterMs ?? Math.min(FIRST_RETRY_MS * 2 ** attempt, RETRY_CAP_MS);
+          const backoff = safeRetryAfterMs ?? Math.min(FIRST_RETRY_MS * 2 ** attempt, RETRY_CAP_MS);
           const canRetryNow =
             !isUsageCap &&
             attempt < config.max_retries &&
@@ -836,7 +1045,7 @@ export function createChatGptSubscriptionPort(
             retryable,
           );
         }
-        const backoff = Math.min(result.retryAfterMs ?? FIRST_RETRY_MS * 2 ** attempt, RETRY_CAP_MS);
+        const backoff = Math.min(safeRetryAfterMs ?? FIRST_RETRY_MS * 2 ** attempt, RETRY_CAP_MS);
         if (backoff >= deadline - Date.now()) {
           throw new PortError("unavailable", `http ${result.status}`, true);
         }

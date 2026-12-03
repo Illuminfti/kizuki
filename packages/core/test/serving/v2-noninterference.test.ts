@@ -2,11 +2,14 @@ import { afterEach, expect, setDefaultTimeout, setSystemTime, test } from "bun:t
 import { join } from "node:path";
 import { OWNER, OWNER_AGENT_GRANT, TOOLS, addAgent, authenticate, setGrant } from "../../src/agents";
 import { insertClaim } from "../../src/claims/store";
+import { purgeEvents } from "../../src/ledger/purge";
 import { revokeSourceGrant } from "../../src/ledger/source-grants";
 import { initGraph } from "../../src/graph/schema";
 import { openLedger } from "../../src/ledger/db";
 import { initSearch } from "../../src/search/schema";
 import { dispatchServeTool } from "../../src/serving/dispatch";
+import { HISTORY_HANDLE_PREFIX } from "../../src/serving/history";
+import type { HistoryTreeDataV2 } from "../../src/serving/history";
 import { referenceScope } from "../../src/world/ref-kinds/common";
 import { issueClaimRef } from "../../src/world/ref-kinds/claim";
 import { issueEventVersionRef } from "../../src/world/ref-kinds/evidence";
@@ -193,5 +196,93 @@ test("the first hidden source leaves v2 bytes and work unchanged across the epoc
   } finally {
     db.close();
     vault.dispose();
+  }
+});
+
+test("timeline view=tree preserves bytes, handles, refusals and work counters across hidden mutations", async () => {
+  setSystemTime(new Date("2026-09-30T12:00:00Z"));
+  const treeCases = (): ReadCase[] => [
+    {
+      name: "timeline(view=tree)",
+      run: (ctx) =>
+        dispatchServeTool(
+          ctx,
+          "timeline",
+          {
+            view: "tree",
+            since: "2026-01-01T00:00:00Z",
+            until: "2030-01-01T00:00:00Z",
+            budget_bytes: 512,
+          },
+          { response_contract: "kizuki.envelope/v2" },
+        ),
+    },
+  ];
+  const leaks = await checkNoninterference({ cases: treeCases, mutations: HIDDEN_MUTATIONS });
+  expect(leaks).toEqual([]);
+});
+
+test("a hidden private purge leaves a scoped agent's timeline tree root handle byte-identical and usable", async () => {
+  setSystemTime(new Date("2026-09-30T12:00:00Z"));
+  const scene = await hiddenScene();
+  try {
+    const args = {
+      view: "tree",
+      since: "2026-01-01T00:00:00Z",
+      until: "2030-01-01T00:00:00Z",
+      budget_bytes: 512,
+    };
+    const read: ReadCase = {
+      name: "timeline(view=tree)",
+      run: (ctx) =>
+        dispatchServeTool(ctx, "timeline", args, { response_contract: "kizuki.envelope/v2" }),
+    };
+
+    const beforeEnvelope = await dispatchServeTool(scene.reader, "timeline", args, {
+      response_contract: "kizuki.envelope/v2",
+    });
+    const beforeData = beforeEnvelope.data as HistoryTreeDataV2;
+    expect(beforeData.root.startsWith(HISTORY_HANDLE_PREFIX)).toBe(true);
+    expect(beforeData.node.count).toBeGreaterThanOrEqual(2);
+    const rootHandle = beforeData.root;
+    const leftHandle = beforeData.node.left!.handle;
+
+    const beforeObs = await observe(scene.reader, read);
+
+    purgeEvents(
+      scene.db,
+      scene.vaultPath,
+      { event_id: scene.hidden.eventId },
+      "synthetic-hidden-tree-purge",
+    );
+
+    const afterObs = await observe(scene.reader, read);
+    expect(afterObs).toEqual(beforeObs);
+
+    const afterEnvelope = await dispatchServeTool(scene.reader, "timeline", args, {
+      response_contract: "kizuki.envelope/v2",
+    });
+    const afterData = afterEnvelope.data as HistoryTreeDataV2;
+    expect(afterData.root).toBe(rootHandle);
+    expect(afterData.node.handle).toBe(rootHandle);
+    expect(afterData.node.left?.handle).toBe(leftHandle);
+
+    const rootTraversal = await dispatchServeTool(
+      scene.reader,
+      "timeline",
+      { ...args, node: rootHandle },
+      { response_contract: "kizuki.envelope/v2" },
+    );
+    expect((rootTraversal.data as HistoryTreeDataV2).node.handle).toBe(rootHandle);
+
+    const leftTraversal = await dispatchServeTool(
+      scene.reader,
+      "timeline",
+      { ...args, node: leftHandle },
+      { response_contract: "kizuki.envelope/v2" },
+    );
+    expect((leftTraversal.data as HistoryTreeDataV2).node.handle).toBe(leftHandle);
+  } finally {
+    scene.dispose();
   }
 });

@@ -42,6 +42,7 @@ export interface ChatGptStoreOptions {
   readonly now?: () => Date;
   readonly lockTimeoutMs?: number;
   readonly lockStaleMs?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface ChatGptStorePaths {
@@ -403,8 +404,8 @@ export function inspectChatGptSubscriptionStatus(options: ChatGptStoreOptions = 
     hasRefreshToken: tokens?.refresh_token !== null && tokens !== null,
     expiresAt,
     expired,
-    accountEmail: tokens?.account_email ?? health?.account_email ?? null,
-    planType: tokens?.plan_type ?? health?.plan_type ?? null,
+    accountEmail: signedIn ? (tokens?.account_email ?? health?.account_email ?? null) : null,
+    planType: signedIn ? (tokens?.plan_type ?? health?.plan_type ?? null) : null,
     hostId: tokens?.host_id ?? health?.host_id ?? readHostId(options),
     rateLimitedUntil: rateLimited ? rateLimitedUntil : null,
     rateLimited,
@@ -486,8 +487,75 @@ function tryReclaimStaleLock(lockPath: string, staleMs: number, nowMs: number): 
   }
 }
 
-function sleepAsync(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function sleepAsync(ms: number, signal?: AbortSignal): Promise<void> {
+  if (isAborted(signal) || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function waitForTurn(
+  prev: Promise<void>,
+  deadline: number,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (isAborted(signal)) {
+    return Promise.reject(new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false));
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    return Promise.reject(
+      new ChatGptSubscriptionError("lock_timeout", "timed out waiting for ChatGPT credential refresh lock", true),
+    );
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new ChatGptSubscriptionError("lock_timeout", "timed out waiting for ChatGPT credential refresh lock", true),
+      );
+    }, remaining);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    prev.then(
+      () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      },
+    );
+  });
 }
 
 /**
@@ -499,11 +567,19 @@ export async function withRefreshLock<T>(
   work: () => Promise<T>,
   options: ChatGptStoreOptions = {},
 ): Promise<T> {
+  const signal = options.signal;
+  if (isAborted(signal)) {
+    throw new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false);
+  }
   const { dir, lockPath } = chatGptStorePaths(options);
   ensurePrivateDir(dir);
   const timeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
   const staleMs = options.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
   const now = options.now ?? (() => new Date());
+  if (timeoutMs <= 0) {
+    throw new ChatGptSubscriptionError("lock_timeout", "timed out waiting for ChatGPT credential refresh lock", true);
+  }
+  const deadline = Date.now() + timeoutMs;
 
   const prev = inProcessLocks.get(lockPath) ?? Promise.resolve();
   let releaseInProcess!: () => void;
@@ -512,15 +588,22 @@ export async function withRefreshLock<T>(
   });
   const chained = prev.then(() => gate);
   inProcessLocks.set(lockPath, chained);
+  void chained.then(() => {
+    if (inProcessLocks.get(lockPath) === chained) {
+      inProcessLocks.delete(lockPath);
+    }
+  });
 
-  await prev;
   try {
+    await waitForTurn(prev, deadline, signal);
     const token = randomUUID();
-    const deadline = Date.now() + timeoutMs;
     let acquiredIno: number | null = null;
     let acquiredDev: number | null = null;
 
     while (true) {
+      if (isAborted(signal)) {
+        throw new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false);
+      }
       let fd: number | undefined;
       try {
         fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
@@ -546,20 +629,27 @@ export async function withRefreshLock<T>(
         if (tryReclaimStaleLock(lockPath, staleMs, now().getTime())) {
           continue;
         }
-        if (Date.now() >= deadline) {
+        if (isAborted(signal)) {
+          throw new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false);
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
           throw new ChatGptSubscriptionError(
             "lock_timeout",
             "timed out waiting for ChatGPT credential refresh lock",
             true,
           );
         }
-        await sleepAsync(LOCK_POLL_MS);
+        await sleepAsync(Math.min(LOCK_POLL_MS, remaining), signal);
       } finally {
         if (fd !== undefined) closeSync(fd);
       }
     }
 
     try {
+      if (isAborted(signal)) {
+        throw new ChatGptSubscriptionError("aborted", "ChatGPT credential refresh aborted", false);
+      }
       return await work();
     } finally {
       try {
@@ -573,8 +663,5 @@ export async function withRefreshLock<T>(
     }
   } finally {
     releaseInProcess();
-    if (inProcessLocks.get(lockPath) === chained) {
-      inProcessLocks.delete(lockPath);
-    }
   }
 }

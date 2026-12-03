@@ -25,12 +25,17 @@ import { serveSupervisorHost } from '../service-host';
 import { createServeRuntime } from '../serve-runtime-llm';
 import { openChatGptBrowser, readModelSelection, readModelSettings, saveModelSettings, testModelSettings } from './model-settings';
 import {
+    CHATGPT_SUBSCRIPTION_AUTHORIZATION_ENDPOINT,
     CHATGPT_SUBSCRIPTION_DEFAULT_MODEL,
     CHATGPT_SUBSCRIPTION_RETENTION_CLASS,
+    CHATGPT_SUBSCRIPTION_SCOPES,
     CHATGPT_SUBSCRIPTION_TERMS_DISCLOSURE,
+    assertSafeEndpointUrl,
     loginChatGptSubscription,
     logoutChatGptSubscription,
+    redactSecrets,
     validateChatGptModelName,
+    type ChatGptAuthorizationPrompt,
     type ChatGptLoginOptions,
     type ChatGptLogoutOptions,
     type ChatGptLogoutResult,
@@ -40,7 +45,7 @@ import {
 import { enrollAppAgentSetup, revokeAppAgent } from './agents';
 import { inspectOwnerPageCorrectionTargets, inspectOwnerCorrectionPageCount, listAgents, serveCorrect, type Grant } from '@kizuki/core';
 import type { CliIo } from '../commands';
-import { APP_API_PREFIX, type AppCatalogEntry, type AppError, type AppLocalCapabilities, type AppMemtEngramTrace, type AppMemtExperienceItem, type AppMemtExperiencesResponse, type AppMemtStatus, type AppOperation, type AppRoute, type AppSource, type AppServiceStatus, type AppModelStatus, type AppModelTest, type AppWorldCorrectionTarget } from './protocol';
+import { APP_API_PREFIX, type AppCatalogEntry, type AppError, type AppLocalCapabilities, type AppMemtEngramTrace, type AppMemtExperienceItem, type AppMemtExperiencesResponse, type AppMemtStatus, type AppOperation, type AppOperationAuth, type AppRoute, type AppSource, type AppServiceStatus, type AppModelStatus, type AppModelTest, type AppWorldCorrectionTarget } from './protocol';
 export interface AppHostDeps {
     gmail?: GmailFactory;
     calendar?: GoogleCalendarFactory;
@@ -363,12 +368,40 @@ function inspectAppMemtExperiences(
     } finally { db?.close(); }
 }
 const fullFields = ['text', 'subjects', 'metadata', 'attachments'];
+const MAX_AUTH_NOTICES = 12;
+const MAX_AUTH_NOTICE_CHARS = 512;
+const CHATGPT_AUTH_CANCELLATION_HINT =
+    'To cancel sign-in, close the sign-in tab without approving or stop kizuki app; no credentials are stored unless you complete sign-in.';
+function sanitizeLiveAuthUrl(raw: string): string {
+    try {
+        return assertSafeEndpointUrl(raw.trim(), 'authorization_url', { allowQuery: true }).href;
+    } catch {
+        return '';
+    }
+}
+function sanitizeAuthDestination(raw: string): string {
+    try {
+        const parsed = assertSafeEndpointUrl(raw.trim(), 'authorization_destination', { allowQuery: true });
+        return `${parsed.origin}${parsed.pathname}`;
+    } catch {
+        return CHATGPT_SUBSCRIPTION_AUTHORIZATION_ENDPOINT;
+    }
+}
+function sanitizeAuthNotice(raw: string): string {
+    const stripped = redactSecrets(raw)
+        .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+        .replace(/https?:\/\/[^\s]+/g, match => sanitizeAuthDestination(match))
+        .replace(/\s+/g, ' ')
+        .trim();
+    return stripped.length > MAX_AUTH_NOTICE_CHARS ? `${stripped.slice(0, MAX_AUTH_NOTICE_CHARS - 3)}...` : stripped;
+}
 export function createAppHost(baseIo: CliIo, deps: AppHostDeps = {}, options: { noService?: boolean } = {}) {
     const supervisor = deps.supervisor ?? serveSupervisorHost;
     const config = readConfig(configPath(baseIo.env));
     const hasSelection = baseIo.vaultOverride !== null || Boolean(baseIo.env.KIZUKI_VAULT) || Boolean(config.default_vault);
     let selected = hasSelection ? resolveVault(baseIo.env, config, baseIo.vaultOverride) : join(baseIo.env.HOME ?? homedir(), 'Kizuki');
     const jobs = new Map<string, AppOperation>(), pending = new Set<Promise<void>>(), active = new Set<Connector>();
+    const closeController = new AbortController();
     let mutation = false, closed = false, initializationIncomplete = false;
     let lastModelTest: AppModelTest | null = null;
     const io = (): CliIo => ({ ...baseIo, vaultOverride: selected, out: () => { }, err: () => { }, prompt: async () => { throw new AppFailure('unavailable'); } });
@@ -518,15 +551,71 @@ export function createAppHost(baseIo: CliIo, deps: AppHostDeps = {}, options: { 
                 if (!ready()) throw new AppFailure('no_vault');
                 job.stage = 'awaiting_chatgpt';
                 const portOpts = deps.chatgpt?.portOptions;
-                await (deps.chatgpt?.login ?? loginChatGptSubscription)({
-                    env: baseIo.env,
-                    noBrowser,
-                    deviceCode,
-                    openUrl: deps.chatgpt?.openUrl ?? openChatGptBrowser,
-                    ...(portOpts?.endpoints === undefined ? {} : { endpoints: portOpts.endpoints }),
-                    ...(portOpts?.oauthTransport === undefined ? {} : { transport: portOpts.oauthTransport }),
-                    ...(portOpts?.credentialsDir === undefined ? {} : { credentialsDir: portOpts.credentialsDir }),
-                });
+                const notices: string[] = [];
+                const defaultDest = portOpts?.endpoints?.authorizationEndpoint
+                    ?? (portOpts?.endpoints?.issuer
+                        ? `${portOpts.endpoints.issuer.replace(/\/+$/, '')}/oauth/authorize`
+                        : CHATGPT_SUBSCRIPTION_AUTHORIZATION_ENDPOINT);
+                const authState: AppOperationAuth = {
+                    provider: 'ChatGPT (OpenAI)',
+                    flow: deviceCode ? 'device_code' : 'pkce_loopback',
+                    destination: sanitizeAuthDestination(defaultDest),
+                    requested_access: `ChatGPT subscription inference (${CHATGPT_SUBSCRIPTION_RETENTION_CLASS}); scopes: ${CHATGPT_SUBSCRIPTION_SCOPES.join(', ')}`,
+                    auth_url: '',
+                    browser_opened: false,
+                    user_code: null,
+                    ssh_port_forward: null,
+                    auth_notices: notices,
+                    cancellation: CHATGPT_AUTH_CANCELLATION_HINT,
+                };
+                job.auth = authState;
+                try {
+                    await (deps.chatgpt?.login ?? loginChatGptSubscription)({
+                        env: baseIo.env,
+                        noBrowser,
+                        deviceCode,
+                        signal: closeController.signal,
+                        openUrl: deps.chatgpt?.openUrl ?? openChatGptBrowser,
+                        onAuthorization: (prompt: ChatGptAuthorizationPrompt) => {
+                            authState.provider = prompt.provider;
+                            authState.flow = prompt.flow;
+                            authState.destination = sanitizeAuthDestination(prompt.destination);
+                            authState.requested_access = `ChatGPT subscription inference (${CHATGPT_SUBSCRIPTION_RETENTION_CLASS}); scopes: ${prompt.requestedAccess.join(', ')}`;
+                            authState.auth_url = sanitizeLiveAuthUrl(prompt.authorizationUrl);
+                            authState.browser_opened = prompt.browserOpened;
+                            authState.user_code = prompt.userCode;
+                            authState.ssh_port_forward = prompt.sshPortForward;
+                        },
+                        notify: (rawLine: string) => {
+                            const urlMatch = rawLine.match(/https?:\/\/[^\s]+/);
+                            if (urlMatch !== null && authState.auth_url.length === 0) {
+                                const safe = sanitizeLiveAuthUrl(urlMatch[0]);
+                                if (safe.length > 0) {
+                                    authState.auth_url = safe;
+                                    authState.destination = sanitizeAuthDestination(safe);
+                                }
+                            }
+                            const sshMatch = rawLine.match(/ssh -L \d+:127\.0\.0\.1:\d+ <host>/);
+                            if (sshMatch !== null && authState.ssh_port_forward === null) {
+                                authState.ssh_port_forward = sshMatch[0];
+                            }
+                            const codeMatch = rawLine.match(/enter code:\s*([A-Za-z0-9-]{4,64})/i);
+                            if (codeMatch !== null && authState.user_code === null) {
+                                authState.user_code = codeMatch[1]!;
+                            }
+                            const clean = sanitizeAuthNotice(rawLine);
+                            if (clean.length > 0 && notices.length < MAX_AUTH_NOTICES && !notices.includes(clean)) {
+                                notices.push(clean);
+                            }
+                        },
+                        ...(portOpts?.endpoints === undefined ? {} : { endpoints: portOpts.endpoints }),
+                        ...(portOpts?.oauthTransport === undefined ? {} : { transport: portOpts.oauthTransport }),
+                        ...(portOpts?.credentialsDir === undefined ? {} : { credentialsDir: portOpts.credentialsDir }),
+                    });
+                } finally {
+                    delete job.auth;
+                }
+                job.stage = 'saving_settings';
                 return context(async () => {
                     const current = await readModelSettings(selected, baseIo.env);
                     const baseUrl = portOpts?.endpoints?.responsesEndpoint;
@@ -960,6 +1049,7 @@ export function createAppHost(baseIo: CliIo, deps: AppHostDeps = {}, options: { 
         },
         async close() {
             closed = true;
+            closeController.abort();
             try {
                 const results = await withDeadline(
                     Promise.allSettled([...active].map(connector => closeHostConnector(connector)))

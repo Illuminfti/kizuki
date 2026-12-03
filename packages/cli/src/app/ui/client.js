@@ -624,17 +624,67 @@ function renderModelSettings() {
       sub?.signed_in && button('Sign out of ChatGPT', () => signOutChatGpt(), 'danger')),
     el('p', { class: 'model-note' }, 'Saving settings or testing the connection gives no source permission. Choose which sources this model may use in Sources.'));
 }
+function safeExternalAuthUrl(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 4096 || /[\s\x00-\x1f\x7f#]/.test(raw)) return null;
+  if (/^https:\/\/[^/@\s]+(?:\/[^\s#]*)?$/.test(raw)) return raw;
+  if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?:\/[^\s#]*)?$/.test(raw)) return raw;
+  return null;
+}
+function renderChatGptAuthGuidance(auth) {
+  if (!auth || typeof auth !== 'object') return null;
+  const box = el('div', { class: 'belief-details' });
+  const rows = [
+    ['Provider', auth.provider || 'ChatGPT (OpenAI)'],
+    ['Destination', auth.destination || 'https://auth.openai.com/oauth/authorize'],
+    ['Requested access', auth.requested_access || 'ChatGPT subscription inference (logged_and_trained)'],
+    ...(auth.user_code ? [['Device code', auth.user_code]] : []),
+  ];
+  box.append(el('dl', { class: 'grant-summary' }, ...rows.map(([label, value]) =>
+    el('div', {}, el('dt', {}, label), el('dd', {}, label === 'Device code' || label === 'Destination' ? el('code', {}, value) : value)),
+  )));
+  const notices = Array.isArray(auth.auth_notices) ? auth.auth_notices.filter(line => typeof line === 'string' && line.trim()) : [];
+  for (const line of notices) {
+    box.append(el('p', { class: 'model-note' }, line));
+  }
+  const liveUrl = safeExternalAuthUrl(auth.auth_url);
+  if (liveUrl) {
+    const urlField = el('textarea', { class: 'launch-config', readonly: '', rows: '3', 'aria-label': 'ChatGPT authorization URL', spellcheck: 'false' });
+    urlField.value = liveUrl;
+    const openLink = el('a', { class: 'button button-primary', href: liveUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Open ChatGPT sign-in');
+    const copyBtn = button('Copy sign-in URL', async () => {
+      try { await navigator.clipboard.writeText(liveUrl); if (privateViewValid) message('Sign-in URL copied. Open it in a browser to continue.'); }
+      catch { if (privateViewValid) { urlField.focus(); urlField.select(); message('Select and copy the sign-in URL from this field.'); } }
+    });
+    box.append(
+      el('p', { class: 'model-note' }, auth.browser_opened ? 'If your browser did not open automatically, use this authorization URL:' : 'Open this authorization URL in a browser to sign in with ChatGPT:'),
+      urlField,
+      el('div', { class: 'model-actions' }, openLink, copyBtn),
+    );
+  }
+  if (typeof auth.ssh_port_forward === 'string' && auth.ssh_port_forward.trim()) {
+    box.append(
+      el('p', { class: 'model-note' }, 'If signing in over SSH from another machine, forward the loopback callback port first:'),
+      el('p', {}, el('code', {}, auth.ssh_port_forward)),
+    );
+  }
+  if (typeof auth.cancellation === 'string' && auth.cancellation.trim()) {
+    box.append(el('p', { class: 'model-note' }, auth.cancellation));
+  }
+  return box;
+}
 async function signInChatGpt(modelName = 'gpt-5.4-mini') {
   const content = openDialog('Sign in with ChatGPT', 'Run Kizuki inference on your own ChatGPT subscription with an isolated Kizuki OAuth session.', 'lock');
   content.append(
     el('p', { class: 'status-note' }, 'ChatGPT subscription inference uses retention class logged_and_trained. ChatGPT subscription data terms differ from API zero-retention routing.'),
-    el('p', { class: 'dialog-description' }, 'Kizuki signs in on its own and stores tokens only in Kizuki’s private credential store, never in serve.toml or the vault. Switching providers requires a new source permission revision in Sources.'),
+    el('p', { class: 'dialog-description' }, 'Provider: ChatGPT (OpenAI) at https://auth.openai.com/oauth/authorize. Kizuki signs in on its own and stores tokens only in Kizuki’s private credential store, never in serve.toml or the vault. Switching providers requires a new source permission revision in Sources. To cancel sign-in, close the browser tab without approving or stop kizuki app.'),
   );
   const modelField = field(content, 'Subscription model', 'chatgpt-model-name', 'gpt-5.4-mini');
   modelField.value = modelName || 'gpt-5.4-mini';
+  const noBrowserCheck = el('input', { type: 'checkbox', id: 'chatgpt-no-browser' });
+  content.append(el('label', { class: 'check-row', for: 'chatgpt-no-browser' }, noBrowserCheck, 'Skip automatic browser launch (show sign-in URL and SSH instructions)'));
   content.append(el('div', { class: 'form-actions' },
     button('Cancel', closeDialog),
-    button('Continue to ChatGPT', () => launchOperation('model_chatgpt_login', { model: modelField.value.trim() || 'gpt-5.4-mini' }, 'Waiting for ChatGPT sign-in', async (_operation, present) => {
+    button('Continue to ChatGPT', () => launchOperation('model_chatgpt_login', { model: modelField.value.trim() || 'gpt-5.4-mini', ...(noBrowserCheck.checked ? { no_browser: true } : {}) }, 'Waiting for ChatGPT sign-in', async (_operation, present) => {
       await loadModel();
       if (present()) {
         for (const source of state.sources) source.model_consent = 'unavailable';
@@ -1318,9 +1368,10 @@ function renderOperation() {
   if (operation.kind === 'capture' && operation.state === 'succeeded' && state.dismissedCaptureId === (operation.id ?? 'completed-capture')) return null;
   if ((operation.kind === 'initialize' || operation.kind === 'enroll') && operation.state !== 'running') return null;
   const running = operation.state === 'running';
-  const title = operation.kind === 'correct' ? (running ? 'Applying your correction' : 'Correction result') : operation.kind === 'agent_enroll' || operation.kind === 'agent_revoke' ? (running ? 'Updating agent access' : 'Agent access result') : operation.kind === 'model_test' ? (running ? 'Testing your model connection' : operation.state === 'succeeded' ? 'Connection test completed' : 'Connection test needs attention') : operation.kind === 'run_pass' ? (running ? 'Organising your memory' : operation.state === 'succeeded' ? 'Processing run completed' : 'Processing needs attention') : running ? 'Working on your source' : operation.state === 'failed' ? 'This step needs attention' : operation.state === 'unknown' ? 'Completion is not yet confirmed' : operation.kind === 'capture' ? 'Import progress saved' : 'Completed';
-  const detail = (operation.kind === 'correct' || operation.error?.code === 'recovery_pending') && operation.result ? operation.result.message : operation.result?.agent ? `Access: ${operation.result.agent.receipt.authority}. Enrollment: ${operation.result.agent.receipt.status}.` : operation.kind === 'run_pass' && !running && !operation.error ? runSummary(operation) : operation.kind === 'model_test' && !operation.error ? 'This test uses a made-up prompt. It does not use your imported information or grant source permission.' : running ? 'Your source checkpoint keeps progress recoverable. You can continue using the app.' : operation.error ? humanError(operation.error.code) : operation.kind === 'capture' && operation.counts ? `${safeCount(operation.counts.stored)} saved this time. Check Sources for the latest history and any problems.` : 'Check Sources or Activity for the current state.';
-  return el('div', { class: 'job-status', role: 'status' }, icon(running ? 'clock' : operation.state === 'succeeded' ? 'check' : 'info'), el('div', {}, el('h3', {}, title), el('p', {}, detail), operation.kind === 'correct' && operation.result?.recovery_pending === undefined && Number.isSafeInteger(operation.result?.rewritten_pages) && el('p', {}, `${safeCount(operation.result.rewritten_pages)} memory ${operation.result.rewritten_pages === 1 ? 'page' : 'pages'} rewritten.`), operation.kind === 'correct' && operation.result?.receipt_id && el('details', { class: 'result-details' }, el('summary', {}, 'Correction receipt'), el('code', {}, operation.result.receipt_id)), operation.result?.run?.run_id && el('details', { class: 'result-details' }, el('summary', {}, 'Run receipt'), el('code', {}, operation.result.run.run_id)), operation.result?.agent && button('Agent setup details', () => showAgentResult(operation))));
+  const title = operation.kind === 'correct' ? (running ? 'Applying your correction' : 'Correction result') : operation.kind === 'agent_enroll' || operation.kind === 'agent_revoke' ? (running ? 'Updating agent access' : 'Agent access result') : operation.kind === 'model_test' ? (running ? 'Testing your model connection' : operation.state === 'succeeded' ? 'Connection test completed' : 'Connection test needs attention') : operation.kind === 'model_chatgpt_login' ? (running ? 'Waiting for ChatGPT sign-in' : operation.state === 'succeeded' ? 'Signed in with ChatGPT' : 'ChatGPT sign-in needs attention') : operation.kind === 'model_chatgpt_logout' ? (running ? 'Signing out of ChatGPT' : operation.state === 'succeeded' ? 'Signed out of ChatGPT' : 'ChatGPT sign-out needs attention') : operation.kind === 'run_pass' ? (running ? 'Organising your memory' : operation.state === 'succeeded' ? 'Processing run completed' : 'Processing needs attention') : running ? 'Working on your source' : operation.state === 'failed' ? 'This step needs attention' : operation.state === 'unknown' ? 'Completion is not yet confirmed' : operation.kind === 'capture' ? 'Import progress saved' : 'Completed';
+  const awaitingChatGpt = running && operation.kind === 'model_chatgpt_login' && operation.stage === 'awaiting_chatgpt' && operation.auth;
+  const detail = (operation.kind === 'correct' || operation.error?.code === 'recovery_pending') && operation.result ? operation.result.message : operation.result?.agent ? `Access: ${operation.result.agent.receipt.authority}. Enrollment: ${operation.result.agent.receipt.status}.` : operation.kind === 'run_pass' && !running && !operation.error ? runSummary(operation) : operation.kind === 'model_test' && !operation.error ? 'This test uses a made-up prompt. It does not use your imported information or grant source permission.' : awaitingChatGpt ? (operation.auth.flow === 'device_code' ? 'Enter the device code below in your browser to finish ChatGPT sign-in.' : !operation.auth.browser_opened ? 'Browser launch did not open automatically. Use the sign-in URL and instructions below to continue.' : 'Complete ChatGPT sign-in in your browser, or use the sign-in URL below if it did not open.') : (operation.kind === 'model_chatgpt_login' || operation.kind === 'model_chatgpt_logout') && !running && operation.result?.message ? operation.result.message : operation.kind === 'model_chatgpt_logout' && running ? 'Revoking stored subscription tokens and stopping subscription model rails.' : running ? 'Your source checkpoint keeps progress recoverable. You can continue using the app.' : operation.error ? humanError(operation.error.code) : operation.kind === 'capture' && operation.counts ? `${safeCount(operation.counts.stored)} saved this time. Check Sources for the latest history and any problems.` : 'Check Sources or Activity for the current state.';
+  return el('div', { class: 'job-status', role: 'status' }, icon(running ? 'clock' : operation.state === 'succeeded' ? 'check' : 'info'), el('div', {}, el('h3', {}, title), el('p', {}, detail), awaitingChatGpt && renderChatGptAuthGuidance(operation.auth), operation.kind === 'correct' && operation.result?.recovery_pending === undefined && Number.isSafeInteger(operation.result?.rewritten_pages) && el('p', {}, `${safeCount(operation.result.rewritten_pages)} memory ${operation.result.rewritten_pages === 1 ? 'page' : 'pages'} rewritten.`), operation.kind === 'correct' && operation.result?.receipt_id && el('details', { class: 'result-details' }, el('summary', {}, 'Correction receipt'), el('code', {}, operation.result.receipt_id)), operation.result?.run?.run_id && el('details', { class: 'result-details' }, el('summary', {}, 'Run receipt'), el('code', {}, operation.result.run.run_id)), operation.result?.agent && button('Agent setup details', () => showAgentResult(operation))));
 }
 function memtModeLabel(mode) {
   return ({ off: 'Off', local_hybrid: 'Local hybrid', gpu_configured: 'GPU configured', unavailable: 'Needs attention' })[mode] || 'Unknown';
@@ -1577,11 +1628,14 @@ function restoreEnrollment(payload, text) {
 async function launchOperation(route, payload, title, done) {
   const session = bearer, generation = privacyGeneration;
   const current = () => session === bearer && generation === privacyGeneration;
-  const content = openDialog(title, route === 'model_test' ? 'This sends one made-up prompt to your saved model. None of your imported information is included, and source permissions stay unchanged.' : route === 'run_pass' ? 'Kizuki will process permitted sources and report the resulting memory writes. A model can use only sources with matching model permission.' : route === 'enroll' && payload.provider !== 'markdown' ? 'Continue in the Google sign-in window. Kizuki will show the result here when sign-in and local enrollment finish.' : 'Kizuki will confirm the result here. Closing this panel does not cancel an operation that has already started.', 'clock');
+  const content = openDialog(title, route === 'model_test' ? 'This sends one made-up prompt to your saved model. None of your imported information is included, and source permissions stay unchanged.' : route === 'model_chatgpt_login' ? 'Complete sign-in with ChatGPT (OpenAI). If your browser does not open automatically, use the authorization URL and instructions shown below. To cancel, close the sign-in tab without approving or stop kizuki app.' : route === 'run_pass' ? 'Kizuki will process permitted sources and report the resulting memory writes. A model can use only sources with matching model permission.' : route === 'enroll' && payload.provider !== 'markdown' ? 'Continue in the Google sign-in window. Kizuki will show the result here when sign-in and local enrollment finish.' : 'Kizuki will confirm the result here. Closing this panel does not cancel an operation that has already started.', 'clock');
   const presentationGeneration = dialogGeneration;
   const canPresent = () => session === bearer && dialogGeneration === presentationGeneration;
   const progress = el('div', { class: 'opening', 'aria-busy': 'true' }, el('div', { class: 'skeleton skeleton-line' }), el('p', {}, 'Starting…'));
-  content.append(progress, el('div', { class: 'form-actions' }, button('Close panel', () => closeDialog())));
+  const authGuidance = el('div', { class: 'chatgpt-auth-guidance', 'aria-live': 'polite' });
+  let lastAuthKey = '';
+  dialogCleanup = () => { lastAuthKey = ''; authGuidance.replaceChildren(); };
+  content.append(progress, authGuidance, el('div', { class: 'form-actions' }, button('Close panel', () => closeDialog())));
   focusDialog(content);
   try {
     const { operation_id } = await api(route, payload);
@@ -1591,6 +1645,7 @@ async function launchOperation(route, payload, title, done) {
       if (!current()) return;
       state.operation = operation; updateOperationBanner();
       if (operation.state !== 'running') {
+        lastAuthKey = ''; authGuidance.replaceChildren();
         progress.setAttribute('aria-busy', 'false');
         if (route === 'initialize' && operation.error?.code === 'service_unavailable') {
           const ownsDialog = dialog.open && dialog.contains(content);
@@ -1608,12 +1663,25 @@ async function launchOperation(route, payload, title, done) {
         else { await refresh(); if (current()) message('The operation completed. The panel you opened remains unchanged.'); }
         return;
       }
-      const line = progress.querySelector('p'); if (line) line.textContent = route === 'model_test' ? 'Waiting for the model to answer the test prompt…' : route === 'run_pass' ? 'Processing. The completed run will have a receipt.' : 'In progress. Your original source stays in place.';
+      const line = progress.querySelector('p');
+      if (route === 'model_chatgpt_login' && operation.stage === 'awaiting_chatgpt' && operation.auth) {
+        if (line) line.textContent = operation.auth.flow === 'device_code' ? 'Waiting for ChatGPT device-code sign-in…' : !operation.auth.browser_opened ? 'Browser did not open automatically. Open the sign-in URL below to continue.' : 'Waiting for ChatGPT sign-in in your browser…';
+        const authKey = JSON.stringify(operation.auth);
+        if (authKey !== lastAuthKey) {
+          lastAuthKey = authKey;
+          const rendered = renderChatGptAuthGuidance(operation.auth);
+          authGuidance.replaceChildren(...(rendered ? [rendered] : []));
+        }
+      } else {
+        if (lastAuthKey !== '') { lastAuthKey = ''; authGuidance.replaceChildren(); }
+        if (line) line.textContent = route === 'model_test' ? 'Waiting for the model to answer the test prompt…' : route === 'model_chatgpt_login' ? 'Saving ChatGPT subscription model settings…' : route === 'run_pass' ? 'Processing. The completed run will have a receipt.' : 'In progress. Your original source stays in place.';
+      }
       const delay = attempt < 5 ? 150 : attempt < 15 ? 400 : 1000;
       await new Promise(resolve => setTimeout(resolve, delay));
     }
     throw new Error('This is taking longer than expected. Close this panel and refresh to check its current state.');
   } catch (error) {
+    lastAuthKey = ''; authGuidance.replaceChildren();
     if (!current() || error.code === 'stale_response') return;
     const text = error.message;
     const ownsDialog = dialog.open && dialog.contains(content);

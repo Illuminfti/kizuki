@@ -41,6 +41,7 @@ export type ChatGptErrorCode =
   | "rate_limited"
   | "usage_limit_reached"
   | "timeout"
+  | "aborted"
   | "network"
   | "redirect_refused"
   | "invalid_endpoint"
@@ -190,8 +191,16 @@ export function isLoopbackHostname(hostname: string): boolean {
   return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) >= 0 && Number(part) <= 255);
 }
 
+export interface SafeEndpointUrlOptions {
+  readonly allowQuery?: boolean;
+}
+
 /** Require https for non-loopback endpoints; allow http only on loopback for local mock tests. */
-export function assertSafeEndpointUrl(raw: string, label: string): URL {
+export function assertSafeEndpointUrl(
+  raw: string,
+  label: string,
+  options: SafeEndpointUrlOptions = {},
+): URL {
   if (!isNonEmptyString(raw) || raw.length > 2048 || HAS_WHITESPACE_OR_CONTROL.test(raw)) {
     throw new ChatGptSubscriptionError("invalid_endpoint", `${label} is not a valid URL`, false);
   }
@@ -204,7 +213,10 @@ export function assertSafeEndpointUrl(raw: string, label: string): URL {
   if (url.username.length > 0 || url.password.length > 0) {
     throw new ChatGptSubscriptionError("invalid_endpoint", `${label} must not include userinfo`, false);
   }
-  if (url.search.length > 0 || url.hash.length > 0) {
+  if (url.hash.length > 0) {
+    throw new ChatGptSubscriptionError("invalid_endpoint", `${label} must not include a fragment`, false);
+  }
+  if (!options.allowQuery && url.search.length > 0) {
     throw new ChatGptSubscriptionError("invalid_endpoint", `${label} must not include a query or fragment`, false);
   }
   if (url.protocol === "https:") return url;

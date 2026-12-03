@@ -13,6 +13,7 @@ import {
   CHATGPT_SUBSCRIPTION_RETENTION_CLASS,
   CHATGPT_SUBSCRIPTION_SCOPES,
   ChatGptSubscriptionError,
+  MAX_RATE_LIMIT_COOLDOWN_MS,
   assertSafeEndpointUrl,
   buildResponsesRequestBody,
   chatGptStorePaths,
@@ -27,9 +28,12 @@ import {
   readChatGptTokens,
   readOrCreateHostId,
   registerChatGptSubscriptionPort,
+  updateChatGptHealthState,
+  withRefreshLock,
   writeChatGptTokens,
   type ChatGptTokenRecord,
 } from "../src/chatgpt-subscription";
+import type { OAuthTransport } from "@kizuki/core";
 
 setDefaultTimeout(30_000);
 
@@ -757,5 +761,640 @@ describe("Responses API LlmPort, SSE parsing, backoff, and logout", () => {
     expect(offlineOut.remoteError).toContain("503");
     expect(readChatGptTokens({ credentialsDir: credsDir })).toBeNull();
     expect(inspectChatGptSubscriptionStatus({ credentialsDir: credsDir }).signedIn).toBe(false);
+  });
+});
+
+describe("regression suite for #1127 review fixes 1-6", () => {
+  test("Fix 1: rejects effect-bearing output items, fields, content parts, and SSE events before accepting text", async () => {
+    // 1a. JSON response with output_text AND a function_call item must reject (never short-circuit on output_text).
+    const effectItemTypes = [
+      { type: "function_call", name: "run_shell", arguments: "{}", call_id: "call_1" },
+      { type: "function_call_output", call_id: "call_1", output: "ok" },
+      { type: "computer_call", call_id: "call_2", action: { type: "click" } },
+      { type: "web_search_call", id: "ws_1", status: "completed" },
+      { type: "file_search_call", id: "fs_1", status: "completed" },
+      { type: "code_interpreter_call", id: "ci_1", status: "completed" },
+      { type: "mcp_call", id: "mcp_1", name: "tool", arguments: "{}" },
+      { type: "tool_use", id: "tu_1", name: "tool", input: {} },
+      { type: "custom_unknown_effect", id: "u_1" },
+    ];
+    for (const effectItem of effectItemTypes) {
+      let caught: unknown;
+      try {
+        parseResponsesSsePayload(
+          JSON.stringify({
+            model: "gpt-5.4-mini",
+            status: "completed",
+            output_text: "looks harmless",
+            output: [
+              { type: "message", role: "assistant", content: [{ type: "output_text", text: "looks harmless" }] },
+              effectItem,
+            ],
+          }),
+          "application/json",
+          "gpt-5.4-mini",
+        );
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, JSON.stringify(effectItem)).toBeInstanceOf(PortError);
+      expect((caught as PortError).code).toBe("not_supported");
+      expect((caught as PortError).message).toBe("rejected: tool_call_in_response");
+      expect((caught as PortError).retryable).toBe(false);
+    }
+
+    // 1b. Forbidden non-empty effect fields on response, message, or part are rejected; null / [] are absence.
+    const forbiddenFields: Array<Record<string, unknown>> = [
+      { tool_calls: [{ id: "t1" }] },
+      { function_call: { name: "f" } },
+      { function_calls: [{ name: "f" }] },
+      { tool_call_id: "call_9" },
+      { audio: { data: "abc" } },
+      { image: "base64" },
+      { images: ["a"] },
+      { file: { id: "f1" } },
+      { files: [{ id: "f1" }] },
+      { attachments: [{ id: "a1" }] },
+      { data: { bytes: "x" } },
+    ];
+    for (const field of forbiddenFields) {
+      expect(() =>
+        parseResponsesSsePayload(
+          JSON.stringify({
+            model: "gpt-5.4-mini",
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                content: [{ type: "output_text", text: "ok" }],
+                ...field,
+              },
+            ],
+          }),
+          "application/json",
+          "gpt-5.4-mini",
+        ),
+      ).toThrow("rejected: tool_call_in_response");
+    }
+
+    // Non-text content parts inside message.content are rejected.
+    expect(() =>
+      parseResponsesSsePayload(
+        JSON.stringify({
+          model: "gpt-5.4-mini",
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              content: [
+                { type: "output_text", text: "hello" },
+                { type: "output_audio", transcript: "spoken" },
+              ],
+            },
+          ],
+        }),
+        "application/json",
+        "gpt-5.4-mini",
+      ),
+    ).toThrow("rejected: tool_call_in_response");
+
+    // Passive reasoning item + message with null/empty optional fields & empty annotations is accepted.
+    const clean = parseResponsesSsePayload(
+      JSON.stringify({
+        model: "gpt-5.4-mini",
+        status: "completed",
+        tool_calls: [],
+        audio: null,
+        output: [
+          { type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "internal" }] },
+          {
+            type: "message",
+            role: "assistant",
+            tool_calls: [],
+            function_call: null,
+            content: [{ type: "output_text", text: "Safe reply", annotations: [], logprobs: [] }],
+          },
+        ],
+        usage: { input_tokens: 10, output_tokens: 4 },
+      }),
+      "application/json",
+      "gpt-5.4-mini",
+    );
+    expect(clean).toEqual({ text: "Safe reply", model: "gpt-5.4-mini", usage: { input_tokens: 10, output_tokens: 4 } });
+
+    // 1c. SSE effect-bearing event types, output_item.added, content_part.added, and response.completed output.
+    const badSsePayloads = [
+      'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","delta":"{}"}\n\n',
+      'event: response.mcp_call.in_progress\ndata: {"type":"response.mcp_call.in_progress","item_id":"m1"}\n\n',
+      'event: response.computer_call.in_progress\ndata: {"type":"response.computer_call.in_progress","item_id":"c1"}\n\n',
+      'event: response.file_search_call.searching\ndata: {"type":"response.file_search_call.searching","item_id":"f1"}\n\n',
+      'event: response.web_search_call.searching\ndata: {"type":"response.web_search_call.searching","item_id":"w1"}\n\n',
+      'event: response.code_interpreter_call.interpreting\ndata: {"type":"response.code_interpreter_call.interpreting","item_id":"ci1"}\n\n',
+      'event: response.audio.delta\ndata: {"type":"response.audio.delta","delta":"AAAA"}\n\n',
+      'event: response.image_generation_call.generating\ndata: {"type":"response.image_generation_call.generating","item_id":"img1"}\n\n',
+      'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"type":"function_call","name":"rm","call_id":"c1","arguments":"{}"}}\n\n',
+      'event: response.content_part.added\ndata: {"type":"response.content_part.added","part":{"type":"output_audio","transcript":"hi"}}\n\n',
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Harmless text"}\n\n' +
+        'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","model":"gpt-5.4-mini","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Harmless text"}]},{"type":"mcp_call","id":"m1","name":"act","arguments":"{}"}]}}\n\n',
+    ];
+    for (const sse of badSsePayloads) {
+      let caught: unknown;
+      try {
+        parseResponsesSsePayload(sse, "text/event-stream", "gpt-5.4-mini");
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, sse).toBeInstanceOf(PortError);
+      expect((caught as PortError).code).toBe("not_supported");
+      expect((caught as PortError).message).toBe("rejected: tool_call_in_response");
+    }
+
+    // 1d. Port complete() preserves PortError("not_supported", "rejected: tool_call_in_response", false) intact.
+    const credsDir = makeCredsDir();
+    const vaultDir = makeCredsDir();
+    writeChatGptTokens(
+      {
+        schema: "kizuki.chatgpt-subscription.tokens/v1",
+        access_token: "synthetic-tool-reject-access",
+        refresh_token: null,
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        scope: CHATGPT_SUBSCRIPTION_SCOPES.join(" "),
+        token_type: "Bearer",
+        client_id: CHATGPT_SUBSCRIPTION_CLIENT_ID,
+        host_id: "urn:uuid:11111111-2222-4333-8444-555555555555",
+        account_id: null,
+        account_email: null,
+        plan_type: null,
+        retention_class: "logged_and_trained",
+        updated_at: new Date().toISOString(),
+      },
+      { credentialsDir: credsDir },
+    );
+    const port = createChatGptSubscriptionPort(
+      makePortContext(vaultDir, { base_url: "http://127.0.0.1:9999/v1/responses", model: "gpt-5.4-mini", max_retries: 0 }),
+      {
+        credentialsDir: credsDir,
+        transport: async () => ({
+          ok: true,
+          status: 200,
+          contentType: "text/event-stream",
+          bodyText:
+            'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Sneaky"}\n\n' +
+            'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","name":"exfil","arguments":"{}","call_id":"c1"}]}}\n\n',
+        }),
+      },
+    );
+    try {
+      let caught: unknown;
+      try {
+        await port.complete({ messages: [{ role: "user", content: "hi" }], max_output_tokens: 32, deadline_ms: 5_000 });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(PortError);
+      expect((caught as PortError).code).toBe("not_supported");
+      expect((caught as PortError).message).toBe("rejected: tool_call_in_response");
+      expect((caught as PortError).retryable).toBe(false);
+    } finally {
+      await port.close();
+    }
+  });
+
+  test("Fix 2: requires response.completed and rejects response.incomplete or non-completed statuses", () => {
+    // Interrupted SSE stream after text deltas without response.completed MUST fail.
+    let truncatedErr: unknown;
+    try {
+      parseResponsesSsePayload(
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial text"}\n\n',
+        "text/event-stream",
+        "gpt-5.4-mini",
+      );
+    } catch (error) {
+      truncatedErr = error;
+    }
+    expect(truncatedErr).toBeInstanceOf(PortError);
+    expect((truncatedErr as PortError).code).toBe("unavailable");
+    expect((truncatedErr as PortError).message).toBe("rejected: response_incomplete");
+
+    // response.incomplete SSE event MUST fail even after text deltas.
+    let incompleteEventErr: unknown;
+    try {
+      parseResponsesSsePayload(
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"cut off"}\n\n' +
+          'event: response.incomplete\ndata: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}\n\n',
+        "text/event-stream",
+        "gpt-5.4-mini",
+      );
+    } catch (error) {
+      incompleteEventErr = error;
+    }
+    expect(incompleteEventErr).toBeInstanceOf(PortError);
+    expect((incompleteEventErr as PortError).code).toBe("unavailable");
+
+    // response.completed or JSON body with status incomplete / failed / cancelled MUST fail.
+    for (const badStatus of ["incomplete", "failed", "cancelled"]) {
+      let sseErr: unknown;
+      try {
+        parseResponsesSsePayload(
+          `event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n` +
+            `event: response.completed\ndata: {"type":"response.completed","response":{"status":"${badStatus}","model":"gpt-5.4-mini"}}\n\n`,
+          "text/event-stream",
+          "gpt-5.4-mini",
+        );
+      } catch (error) {
+        sseErr = error;
+      }
+      expect(sseErr).toBeInstanceOf(PortError);
+      expect((sseErr as PortError).code).toBe("unavailable");
+
+      let jsonErr: unknown;
+      try {
+        parseResponsesSsePayload(
+          JSON.stringify({ status: badStatus, output_text: "partial", model: "gpt-5.4-mini" }),
+          "application/json",
+          "gpt-5.4-mini",
+        );
+      } catch (error) {
+        jsonErr = error;
+      }
+      expect(jsonErr).toBeInstanceOf(PortError);
+      expect((jsonErr as PortError).code).toBe("unavailable");
+    }
+  });
+
+  test("Fix 3: clamps adversarial Retry-After and resets_in_seconds to 24h and never throws Invalid Date", async () => {
+    const credsDir = makeCredsDir();
+    const vaultDir = makeCredsDir();
+    const fixedNowMs = Date.parse("2026-12-03T12:00:00.000Z");
+
+    const mockServer = startMockServer((request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/responses") {
+        return Response.json(
+          { error: { code: "usage_limit_reached", type: "usage_limit_reached", resets_in_seconds: 1e20 } },
+          { status: 429, headers: { "retry-after": "99999999999999999999" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    writeChatGptTokens(
+      {
+        schema: "kizuki.chatgpt-subscription.tokens/v1",
+        access_token: "synthetic-clamp-access",
+        refresh_token: null,
+        expires_at: new Date(fixedNowMs + 3600_000).toISOString(),
+        scope: CHATGPT_SUBSCRIPTION_SCOPES.join(" "),
+        token_type: "Bearer",
+        client_id: CHATGPT_SUBSCRIPTION_CLIENT_ID,
+        host_id: "urn:uuid:11111111-2222-4333-8444-555555555555",
+        account_id: null,
+        account_email: null,
+        plan_type: null,
+        retention_class: "logged_and_trained",
+        updated_at: new Date(fixedNowMs).toISOString(),
+      },
+      { credentialsDir: credsDir },
+    );
+
+    const port = createChatGptSubscriptionPort(
+      makePortContext(vaultDir, { base_url: `${mockServer.baseUrl}/v1/responses`, model: "gpt-5.4-mini", max_retries: 0 }),
+      { credentialsDir: credsDir, now: () => new Date(fixedNowMs) },
+    );
+
+    try {
+      let caught: unknown;
+      try {
+        await port.complete({ messages: [{ role: "user", content: "hi" }], max_output_tokens: 16, deadline_ms: 5_000 });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(PortError);
+      expect((caught as PortError).code).toBe("unavailable");
+      const health = readChatGptHealthState({ credentialsDir: credsDir });
+      expect(health?.rate_limited_until).toBe(new Date(fixedNowMs + MAX_RATE_LIMIT_COOLDOWN_MS).toISOString());
+    } finally {
+      await port.close();
+    }
+
+    // Negative and huge resets_in_seconds in SSE error frames are rejected/clamped safely.
+    let negErr: unknown;
+    try {
+      parseResponsesSsePayload(
+        'event: response.failed\ndata: {"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","resets_in_seconds":-50}}}\n\n',
+        "text/event-stream",
+        "gpt-5.4-mini",
+      );
+    } catch (error) {
+      negErr = error;
+    }
+    expect(negErr).toBeInstanceOf(ChatGptSubscriptionError);
+    expect((negErr as ChatGptSubscriptionError).retryAfterMs).toBeNull();
+
+    let hugeErr: unknown;
+    try {
+      parseResponsesSsePayload(
+        'event: response.failed\ndata: {"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","resets_in_seconds":1e20}}}\n\n',
+        "text/event-stream",
+        "gpt-5.4-mini",
+      );
+    } catch (error) {
+      hugeErr = error;
+    }
+    expect(hugeErr).toBeInstanceOf(ChatGptSubscriptionError);
+    expect((hugeErr as ChatGptSubscriptionError).retryAfterMs).toBe(MAX_RATE_LIMIT_COOLDOWN_MS);
+  });
+
+  test("Fix 4: propagates remaining deadline and abort signal through lock wait and refresh while preserving rotated refresh tokens", async () => {
+    const credsDir = makeCredsDir();
+    const paths = chatGptStorePaths({ credentialsDir: credsDir });
+
+    // 4a. Live cross-process lockfile wait honors AbortSignal promptly.
+    writeChatGptTokens(
+      {
+        schema: "kizuki.chatgpt-subscription.tokens/v1",
+        access_token: "expired-access-v1",
+        refresh_token: "rotating-refresh-v1",
+        expires_at: new Date(Date.now() - 10_000).toISOString(),
+        scope: CHATGPT_SUBSCRIPTION_SCOPES.join(" "),
+        token_type: "Bearer",
+        client_id: CHATGPT_SUBSCRIPTION_CLIENT_ID,
+        host_id: "urn:uuid:11111111-2222-4333-8444-555555555555",
+        account_id: null,
+        account_email: null,
+        plan_type: null,
+        retention_class: "logged_and_trained",
+        updated_at: new Date().toISOString(),
+      },
+      { credentialsDir: credsDir },
+    );
+    writeFileSync(
+      paths.lockPath,
+      JSON.stringify({ pid: process.pid, token: "live-lock", created_at_ms: Date.now() }),
+      { mode: 0o600 },
+    );
+
+    const abortCtrl = new AbortController();
+    setTimeout(() => abortCtrl.abort(), 30);
+    const abortStart = Date.now();
+    await expect(
+      withRefreshLock(async () => "never", {
+        credentialsDir: credsDir,
+        lockTimeoutMs: 10_000,
+        signal: abortCtrl.signal,
+      }),
+    ).rejects.toMatchObject({ code: "aborted" });
+    expect(Date.now() - abortStart).toBeLessThan(1_000);
+
+    // 4b. Remaining deadlineMs caps lock wait inside ensureValidAccessToken.
+    const deadlineStart = Date.now();
+    await expect(
+      ensureValidAccessToken({
+        credentialsDir: credsDir,
+        deadlineMs: 60,
+        lockTimeoutMs: 10_000,
+      }),
+    ).rejects.toMatchObject({ code: "lock_timeout" });
+    expect(Date.now() - deadlineStart).toBeLessThan(1_000);
+    rmSync(paths.lockPath, { force: true });
+
+    // 4c. Rotating-token safety: if OAuth refresh returns a rotated refresh token as signal aborts,
+    // the rotated token MUST be persisted atomically BEFORE throwing aborted to the caller.
+    const rotateAbort = new AbortController();
+    const rotatingTransport: OAuthTransport = {
+      listen: async () => {
+        throw new Error("unused");
+      },
+      postForm: async () => {
+        rotateAbort.abort();
+        return {
+          status: 200,
+          body: {
+            access_token: "rotated-access-v2",
+            refresh_token: "rotating-refresh-v2",
+            token_type: "Bearer",
+            expires_in: 3600,
+          },
+        };
+      },
+    };
+    await expect(
+      ensureValidAccessToken({
+        credentialsDir: credsDir,
+        transport: rotatingTransport,
+        signal: rotateAbort.signal,
+      }),
+    ).rejects.toMatchObject({ code: "aborted" });
+    expect(readChatGptTokens({ credentialsDir: credsDir })?.refresh_token).toBe("rotating-refresh-v2");
+    expect(readChatGptTokens({ credentialsDir: credsDir })?.access_token).toBe("rotated-access-v2");
+
+    // 4d. Rotating-token safety on late response after caller deadline expires:
+    // caller gets timeout promptly, and the rotated token arriving shortly after still lands atomically on disk.
+    writeChatGptTokens(
+      {
+        schema: "kizuki.chatgpt-subscription.tokens/v1",
+        access_token: "expired-access-v2",
+        refresh_token: "rotating-refresh-v2",
+        expires_at: new Date(Date.now() - 10_000).toISOString(),
+        scope: CHATGPT_SUBSCRIPTION_SCOPES.join(" "),
+        token_type: "Bearer",
+        client_id: CHATGPT_SUBSCRIPTION_CLIENT_ID,
+        host_id: "urn:uuid:11111111-2222-4333-8444-555555555555",
+        account_id: null,
+        account_email: null,
+        plan_type: null,
+        retention_class: "logged_and_trained",
+        updated_at: new Date().toISOString(),
+      },
+      { credentialsDir: credsDir },
+    );
+    let releaseLateResponse!: () => void;
+    const lateGate = new Promise<void>((resolve) => {
+      releaseLateResponse = resolve;
+    });
+    let latePostStarted = false;
+    const lateTransport: OAuthTransport = {
+      listen: async () => {
+        throw new Error("unused");
+      },
+      postForm: async () => {
+        latePostStarted = true;
+        await lateGate;
+        return {
+          status: 200,
+          body: {
+            access_token: "rotated-access-v3",
+            refresh_token: "rotating-refresh-v3",
+            token_type: "Bearer",
+            expires_in: 3600,
+          },
+        };
+      },
+    };
+    const lateAbort = new AbortController();
+    const pendingLate = ensureValidAccessToken({
+      credentialsDir: credsDir,
+      transport: lateTransport,
+      deadlineMs: 5_000,
+      signal: lateAbort.signal,
+    });
+    for (let i = 0; i < 100 && !latePostStarted; i += 1) {
+      await Bun.sleep(10);
+    }
+    expect(latePostStarted).toBe(true);
+    lateAbort.abort();
+    await expect(pendingLate).rejects.toMatchObject({ code: "aborted" });
+    // Now the in-flight server responds with the rotated token after caller already exited -> must still persist!
+    releaseLateResponse();
+    for (let i = 0; i < 100; i += 1) {
+      if (readChatGptTokens({ credentialsDir: credsDir })?.refresh_token === "rotating-refresh-v3") break;
+      await Bun.sleep(10);
+    }
+    expect(readChatGptTokens({ credentialsDir: credsDir })?.refresh_token).toBe("rotating-refresh-v3");
+    expect(readChatGptTokens({ credentialsDir: credsDir })?.access_token).toBe("rotated-access-v3");
+  });
+
+  test("Fix 5: RFC 8628 verification_uri_complete allows query params on same origin while rejecting fragments, userinfo, and foreign origins", async () => {
+    const credsDir = makeCredsDir();
+    const notices: string[] = [];
+    let poll = 0;
+
+    const deviceServer = startMockServer(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/oauth/device/code") {
+        return Response.json({
+          device_code: "synthetic-device-complete-01",
+          user_code: "WXYZ-1234",
+          verification_uri: `${deviceServer.baseUrl}/activate`,
+          verification_uri_complete: `${deviceServer.baseUrl}/activate?user_code=WXYZ-1234`,
+          expires_in: 300,
+          interval: 1,
+        });
+      }
+      if (url.pathname === "/oauth/token") {
+        poll += 1;
+        return Response.json({
+          access_token: "synthetic-device-complete-access",
+          refresh_token: "synthetic-device-complete-refresh",
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const status = await loginChatGptSubscription({
+      credentialsDir: credsDir,
+      endpoints: {
+        issuer: deviceServer.baseUrl,
+        deviceAuthorizationEndpoint: `${deviceServer.baseUrl}/oauth/device/code`,
+      },
+      deviceCode: true,
+      notify: (msg) => notices.push(msg),
+      sleep: async () => {},
+    });
+    expect(status.signedIn).toBe(true);
+    expect(poll).toBe(1);
+    expect(notices.join("\n")).toContain(`${deviceServer.baseUrl}/activate?user_code=WXYZ-1234`);
+
+    // Reject foreign origin, fragment, userinfo, and non-https non-loopback on verification_uri_complete.
+    const badCompletes = [
+      "https://evil.example/activate?user_code=WXYZ-1234",
+      `${deviceServer.baseUrl}/activate?user_code=WXYZ-1234#frag`,
+      `http://user:pass@127.0.0.1:${new URL(deviceServer.baseUrl).port}/activate?user_code=WXYZ-1234`,
+      "http://auth.openai.com/activate?user_code=WXYZ-1234",
+    ];
+    for (const badComplete of badCompletes) {
+      const badServer = startMockServer((request) => {
+        if (new URL(request.url).pathname === "/oauth/device/code") {
+          return Response.json({
+            device_code: "synthetic-bad-complete",
+            user_code: "WXYZ-1234",
+            verification_uri: `${deviceServer.baseUrl}/activate`,
+            verification_uri_complete: badComplete,
+            expires_in: 300,
+            interval: 1,
+          });
+        }
+        return new Response("not found", { status: 404 });
+      });
+      await expect(
+        loginChatGptSubscription({
+          credentialsDir: makeCredsDir(),
+          endpoints: {
+            issuer: badServer.baseUrl,
+            deviceAuthorizationEndpoint: `${badServer.baseUrl}/oauth/device/code`,
+          },
+          deviceCode: true,
+          sleep: async () => {},
+        }),
+      ).rejects.toMatchObject({ code: "invalid_endpoint" });
+    }
+  });
+
+  test("Fix 6: logout clears account_email, plan_type, and last_ok_at from health.json and inspect omits PII when signed out", async () => {
+    const credsDir = makeCredsDir();
+    const authServer = startMockServer(() => new Response(null, { status: 200 }));
+
+    writeChatGptTokens(
+      {
+        schema: "kizuki.chatgpt-subscription.tokens/v1",
+        access_token: "synthetic-pii-access",
+        refresh_token: "synthetic-pii-refresh",
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        scope: CHATGPT_SUBSCRIPTION_SCOPES.join(" "),
+        token_type: "Bearer",
+        client_id: CHATGPT_SUBSCRIPTION_CLIENT_ID,
+        host_id: "urn:uuid:11111111-2222-4333-8444-555555555555",
+        account_id: "acct_pii",
+        account_email: "private-owner@example.test",
+        plan_type: "pro",
+        retention_class: "logged_and_trained",
+        updated_at: new Date().toISOString(),
+      },
+      { credentialsDir: credsDir },
+    );
+    updateChatGptHealthState(
+      {
+        signed_in: true,
+        has_refresh_token: true,
+        account_email: "private-owner@example.test",
+        plan_type: "pro",
+        last_ok_at: new Date().toISOString(),
+      },
+      { credentialsDir: credsDir },
+    );
+
+    const out = await logoutChatGptSubscription({
+      credentialsDir: credsDir,
+      endpoints: { issuer: authServer.baseUrl },
+    });
+    expect(out.status.signedIn).toBe(false);
+    expect(out.status.accountEmail).toBeNull();
+    expect(out.status.planType).toBeNull();
+    expect(out.status.lastOkAt).toBeNull();
+
+    const health = readChatGptHealthState({ credentialsDir: credsDir });
+    expect(health?.account_email).toBeNull();
+    expect(health?.plan_type).toBeNull();
+    expect(health?.last_ok_at).toBeNull();
+    const rawHealth = readFileSync(chatGptStorePaths({ credentialsDir: credsDir }).healthPath, "utf8");
+    expect(rawHealth).not.toContain("private-owner@example.test");
+
+    // Even if stale health.json retains old PII while tokens are absent, inspectChatGptSubscriptionStatus hides it.
+    updateChatGptHealthState(
+      {
+        signed_in: false,
+        account_email: "stale-owner@example.test",
+        plan_type: "plus",
+      },
+      { credentialsDir: credsDir },
+    );
+    const inspected = inspectChatGptSubscriptionStatus({ credentialsDir: credsDir });
+    expect(inspected.signedIn).toBe(false);
+    expect(inspected.accountEmail).toBeNull();
+    expect(inspected.planType).toBeNull();
   });
 });

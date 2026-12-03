@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createContext, runInContext } from "node:vm";
 import {
+  PortError,
   budgetDay,
   inspectSourceGrant,
   readDailyBudget,
@@ -23,7 +25,7 @@ import { runConnectConsent } from "../src/commands/connect-consent";
 import { doctorCommand } from "../src/commands/doctor";
 import type { CliIo } from "../src/commands/index";
 import { createModelCommand } from "../src/commands/model";
-import { createServeRuntime } from "../src/serve-runtime-llm";
+import { createServeRuntime, inspectModelBinding } from "../src/serve-runtime-llm";
 import { createHelpers } from "./helpers";
 import { modelWireJson } from "./world-model-completion";
 
@@ -573,6 +575,285 @@ describe("CLI, runtime, source consent, doctor, and Local App integration for Ch
       const content = readFileSync(file, "utf8");
       expect(content).not.toContain(".codex");
       expect(content).not.toContain("CODEX_HOME");
+    }
+  });
+
+  test("Fix 7: invalid chatgpt-subscription serve.toml propagates PortError(config_invalid) unmasked to inspectModelBinding, createServeRuntime, and doctor", async () => {
+    const setup = helpers.tempVault();
+    const credsDir = helpers.tempDir("kizuki-cli-chatgpt-invalid-");
+    const env = { ...setup.env, KIZUKI_CREDENTIALS_DIR: credsDir };
+    writeFileSync(
+      join(setup.vault, ".kizuki", "serve.toml"),
+      `[ports.llm]\nid = "${CHATGPT_SUBSCRIPTION_PROVIDER_ID}"\nmodel = "gpt-5.4-mini"\nretention = "zero_retention"\n`,
+      { mode: 0o600 },
+    );
+
+    // inspectModelBinding surfaces PortError("config_invalid") directly instead of masking as AppModelSettingsError.
+    let inspectErr: unknown;
+    try {
+      await inspectModelBinding(setup.vault, env);
+    } catch (error) {
+      inspectErr = error;
+    }
+    expect(inspectErr).toBeInstanceOf(PortError);
+    expect((inspectErr as PortError).code).toBe("config_invalid");
+    expect((inspectErr as PortError).message).toContain("logged_and_trained");
+
+    // createServeRuntime surfaces PortError("config_invalid") directly instead of "configuration snapshot unavailable".
+    const db = openLedger(join(setup.vault, ".kizuki", "kizuki.db"));
+    try {
+      const { ConnectionStateStore } = await import("@kizuki/core");
+      let bindErr: unknown;
+      try {
+        await createServeRuntime({
+          db,
+          vaultPath: setup.vault,
+          store: new ConnectionStateStore(join(setup.vault, ".kizuki")),
+          env,
+          err: () => {},
+        });
+      } catch (error) {
+        bindErr = error;
+      }
+      expect(bindErr).toBeInstanceOf(PortError);
+      expect((bindErr as PortError).code).toBe("config_invalid");
+      expect((bindErr as PortError).message).toContain("logged_and_trained");
+    } finally {
+      db.close();
+    }
+
+    // doctor reports the exact model_config_error cleanly instead of a custody failure.
+    const doctorIo = makeIo(env, setup.vault);
+    await doctorCommand.run(doctorIo.io, ["--json"]);
+    const doc = JSON.parse(doctorIo.stdout.join("\n"));
+    expect(doc.data.model_config_error).toContain("logged_and_trained");
+    expect(JSON.stringify(doc.data.problems)).not.toContain("model configuration inspection unavailable");
+  });
+
+  test("Fix 8: App model_chatgpt_login surfaces live auth URL, SSH/device fallback instructions, and cancellation while awaiting sign-in, then clears ephemeral auth", async () => {
+    const setup = helpers.tempVault();
+    const credsDir = helpers.tempDir("kizuki-app-chatgpt-auth-ui-");
+    const env = { ...setup.env, KIZUKI_CREDENTIALS_DIR: credsDir };
+
+    const mockServer = startMockServer(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/oauth/token") {
+        return Response.json({
+          access_token: "synthetic-app-auth-ui-access",
+          refresh_token: "synthetic-app-auth-ui-refresh",
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }
+      if (url.pathname === "/oauth/device/code") {
+        return Response.json({
+          device_code: "synthetic-app-device-code",
+          user_code: "QWER-9876",
+          verification_uri: `${mockServer.baseUrl}/activate`,
+          verification_uri_complete: `${mockServer.baseUrl}/activate?user_code=QWER-9876`,
+          expires_in: 300,
+          interval: 1,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const host = createAppHost(
+      {
+        env,
+        vaultOverride: setup.vault,
+        stdinIsTTY: false,
+        stdoutIsTTY: false,
+        stderrIsTTY: false,
+        out() {},
+        err() {},
+        prompt: async () => "",
+      },
+      {
+        chatgpt: {
+          openUrl: async () => {
+            throw new Error("no desktop browser available");
+          },
+          portOptions: {
+            credentialsDir: credsDir,
+            endpoints: {
+              issuer: mockServer.baseUrl,
+              responsesEndpoint: `${mockServer.baseUrl}/v1/responses`,
+            },
+          },
+        },
+      },
+    );
+
+    const call = async (route: string, body: unknown = {}) => {
+      const res = await host.handle(
+        new Request(`http://127.0.0.1/app/v1/${route}`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+      );
+      return (await res.json()) as any;
+    };
+
+    try {
+      // Trigger login where browser launch fails -> job stays running with full fallback auth guidance!
+      const started = await call("model_chatgpt_login", { model: "gpt-5.4-mini" });
+      expect(started.ok).toBe(true);
+      const opId = started.data.operation_id as string;
+
+      let runningJob: any = null;
+      for (let i = 0; i < 100; i += 1) {
+        const current = (await call("operation", { id: opId })).data;
+        if (current.state === "running" && current.stage === "awaiting_chatgpt" && current.auth?.auth_url) {
+          runningJob = current;
+          break;
+        }
+        await Bun.sleep(10);
+      }
+      expect(runningJob).not.toBeNull();
+      expect(runningJob.auth.provider).toBe("ChatGPT (OpenAI)");
+      expect(runningJob.auth.flow).toBe("pkce_loopback");
+      expect(runningJob.auth.browser_opened).toBe(false);
+      expect(runningJob.auth.destination).toBe(`${mockServer.baseUrl}/oauth/authorize`);
+      expect(runningJob.auth.requested_access).toContain("logged_and_trained");
+      expect(runningJob.auth.auth_url).toStartWith(`${mockServer.baseUrl}/oauth/authorize?`);
+      expect(runningJob.auth.ssh_port_forward).toMatch(/^ssh -L \d+:127\.0\.0\.1:\d+ <host>$/);
+      expect(runningJob.auth.auth_notices.join("\n")).toContain("No desktop browser could be opened");
+      expect(runningJob.auth.cancellation).toContain("cancel");
+      // Never exposes code_verifier, access_token, refresh_token, or separate state field.
+      expect(runningJob.auth.state).toBeUndefined();
+      expect(runningJob.auth.code_verifier).toBeUndefined();
+      expect(JSON.stringify(runningJob)).not.toContain("code_verifier");
+      expect(JSON.stringify(runningJob)).not.toContain("synthetic-app-auth-ui-access");
+
+      // Verify shipped client.js renders provider, destination, live auth_url, SSH forward, and cancellation!
+      const clientSource = readFileSync(join(import.meta.dir, "../src/app/ui/client.js"), "utf8");
+      class MiniEl {
+        children: MiniEl[] = [];
+        attributes: Record<string, string> = {};
+        listeners: Record<string, ((e: any) => unknown)[]> = {};
+        ownText = "";
+        className = "";
+        value = "";
+        open = false;
+        hidden = false;
+        disabled = false;
+        constructor(public tag = "div") {}
+        get tagName() { return this.tag.toUpperCase(); }
+        set textContent(t: string) { this.ownText = t; this.children = []; }
+        get textContent(): string { return this.ownText + this.children.map((c) => c.textContent).join(""); }
+        append(...nodes: MiniEl[]) { this.children.push(...nodes); }
+        prepend(node: MiniEl) { this.children.unshift(node); }
+        replaceChildren(...nodes: MiniEl[]) { this.children = []; this.ownText = ""; this.append(...nodes); }
+        setAttribute(k: string, v: string) { this.attributes[k] = v; if (k === "class") this.className = v; if (k === "value") this.value = v; }
+        getAttribute(k: string) { return this.attributes[k] ?? null; }
+        addEventListener(n: string, fn: (e: any) => unknown) { (this.listeners[n] ??= []).push(fn); }
+        contains(node: MiniEl): boolean { return this === node || this.children.some((c) => c.contains(node)); }
+        querySelector(sel: string): MiniEl | null {
+          return this.children.find((c) => sel.startsWith(".") ? c.className.split(" ").includes(sel.slice(1)) : sel.startsWith("#") ? c.attributes.id === sel.slice(1) : c.tag === sel) ??
+            this.children.map((c) => c.querySelector(sel)).find(Boolean) ?? null;
+        }
+        showModal() { this.open = true; }
+        close() { this.open = false; }
+        focus() {}
+        select() {}
+        scrollIntoView() {}
+      }
+      const ids = new Map(["main", "dialog", "notification", "navigation", "view-label", "refresh"].map((id) => [id, new MiniEl()]));
+      const doc = new MiniEl() as MiniEl & Record<string, unknown>;
+      doc.getElementById = (id: string) => ids.get(id) ?? ids.get("main")!.querySelector(`#${id}`) ?? ids.get("dialog")!.querySelector(`#${id}`);
+      doc.createElement = (tag: string) => new MiniEl(tag);
+      doc.createTextNode = (text: string) => { const n = new MiniEl("text"); n.textContent = text; return n; };
+      doc.createElementNS = (_ns: string, tag: string) => new MiniEl(tag);
+      const wordmark = new MiniEl(); wordmark.className = "wordmark"; doc.append(wordmark);
+      const vmCtx = createContext({
+        document: doc,
+        window: new MiniEl(),
+        Node: MiniEl,
+        URLSearchParams,
+        AbortController,
+        TextEncoder,
+        crypto,
+        Intl,
+        console,
+        navigator: { clipboard: { async writeText() {} } },
+        location: { hash: "", pathname: "/", search: "" },
+        history: { replaceState() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        setTimeout: () => 1,
+        clearTimeout() {},
+        setInterval() {},
+      });
+      runInContext(clientSource, vmCtx);
+      const bannerNode = runInContext(
+        `bearer='synthetic'; state.operation=${JSON.stringify(runningJob)}; renderOperation();`,
+        vmCtx,
+      ) as MiniEl;
+      const collectAll = (node: MiniEl): MiniEl[] => [node, ...node.children.flatMap(collectAll)];
+      const nodes = collectAll(bannerNode);
+      expect(bannerNode.textContent).toContain("Waiting for ChatGPT sign-in");
+      expect(bannerNode.textContent).toContain("ChatGPT (OpenAI)");
+      expect(bannerNode.textContent).toContain(runningJob.auth.destination);
+      expect(bannerNode.textContent).toContain(runningJob.auth.ssh_port_forward);
+      expect(bannerNode.textContent).toContain(runningJob.auth.cancellation);
+      const urlTextarea = nodes.find((n) => n.tag === "textarea");
+      expect(urlTextarea?.value).toBe(runningJob.auth.auth_url);
+      const linkNode = nodes.find((n) => n.tag === "a");
+      expect(linkNode?.getAttribute("href")).toBe(runningJob.auth.auth_url);
+
+      // Complete sign-in using the surfaced auth_url -> succeeds and clears ephemeral auth from job!
+      const authUrl = new URL(runningJob.auth.auth_url);
+      const redirect = new URL(authUrl.searchParams.get("redirect_uri")!);
+      redirect.searchParams.set("code", "synthetic-surfaced-auth-code");
+      redirect.searchParams.set("state", authUrl.searchParams.get("state")!);
+      expect((await hitCallback(redirect.href)).status).toBe(200);
+
+      let finishedJob: any = null;
+      for (let i = 0; i < 200; i += 1) {
+        const current = (await call("operation", { id: opId })).data;
+        if (current.state !== "running") {
+          finishedJob = current;
+          break;
+        }
+        await Bun.sleep(10);
+      }
+      expect(finishedJob?.state).toBe("succeeded");
+      expect(finishedJob.auth).toBeUndefined();
+      expect(JSON.stringify(finishedJob)).not.toContain("synthetic-app-auth-ui-access");
+      expect(JSON.stringify(finishedJob)).not.toContain("synthetic-app-auth-ui-refresh");
+
+      // Also verify explicit no_browser: true skips browser launch and surfaces exact auth URL + SSH notice.
+      const noBrowserStarted = await call("model_chatgpt_login", { model: "gpt-5.4-mini", no_browser: true });
+      expect(noBrowserStarted.ok).toBe(true);
+      const nbId = noBrowserStarted.data.operation_id as string;
+      let nbJob: any = null;
+      for (let i = 0; i < 100; i += 1) {
+        const current = (await call("operation", { id: nbId })).data;
+        if (current.state === "running" && current.stage === "awaiting_chatgpt" && current.auth?.auth_url) {
+          nbJob = current;
+          break;
+        }
+        await Bun.sleep(10);
+      }
+      expect(nbJob?.auth?.browser_opened).toBe(false);
+      expect(nbJob?.auth?.auth_notices.join("\n")).toContain("Browser launch skipped");
+      expect(nbJob?.auth?.ssh_port_forward).toMatch(/^ssh -L \d+:127\.0\.0\.1:\d+ <host>$/);
+      const nbAuthUrl = new URL(nbJob.auth.auth_url);
+      const nbRedirect = new URL(nbAuthUrl.searchParams.get("redirect_uri")!);
+      nbRedirect.searchParams.set("code", "synthetic-nb-code");
+      nbRedirect.searchParams.set("state", nbAuthUrl.searchParams.get("state")!);
+      expect((await hitCallback(nbRedirect.href)).status).toBe(200);
+      for (let i = 0; i < 200; i += 1) {
+        const current = (await call("operation", { id: nbId })).data;
+        if (current.state !== "running") {
+          expect(current.state).toBe("succeeded");
+          expect(current.auth).toBeUndefined();
+          break;
+        }
+        await Bun.sleep(10);
+      }
+    } finally {
+      await host.close();
     }
   });
 });

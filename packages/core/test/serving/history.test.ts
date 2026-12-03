@@ -685,4 +685,161 @@ describe("extractive binary history tree", () => {
       live.dispose();
     }
   });
+
+  test("preserves exact UTF-8 byte budget without re-scrub expansion when tight budgets truncate redaction markers for scoped agents", async () => {
+    const live = await serveFixture();
+    try {
+      const secrets = [
+        "supersecretpasswordvalue1234567890",
+        "abcdefghijklmnopqrstuvwxyz1234567890",
+        "anothersecretvalue0987654321",
+        "longleafsecretvalue5555555555555555",
+        "zyxwvutsrqponmlkjihgfedcba0987654321",
+      ];
+      const padSummary = "a".repeat(215);
+      const padPreview = "b".repeat(260);
+      storeEvent(
+        live.db,
+        "tight-secret-1",
+        "2026-03-16T09:00:00Z",
+        `Config password=${secrets[0]} before rollout`,
+        "person:ada",
+        "public",
+      );
+      storeEvent(
+        live.db,
+        "tight-secret-2",
+        "2026-03-16T10:00:00Z",
+        `Header Authorization: Bearer ${secrets[1]} token=${secrets[2]} ok`,
+        "person:ada",
+        "public",
+      );
+      storeEvent(
+        live.db,
+        "tight-secret-3",
+        "2026-03-16T11:00:00Z",
+        `${padSummary} password=${secrets[3]} ${padPreview} Authorization: Bearer ${secrets[4]} tail`,
+        "person:ada",
+        "public",
+      );
+
+      setGrant(live.db, "reader-public", { deny_classes: [] });
+      const agentCtx = live.agent("reader-public");
+      const fullV1 = serveTimeline(agentCtx, {
+        day: "2026-03-16",
+        view: "tree",
+        budget_bytes: 2048,
+      });
+      const rightHandle = fullV1.data!.node.right!.handle;
+      const rightNode = serveTimeline(agentCtx, {
+        day: "2026-03-16",
+        view: "tree",
+        node: rightHandle,
+        budget_bytes: 2048,
+      });
+      const leafHandle = rightNode.data!.node.right!.handle;
+      const fullLeafV1 = serveTimeline(agentCtx, {
+        day: "2026-03-16",
+        view: "tree",
+        node: leafHandle,
+        budget_bytes: 2048,
+      });
+      expect(fullLeafV1.data!.node.kind).toBe("leaf");
+
+      // Tight budgets spanning fallback, frontier, and leaf rendering force mid-marker truncation.
+      const tightBudgets = [128, 136, 144, 152, 160, 176, 192, 208, 224, 240, 256];
+      let sawTruncatedMarker = false;
+
+      const checkEnvelope = (
+        env: ReturnType<typeof serveTimeline>,
+        budget: number,
+        expectedRedacted?: Record<string, number>,
+      ): void => {
+        const data = env.data as NonNullable<typeof fullV1.data>;
+        const actualBytes = Buffer.byteLength(data.text, "utf8");
+        expect(data.budget_bytes).toBe(budget);
+        expect(actualBytes).toBe(data.used_bytes);
+        expect(data.used_bytes).toBeLessThanOrEqual(data.budget_bytes);
+        expect(Buffer.byteLength(data.node.summary, "utf8")).toBeLessThanOrEqual(240);
+        if (data.node.left !== null) {
+          expect(Buffer.byteLength(data.node.left.summary, "utf8")).toBeLessThanOrEqual(240);
+        }
+        if (data.node.right !== null) {
+          expect(Buffer.byteLength(data.node.right.summary, "utf8")).toBeLessThanOrEqual(240);
+        }
+        if (data.node.leaf !== null) {
+          expect(Buffer.byteLength(data.node.leaf.preview, "utf8")).toBeLessThanOrEqual(512);
+        }
+        const serialized = JSON.stringify(env);
+        for (const secret of secrets) {
+          expect(serialized).not.toContain(secret);
+        }
+        if (expectedRedacted !== undefined) {
+          expect("redacted" in env ? env.redacted : undefined).toEqual(expectedRedacted);
+        }
+        if (/\[redacted:[a-z_]*\.\.\.|\[redact[a-z_]*\.\.\.|\[red[a-z_]*\.\.\./.test(data.text)) {
+          sawTruncatedMarker = true;
+        }
+      };
+
+      for (const budget of tightBudgets) {
+        const rootV1 = serveTimeline(agentCtx, {
+          day: "2026-03-16",
+          view: "tree",
+          budget_bytes: budget,
+        });
+        checkEnvelope(rootV1, budget, fullV1.redacted);
+
+        const rootV2 = serveTimeline(
+          agentCtx,
+          { day: "2026-03-16", view: "tree", budget_bytes: budget },
+          ENVELOPE_V2_SCHEMA,
+        );
+        checkEnvelope(rootV2, budget);
+
+        const leafV1 = serveTimeline(agentCtx, {
+          day: "2026-03-16",
+          view: "tree",
+          node: leafHandle,
+          budget_bytes: budget,
+        });
+        checkEnvelope(leafV1, budget, fullLeafV1.redacted);
+
+        const leafV2 = serveTimeline(
+          agentCtx,
+          { day: "2026-03-16", view: "tree", node: leafHandle, budget_bytes: budget },
+          ENVELOPE_V2_SCHEMA,
+        );
+        checkEnvelope(leafV2, budget);
+      }
+
+      // Confirm at least one tight budget genuinely sliced mid-marker without gate re-expansion.
+      const singleSecretEvent = storeEvent(
+        live.db,
+        "tight-single-secret",
+        "2026-03-17T10:00:00Z",
+        `Prefix note password=${secrets[0]} and Authorization: Bearer ${secrets[1]}`,
+        "person:ada",
+        "public",
+      );
+      expect(singleSecretEvent).toBeTruthy();
+      const singleFull = serveTimeline(agentCtx, {
+        day: "2026-03-17",
+        view: "tree",
+        budget_bytes: 2048,
+      });
+      expect(singleFull.redacted).toEqual({ bearer: 1, secret_assignment: 1 });
+      for (const budget of [128, 134, 140, 148, 156, 164, 172, 180, 196, 212, 228]) {
+        const tightSingle = serveTimeline(agentCtx, {
+          day: "2026-03-17",
+          view: "tree",
+          budget_bytes: budget,
+        });
+        checkEnvelope(tightSingle, budget, singleFull.redacted);
+      }
+      expect(sawTruncatedMarker).toBe(true);
+    } finally {
+      live.dispose();
+    }
+  });
 });

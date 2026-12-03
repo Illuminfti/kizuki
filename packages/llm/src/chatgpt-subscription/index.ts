@@ -45,6 +45,7 @@ export type {
   ChatGptSubscriptionHealthState,
   ChatGptSubscriptionStatus,
   ChatGptTokenRecord,
+  SafeEndpointUrlOptions,
 } from "./types";
 
 export {
@@ -71,6 +72,7 @@ export {
   refreshAccessToken,
 } from "./oauth";
 export type {
+  ChatGptAuthorizationPrompt,
   ChatGptLoginOptions,
   ChatGptLogoutOptions,
   ChatGptLogoutResult,
@@ -80,6 +82,7 @@ export type {
 export {
   CHATGPT_SUBSCRIPTION_LLM_DESCRIPTOR,
   DEFAULT_MAX_RESPONSES_BYTES,
+  MAX_RATE_LIMIT_COOLDOWN_MS,
   buildResponsesRequestBody,
   createChatGptSubscriptionPort,
   parseResponsesSsePayload,

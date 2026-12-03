@@ -309,3 +309,48 @@ test("chatgpt_subscription settings declare logged_and_trained, keep tokens out 
   expect(seen.body?.["temperature"]).toBeUndefined();
   expect(seen.body?.["max_output_tokens"]).toBeUndefined();
 });
+
+test("chatgpt_subscription connection test fails closed on tool_call_in_response and truncated SSE without response.completed", async () => {
+  const credsDir = mkdtempSync(join(tmpdir(), "app-chatgpt-failclosed-"));
+  roots.push(credsDir);
+  const env = { KIZUKI_CREDENTIALS_DIR: credsDir };
+  writeChatGptTokens(
+    {
+      schema: "kizuki.chatgpt-subscription.tokens/v1",
+      access_token: "synthetic-failclosed-access",
+      refresh_token: null,
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+      token_type: "Bearer",
+      client_id: "dynamic_agent_client",
+      host_id: "urn:uuid:11111111-2222-4333-8444-555555555555",
+      account_id: null,
+      account_email: null,
+      plan_type: null,
+      retention_class: "logged_and_trained",
+      updated_at: new Date().toISOString(),
+    },
+    { env },
+  );
+
+  for (const body of [
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK"}\n\n',
+    'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"type":"function_call","name":"act","arguments":"{}","call_id":"c1"}}\n\n',
+  ]) {
+    const root = fixture();
+    const url = endpoint(() => new Response(body, { headers: { "content-type": "text/event-stream" } }));
+    const saved = await saveModelSettings(
+      root,
+      {
+        expected_revision: "absent",
+        selection: { kind: "chatgpt_subscription", model: "gpt-5.4-mini", base_url: `${url}/responses` },
+        credential: { action: "clear" },
+      },
+      env,
+    );
+    expect(await testModelSettings(root, saved.revision, env)).toMatchObject({
+      outcome: "failed",
+      error_code: "model_test_failed",
+    });
+  }
+});
