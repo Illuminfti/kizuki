@@ -2,7 +2,9 @@ import { Database } from "bun:sqlite";
 import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { OWNER, listCanonPagesReport, serveSearch } from "@kizuki/core";
+import { createEngramEvidenceAuthorizer, listPurgedEventIds } from "@kizuki/core/internal";
 import {
+  ENGRAM_ANSWER_VERDICTS,
   EXPERIENCE_OUTCOMES,
   ExperienceBank,
   MEMT_MODEL_FAMILIES,
@@ -16,8 +18,14 @@ import {
   fuseHybridRecall,
   isMemtSensitivity,
   loadMemtConfig,
+  renderEngramBriefing,
   validateMemTSnapshotFile,
   withinSensitivityCeiling,
+  type AnswerQuestionResult,
+  type ConsolidateReport,
+  type EngramAnswerVerdict,
+  type EngramQuestion,
+  type EngramTrace,
   type ExperienceOutcome,
   type MemTCapabilities,
   type MemTIdentity,
@@ -31,8 +39,10 @@ import {
 import { UsageError, parseArguments } from "../args";
 import { withReadVault } from "../context";
 import { clean, errorText, jsonEnvelope } from "../output";
+import { BRIEFING_DEFAULT_CHARS } from "../memt-briefing";
+import { MEMT_SCHEMA, MEMT_SUBCOMMANDS, memtSubcommand } from "../option-schema";
 import { liveReadDaemon } from "./daemon-read";
-import type { CliIo, Command, CommandHelpSchema } from "./index";
+import type { CliIo, Command } from "./index";
 
 const TAINT_STATES = ["clean", "stale", "purged_invalidated"] as const;
 
@@ -218,20 +228,6 @@ function parseCitationsOption(raw: string | undefined): string[] {
     .filter(item => item.length > 0);
 }
 
-function purgedEventIdsFromVaultDb(db: Database): string[] {
-  const hasTable =
-    db
-      .query<{ ok: number }, []>(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='event_purges' LIMIT 1",
-      )
-      .get() !== null;
-  if (!hasTable) return [];
-  return db
-    .query<{ event_id: string }, []>("SELECT DISTINCT event_id FROM event_purges")
-    .all()
-    .map(row => row.event_id);
-}
-
 function latestEventWatermark(db: Database): string {
   const hasEvents =
     db
@@ -253,76 +249,129 @@ function mapCoreSensitivity(raw: unknown): MemtSensitivity {
   return isMemtSensitivity(raw) ? raw : "private";
 }
 
-export const MEMT_SCHEMA = {
-  options: [
-    "--domain",
-    "--scope-key",
-    "--partition",
-    "--ceiling",
-    "--sensitivity",
-    "--limit",
-    "--condition",
-    "--recommendation",
-    "--verification",
-    "--outcome",
-    "--confidence",
-    "--min-confidence",
-    "--citation",
-    "--taint",
-    "--out",
-    "--name",
-    "--url",
-    "--model",
-  ],
-  flags: [
-    "--json",
-    "--dry-run",
-    "--uninternalized",
-    "--no-synthesis",
-    "--include-canon-summaries",
-    "--require-online",
-  ],
-  defaults: {
-    "--ceiling": "private",
-    "--sensitivity": "work",
-    "--limit": "10",
-    "--outcome": "observed",
-  },
-  bounds: {
-    "--ceiling": "public|work|personal|private",
-    "--sensitivity": "public|work|personal|private",
-    "--limit": "1..100",
-    "--outcome": "verified|observed|failed|superseded",
-    "--confidence": "0..1",
-    "--min-confidence": "0..1",
-    "--taint": "clean|stale|purged_invalidated",
-    "--model": "memt-nano|memt-flash|memt-pro",
-  },
-} as const satisfies CommandHelpSchema;
+const ENGRAM_VERBS = ["add", "list", "search", "verify", "used", "standing", "trace", "link"] as const;
+const CLI_LINK_RELATIONS = ["supports", "contradicts"] as const;
+const MAX_USE_IDS = 100;
+const MAX_SESSION_KEY_CHARS = 200;
+const MAX_LISTED_QUESTIONS = 20;
+const ENGRAM_COUNT_CAP = 1000;
+
+function parseIdsOption(raw: string): string[] {
+  const ids = [...new Set(raw.split(/[,\s]+/).filter(id => id.length > 0))];
+  if (ids.length === 0 || ids.length > MAX_USE_IDS) {
+    throw new UsageError(`invalid --ids (expected 1 to ${MAX_USE_IDS} comma-separated engram ids)`);
+  }
+  return ids;
+}
+
+function parseSessionOption(raw: string): string {
+  const key = raw.trim();
+  if (key.length === 0 || key.length > MAX_SESSION_KEY_CHARS) {
+    throw new UsageError(`invalid --session (expected 1 to ${MAX_SESSION_KEY_CHARS} characters)`);
+  }
+  return key;
+}
+
+function parseMaxCharsOption(raw: string | undefined): number {
+  if (raw === undefined) return BRIEFING_DEFAULT_CHARS;
+  const value = Number(raw);
+  if (!/^[0-9]+$/.test(raw) || value < 200 || value > 20_000) {
+    throw new UsageError("invalid --max-chars (expected 200..20000)");
+  }
+  return value;
+}
+
+function withReadOnlyBank<T>(registryPath: string, read: (bank: ExperienceBank) => T): T {
+  const db = new Database(registryPath, { readonly: true });
+  try {
+    return read(new ExperienceBank({ db }));
+  } finally {
+    db.close();
+  }
+}
+
+/** Whether the engram exists within the ceiling; absent and withheld answer alike. */
+function visibleEngram(bank: ExperienceBank, id: string, ceiling: MemtSensitivity): boolean {
+  const engram = bank.getExperience(id);
+  return engram !== null && withinSensitivityCeiling(engram.sensitivity, ceiling);
+}
+
+function traceTokens(trace: EngramTrace): string {
+  return `state=${trace.state} strength=${trace.strength.toFixed(2)} stability=${trace.stability.toFixed(2)} accessibility=${trace.accessibility.toFixed(2)} uses=${trace.useCount}`;
+}
+
+function refuse(
+  io: CliIo,
+  asJson: boolean,
+  payload: { subcommand: string; error: string } & Record<string, unknown>,
+  message: string,
+): number {
+  if (asJson) io.out(jsonEnvelope("memt", "error", payload));
+  else io.err(`error: ${clean(message)}`);
+  return 1;
+}
+
+interface EngramCounts {
+  active: number;
+  fading: number;
+  dormant: number;
+  standing: number;
+  lessons: number;
+  links: number;
+  open_questions: number;
+  /** True when more engrams or open questions exist than were counted. */
+  capped: boolean;
+}
+
+/** Read-only engram counts for `memt status`, bounded at ENGRAM_COUNT_CAP engrams and MAX_LISTED_QUESTIONS questions. */
+function readEngramCounts(registryPath: string): EngramCounts {
+  const counts: EngramCounts = {
+    active: 0, fading: 0, dormant: 0, standing: 0, lessons: 0, links: 0, open_questions: 0, capped: false,
+  };
+  if (!existsSync(registryPath)) return counts;
+  return withReadOnlyBank(registryPath, bank => {
+    const engrams = bank.listExperiences({ limit: ENGRAM_COUNT_CAP });
+    let linkEnds = 0;
+    for (const engram of engrams) {
+      const trace = bank.getTrace(engram.id);
+      if (trace === null) continue;
+      counts[trace.state] += 1;
+      if (trace.standing) counts.standing += 1;
+      if (trace.isLesson) counts.lessons += 1;
+      linkEnds += trace.linkCount;
+    }
+    counts.links = Math.floor(linkEnds / 2);
+    counts.open_questions = bank.openQuestions({ sensitivityCeiling: "private", limit: MAX_LISTED_QUESTIONS }).length;
+    counts.capped = engrams.length === ENGRAM_COUNT_CAP || counts.open_questions === MAX_LISTED_QUESTIONS;
+    return counts;
+  });
+}
 
 export const memtCommand: Command = {
   name: "memt",
   usage:
-    "memt <status|recall|experience|sync|snapshot|deploy-check> [options] [--json]",
+    "memt <status|recall|engram|questions|answer|dream|brief|sync|snapshot|deploy-check> [options] [--json]",
   summary:
-    "inspect, query, record experiences, sync, and verify snapshots in the MemT-1.0 native memory layer",
+    "record, recall, reinforce and consolidate engrams, brief a session, and sync and verify snapshots in the MemT-1.0 native memory layer",
   schema: MEMT_SCHEMA,
   async run(io: CliIo, args: string[]): Promise<number> {
     const parsed = parseArguments(args, {
       options: [...MEMT_SCHEMA.options],
       flags: [...MEMT_SCHEMA.flags],
     });
-    const [subcommand, ...rest] = parsed.positionals;
+    const [typed, ...rest] = parsed.positionals;
+    const subcommand = typed === undefined ? undefined : memtSubcommand(typed);
     if (subcommand === undefined) throw new UsageError(this.usage);
     const asJson = parsed.flags.has("--json");
 
     if (subcommand === "status") {
-      if (rest.length !== 0) throw new UsageError("memt status [--json]");
+      if (rest.length !== 0) throw new UsageError(MEMT_SUBCOMMANDS.status.usage);
       return withReadVault(
         io,
         async ctx => {
           const config = loadMemtConfig(ctx.vaultPath, io.env);
           const counts = readLocalMemtCounts(config.registryPath);
+          const engrams = readEngramCounts(config.registryPath);
           const endpoint = safeRedactedUrl(config.url);
           const gpuConfigured = config.enabled && config.url !== null;
 
@@ -368,6 +417,7 @@ export const memtCommand: Command = {
               ...counts.snapshots,
               partitions: counts.snapshotList,
             },
+            engrams,
           };
 
           if (asJson) {
@@ -393,6 +443,9 @@ export const memtCommand: Command = {
             `experiences total=${counts.experiences.total} uninternalized=${counts.experiences.uninternalized}`,
           );
           io.out(
+            `engrams active=${engrams.active} fading=${engrams.fading} dormant=${engrams.dormant} standing=${engrams.standing} lessons=${engrams.lessons} links=${engrams.links} open_questions=${engrams.open_questions}${engrams.capped ? " capped=yes" : ""}`,
+          );
+          io.out(
             `snapshots total=${counts.snapshots.total} clean=${counts.snapshots.clean} stale=${counts.snapshots.stale} purged_invalidated=${counts.snapshots.purgedInvalidated}`,
           );
           for (const snap of counts.snapshotList) {
@@ -408,9 +461,7 @@ export const memtCommand: Command = {
 
     if (subcommand === "recall") {
       if (rest.length !== 1 || rest[0] === undefined || rest[0].trim().length === 0) {
-        throw new UsageError(
-          "memt recall <query> [--domain D] [--ceiling public|work|personal|private] [--limit N] [--json]",
-        );
+        throw new UsageError(MEMT_SUBCOMMANDS.recall.usage);
       }
       const query = rest[0];
       const domain = parsed.options.get("--domain");
@@ -474,9 +525,8 @@ export const memtCommand: Command = {
           ctx.assertCurrent();
           const config = loadMemtConfig(ctx.vaultPath, io.env);
           const hasRegistry = existsSync(config.registryPath);
-          const gpuConfigured = config.enabled && config.url !== null;
 
-          if (!hasRegistry && !gpuConfigured) {
+          if (!hasRegistry) {
             const fused = fuseHybridRecall({
               system2Hits,
               experienceHits: [],
@@ -506,7 +556,7 @@ export const memtCommand: Command = {
 
           const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
           try {
-            const purgedIds = purgedEventIdsFromVaultDb(ctx.db);
+            const purgedIds = listPurgedEventIds(ctx.db);
             if (purgedIds.length > 0) engine.purgeSources(purgedIds);
 
             const recalled = await engine.recall({
@@ -521,11 +571,16 @@ export const memtCommand: Command = {
             });
             ctx.assertCurrent();
             const allDegraded = [...new Set([...searchDegraded, ...recalled.degraded])];
+            const traced = recalled.items.map(item => ({
+              item,
+              trace: item.experience === undefined ? null : engine.experiences.getTrace(item.experience.id),
+            }));
             const payload = {
               subcommand: "recall" as const,
               query,
               ceiling,
               ...recalled,
+              items: traced.map(({ item, trace }) => (trace === null ? item : { ...item, trace })),
               degraded: allDegraded,
             };
             if (asJson) {
@@ -545,9 +600,11 @@ export const memtCommand: Command = {
             if (recalled.synthesis !== null) {
               io.out(`synthesis (${recalled.synthesis.source}, ${recalled.synthesis.trustTag}): ${clean(recalled.synthesis.text)}`);
             }
-            for (const item of recalled.items) {
+            for (const { item, trace } of traced) {
               io.out(
-                `${item.source}:${item.kind} [${item.trustTag}] (${item.sensitivity}) ${clean(item.text)} citations=${item.citations.map(clean).join(",")}`,
+                `${item.source}:${item.kind} [${item.trustTag}] (${item.sensitivity}) ${clean(item.text)} citations=${item.citations.map(clean).join(",")}` +
+                  (trace === null ? "" : ` ${traceTokens(trace)}`) +
+                  (item.via === "link" ? ` via=link lit_by=${(item.litBy ?? []).map(clean).join(",")}` : ""),
               );
             }
             return 0;
@@ -559,16 +616,17 @@ export const memtCommand: Command = {
       );
     }
 
-    if (subcommand === "experience") {
+    if (subcommand === "engram") {
       const [action, ...expArgs] = rest;
-      if (action === undefined || !["add", "list", "search", "verify"].includes(action)) {
-        throw new UsageError("memt experience <add|list|search|verify> [options] [--json]");
+      if (action === undefined || !(ENGRAM_VERBS as readonly string[]).includes(action)) {
+        throw new UsageError(MEMT_SUBCOMMANDS.engram.usage);
       }
+      const ceiling = parseSensitivityOption(parsed.options.get("--ceiling"), "private", "--ceiling");
 
       if (action === "add") {
         if (expArgs.length !== 0) {
           throw new UsageError(
-            "memt experience add --domain D --condition C --recommendation R [--scope-key S] [--verification V] [--sensitivity L] [--outcome O] [--confidence N] [--citation REF] [--json]",
+            "memt engram add --domain D --condition C --recommendation R [--scope-key S] [--verification V] [--sensitivity L] [--outcome O] [--confidence N] [--citation REF] [--json]",
           );
         }
         const domain = parsed.options.get("--domain");
@@ -576,7 +634,7 @@ export const memtCommand: Command = {
         const recommendation = parsed.options.get("--recommendation");
         if (domain === undefined || condition === undefined || recommendation === undefined) {
           throw new UsageError(
-            "memt experience add requires --domain, --condition, and --recommendation",
+            "memt engram add requires --domain, --condition, and --recommendation",
           );
         }
         const scopeKey = parsed.options.get("--scope-key") ?? "general";
@@ -615,7 +673,7 @@ export const memtCommand: Command = {
               if (asJson) io.out(jsonEnvelope("memt", "ok", payload));
               else {
                 io.out(
-                  `experience id=${recorded.experience.id} domain=${clean(recorded.experience.domain)}/${clean(recorded.experience.scope_key)} outcome=${recorded.experience.outcome} deduplicated=${recorded.deduplicated ? "yes" : "no"}`,
+                  `engram id=${recorded.experience.id} domain=${clean(recorded.experience.domain)}/${clean(recorded.experience.scope_key)} outcome=${recorded.experience.outcome} deduplicated=${recorded.deduplicated ? "yes" : "no"}`,
                 );
               }
               return 0;
@@ -630,11 +688,10 @@ export const memtCommand: Command = {
       if (action === "list") {
         if (expArgs.length !== 0) {
           throw new UsageError(
-            "memt experience list [--domain D] [--ceiling L] [--limit N] [--uninternalized] [--json]",
+            "memt engram list [--domain D] [--ceiling L] [--limit N] [--uninternalized] [--json]",
           );
         }
         const domain = parsed.options.get("--domain");
-        const ceiling = parseSensitivityOption(parsed.options.get("--ceiling"), "private", "--ceiling");
         const limit = parsePositiveLimit(parsed.options.get("--limit"), 50, 200);
         const onlyUninternalized = parsed.flags.has("--uninternalized");
 
@@ -642,53 +699,38 @@ export const memtCommand: Command = {
           io,
           async ctx => {
             const config = loadMemtConfig(ctx.vaultPath, io.env);
-            if (!existsSync(config.registryPath)) {
-              if (asJson) {
-                io.out(
-                  jsonEnvelope("memt", "ok", {
-                    subcommand: "experience.list",
-                    experiences: [],
-                    total: 0,
-                  }),
-                );
-              } else io.out("0 experiences");
-              return 0;
-            }
-            const db = new Database(config.registryPath, { readonly: true });
-            try {
-              const bank = new ExperienceBank({ db });
-              const list = onlyUninternalized
-                ? bank.getUninternalizedExperiences({
+            const listed = !existsSync(config.registryPath)
+              ? []
+              : withReadOnlyBank(config.registryPath, bank => {
+                  const filter = {
                     ...(domain !== undefined ? { domain } : {}),
                     sensitivityCeiling: ceiling,
                     limit,
-                  })
-                : bank.listExperiences({
-                    ...(domain !== undefined ? { domain } : {}),
-                    sensitivityCeiling: ceiling,
-                    limit,
-                  });
-              if (asJson) {
+                  };
+                  const list = onlyUninternalized
+                    ? bank.getUninternalizedExperiences(filter)
+                    : bank.listExperiences(filter);
+                  return list.map(exp => ({ ...exp, trace: bank.getTrace(exp.id) }));
+                });
+            if (asJson) {
+              io.out(
+                jsonEnvelope("memt", "ok", {
+                  subcommand: "experience.list",
+                  experiences: listed,
+                  total: listed.length,
+                }),
+              );
+            } else if (listed.length === 0) {
+              io.out("0 engrams");
+            } else {
+              for (const exp of listed) {
                 io.out(
-                  jsonEnvelope("memt", "ok", {
-                    subcommand: "experience.list",
-                    experiences: list,
-                    total: list.length,
-                  }),
+                  `engram ${exp.id} ${clean(exp.domain)}/${clean(exp.scope_key)} outcome=${exp.outcome} conf=${exp.confidence.toFixed(2)} sensitivity=${exp.sensitivity} internalized=${exp.internalized_in_snapshot ?? "no"}` +
+                    (exp.trace === null ? "" : ` ${traceTokens(exp.trace)}`),
                 );
-              } else if (list.length === 0) {
-                io.out("0 experiences");
-              } else {
-                for (const exp of list) {
-                  io.out(
-                    `experience ${exp.id} ${clean(exp.domain)}/${clean(exp.scope_key)} outcome=${exp.outcome} conf=${exp.confidence.toFixed(2)} sensitivity=${exp.sensitivity} internalized=${exp.internalized_in_snapshot ?? "no"}`,
-                  );
-                }
               }
-              return 0;
-            } finally {
-              db.close();
             }
+            return 0;
           },
           { retrieval: "none" },
         );
@@ -697,103 +739,243 @@ export const memtCommand: Command = {
       if (action === "search") {
         if (expArgs.length !== 1 || expArgs[0] === undefined) {
           throw new UsageError(
-            "memt experience search <query> [--domain D] [--scope-key S] [--ceiling L] [--limit N] [--json]",
+            "memt engram search <query> [--domain D] [--scope-key S] [--ceiling L] [--limit N] [--json]",
           );
         }
         const query = expArgs[0];
         const domain = parsed.options.get("--domain");
         const scopeKey = parsed.options.get("--scope-key");
-        const ceiling = parseSensitivityOption(parsed.options.get("--ceiling"), "private", "--ceiling");
         const limit = parsePositiveLimit(parsed.options.get("--limit"), 10, 100);
 
         return withReadVault(
           io,
           async ctx => {
             const config = loadMemtConfig(ctx.vaultPath, io.env);
-            if (!existsSync(config.registryPath)) {
-              if (asJson) {
-                io.out(jsonEnvelope("memt", "ok", { subcommand: "experience.search", query, hits: [] }));
-              } else io.out("0 hits");
-              return 0;
+            const hits = !existsSync(config.registryPath)
+              ? []
+              : withReadOnlyBank(config.registryPath, bank =>
+                  bank.searchExperiences({
+                    query,
+                    sensitivityCeiling: ceiling,
+                    ...(domain !== undefined ? { domain } : {}),
+                    ...(scopeKey !== undefined ? { scopeKey } : {}),
+                    limit,
+                  }),
+                );
+            if (asJson) {
+              io.out(jsonEnvelope("memt", "ok", { subcommand: "experience.search", query, hits }));
+            } else if (hits.length === 0) {
+              io.out("0 hits");
+            } else {
+              for (const hit of hits) {
+                io.out(
+                  `hit ${hit.experience.id} score=${hit.score.toFixed(4)} ${clean(hit.experience.domain)}/${clean(hit.experience.scope_key)} (${hit.experience.outcome}) ${clean(hit.experience.recommendation)}`,
+                );
+              }
             }
-            const db = new Database(config.registryPath, { readonly: true });
+            return 0;
+          },
+          { retrieval: "none" },
+        );
+      }
+
+      if (action === "verify") {
+        if (expArgs.length !== 1 || expArgs[0] === undefined) {
+          throw new UsageError(
+            "memt engram verify <id> [--verification V] [--confidence N] [--citation REF] [--outcome O] [--json]",
+          );
+        }
+        const expId = expArgs[0];
+        const verification = parsed.options.get("--verification");
+        const confidence = parseConfidenceOption(parsed.options.get("--confidence"), "--confidence");
+        const addCitations = parseCitationsOption(parsed.options.get("--citation"));
+        const outcome = parseOutcomeOption(parsed.options.get("--outcome"), "verified");
+
+        return withReadVault(
+          io,
+          async ctx => {
+            const config = loadMemtConfig(ctx.vaultPath, io.env);
+            if (!existsSync(config.registryPath)) {
+              return refuse(io, asJson, { subcommand: "experience.verify", id: expId, error: "not_found" }, `engram not found: ${expId}`);
+            }
+            const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
             try {
-              const bank = new ExperienceBank({ db });
-              const hits = bank.searchExperiences({
-                query,
-                sensitivityCeiling: ceiling,
-                ...(domain !== undefined ? { domain } : {}),
-                ...(scopeKey !== undefined ? { scopeKey } : {}),
-                limit,
-              });
+              const markOpts = {
+                ...(verification !== undefined ? { verification } : {}),
+                ...(confidence !== undefined ? { confidence } : {}),
+                ...(addCitations.length > 0 ? { addCitations } : {}),
+              };
+              const updated = !visibleEngram(engine.experiences, expId, ceiling)
+                ? null
+                : outcome === "verified"
+                  ? engine.experiences.markVerified(expId, markOpts)
+                  : engine.experiences.recordOutcome(expId, outcome, markOpts);
+              if (updated === null) {
+                return refuse(io, asJson, { subcommand: "experience.verify", id: expId, error: "not_found" }, `engram not found: ${expId}`);
+              }
               if (asJson) {
-                io.out(jsonEnvelope("memt", "ok", { subcommand: "experience.search", query, hits }));
-              } else if (hits.length === 0) {
-                io.out("0 hits");
+                io.out(
+                  jsonEnvelope("memt", "ok", {
+                    subcommand: "experience.verify",
+                    experience: updated,
+                  }),
+                );
               } else {
-                for (const hit of hits) {
-                  io.out(
-                    `hit ${hit.experience.id} score=${hit.score.toFixed(4)} ${clean(hit.experience.domain)}/${clean(hit.experience.scope_key)} (${hit.experience.outcome}) ${clean(hit.experience.recommendation)}`,
-                  );
-                }
+                io.out(
+                  `verified id=${updated.id} outcome=${updated.outcome} confidence=${updated.confidence.toFixed(2)} use_count=${updated.use_count}`,
+                );
               }
               return 0;
             } finally {
-              db.close();
+              await engine.close();
             }
           },
           { retrieval: "none" },
         );
       }
 
-      // action === "verify"
-      if (expArgs.length !== 1 || expArgs[0] === undefined) {
-        throw new UsageError(
-          "memt experience verify <id> [--verification V] [--confidence N] [--citation REF] [--outcome O] [--json]",
+      if (action === "used") {
+        const rawIds = parsed.options.get("--ids");
+        const rawSession = parsed.options.get("--session");
+        if (expArgs.length !== 0 || rawIds === undefined || rawSession === undefined) {
+          throw new UsageError("memt engram used --ids ID[,ID...] --session KEY [--ceiling L] [--json]");
+        }
+        const ids = parseIdsOption(rawIds);
+        const sessionKey = parseSessionOption(rawSession);
+
+        return withReadVault(
+          io,
+          async ctx => {
+            if (!existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) {
+              return refuse(io, asJson, { subcommand: "engram.used", ids, error: "not_found" }, "no engram matches --ids");
+            }
+            const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
+            try {
+              const used = engine.experiences.recordUse({ ids, sessionKey, sensitivityCeiling: ceiling });
+              if (used.unknown.length === ids.length) {
+                return refuse(io, asJson, { subcommand: "engram.used", ids, error: "not_found" }, "no engram matches --ids");
+              }
+              const payload = {
+                subcommand: "engram.used" as const,
+                reinforced: used.reinforced,
+                already_this_session: used.alreadyThisSession,
+                unknown: used.unknown,
+                links_formed: used.linksFormed,
+              };
+              if (asJson) io.out(jsonEnvelope("memt", "ok", payload));
+              else {
+                io.out(
+                  `used reinforced=${used.reinforced.length} already_this_session=${used.alreadyThisSession.length} unknown=${used.unknown.length} links_formed=${used.linksFormed}`,
+                );
+                for (const id of used.unknown) io.out(`unknown engram ${clean(id)}`);
+              }
+              return 0;
+            } finally {
+              await engine.close();
+            }
+          },
+          { retrieval: "none" },
         );
       }
-      const expId = expArgs[0];
-      const verification = parsed.options.get("--verification");
-      const confidence = parseConfidenceOption(parsed.options.get("--confidence"), "--confidence");
-      const addCitations = parseCitationsOption(parsed.options.get("--citation"));
-      const outcome = parseOutcomeOption(parsed.options.get("--outcome"), "verified");
+
+      if (action === "standing") {
+        const id = parsed.options.get("--id");
+        const on = parsed.flags.has("--on");
+        if (expArgs.length !== 0 || id === undefined || on === parsed.flags.has("--off")) {
+          throw new UsageError("memt engram standing --id ID (--on|--off) [--ceiling L] [--json]");
+        }
+
+        return withReadVault(
+          io,
+          async ctx => {
+            const notFound = () =>
+              refuse(io, asJson, { subcommand: "engram.standing", id, error: "not_found" }, `engram not found: ${id}`);
+            if (!existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) return notFound();
+            const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
+            try {
+              const trace = visibleEngram(engine.experiences, id, ceiling)
+                ? engine.experiences.setStanding(id, on)
+                : null;
+              if (trace === null) return notFound();
+              if (asJson) io.out(jsonEnvelope("memt", "ok", { subcommand: "engram.standing", id, standing: on, trace }));
+              else io.out(`engram ${clean(id)} standing=${on ? "on" : "off"} ${traceTokens(trace)}`);
+              return 0;
+            } finally {
+              await engine.close();
+            }
+          },
+          { retrieval: "none" },
+        );
+      }
+
+      if (action === "trace") {
+        const id = parsed.options.get("--id");
+        if (expArgs.length !== 0 || id === undefined) {
+          throw new UsageError("memt engram trace --id ID [--ceiling L] [--json]");
+        }
+
+        return withReadVault(
+          io,
+          async ctx => {
+            const config = loadMemtConfig(ctx.vaultPath, io.env);
+            const found = !existsSync(config.registryPath)
+              ? null
+              : withReadOnlyBank(config.registryPath, bank => {
+                  if (!visibleEngram(bank, id, ceiling)) return null;
+                  const trace = bank.getTrace(id);
+                  return trace === null ? null : { trace, links: bank.linksOf(id, 20, ceiling) };
+                });
+            if (found === null) {
+              return refuse(io, asJson, { subcommand: "engram.trace", id, error: "not_found" }, `engram not found: ${id}`);
+            }
+            if (asJson) {
+              io.out(jsonEnvelope("memt", "ok", { subcommand: "engram.trace", id, ...found }));
+              return 0;
+            }
+            const { trace, links } = found;
+            io.out(
+              `engram ${clean(id)} ${traceTokens(trace)} last_used=${trace.lastUsedAt ?? "never"} standing=${trace.standing ? "yes" : "no"} lesson=${trace.isLesson ? "yes" : "no"} links=${trace.linkCount}`,
+            );
+            for (const link of links) {
+              io.out(
+                `link ${link.relation} ${clean(link.sourceId)} -> ${clean(link.targetId)} weight=${link.weight.toFixed(2)} formed_by=${clean(link.formedBy)}`,
+              );
+            }
+            return 0;
+          },
+          { retrieval: "none" },
+        );
+      }
+
+      const from = parsed.options.get("--from");
+      const to = parsed.options.get("--to");
+      const relation = parsed.options.get("--relation");
+      if (expArgs.length !== 0 || from === undefined || to === undefined || relation === undefined) {
+        throw new UsageError("memt engram link --from ID --to ID --relation supports|contradicts [--ceiling L] [--json]");
+      }
+      if (!(CLI_LINK_RELATIONS as readonly string[]).includes(relation)) {
+        throw new UsageError(`invalid --relation (expected ${CLI_LINK_RELATIONS.join("|")})`);
+      }
+      if (from === to) throw new UsageError("--from and --to must name two different engrams");
+      const linkRelation = relation as (typeof CLI_LINK_RELATIONS)[number];
 
       return withReadVault(
         io,
         async ctx => {
+          const notFound = () =>
+            refuse(io, asJson, { subcommand: "engram.link", from, to, error: "not_found" }, "engram not found: --from or --to");
+          if (!existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) return notFound();
           const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
           try {
-            const markOpts = {
-              ...(verification !== undefined ? { verification } : {}),
-              ...(confidence !== undefined ? { confidence } : {}),
-              ...(addCitations.length > 0 ? { addCitations } : {}),
-            };
-            const updated =
-              outcome === "verified"
-                ? engine.experiences.markVerified(expId, markOpts)
-                : engine.experiences.recordOutcome(expId, outcome, markOpts);
-            if (updated === null) {
-              if (asJson) {
-                io.out(
-                  jsonEnvelope("memt", "error", {
-                    subcommand: "experience.verify",
-                    id: expId,
-                    error: "not_found",
-                  }),
-                );
-              } else io.err(`error: experience not found: ${clean(expId)}`);
-              return 1;
-            }
-            if (asJson) {
+            const linked =
+              visibleEngram(engine.experiences, from, ceiling) && visibleEngram(engine.experiences, to, ceiling)
+                ? engine.experiences.addLink({ sourceId: from, targetId: to, relation: linkRelation, formedBy: "cli" })
+                : null;
+            if (linked === null) return notFound();
+            if (asJson) io.out(jsonEnvelope("memt", "ok", { subcommand: "engram.link", created: linked.created, link: linked.link }));
+            else {
               io.out(
-                jsonEnvelope("memt", "ok", {
-                  subcommand: "experience.verify",
-                  experience: updated,
-                }),
-              );
-            } else {
-              io.out(
-                `verified id=${updated.id} outcome=${updated.outcome} confidence=${updated.confidence.toFixed(2)} use_count=${updated.use_count}`,
+                `link ${linked.link.relation} ${clean(from)} -> ${clean(to)} weight=${linked.link.weight.toFixed(2)} created=${linked.created ? "yes" : "no"}`,
               );
             }
             return 0;
@@ -805,11 +987,207 @@ export const memtCommand: Command = {
       );
     }
 
+    if (subcommand === "questions") {
+      if (rest.length !== 0) throw new UsageError(MEMT_SUBCOMMANDS.questions.usage);
+      const scopeKey = parsed.options.get("--scope-key");
+      const domain = parsed.options.get("--domain");
+      const ceiling = parseSensitivityOption(parsed.options.get("--ceiling"), "private", "--ceiling");
+      const limit = parsePositiveLimit(parsed.options.get("--limit"), 5, MAX_LISTED_QUESTIONS);
+
+      return withReadVault(
+        io,
+        async ctx => {
+          let listed: EngramQuestion[] = [];
+          let shown: EngramQuestion | null = null;
+          if (existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) {
+            const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
+            try {
+              listed = engine.openQuestions({
+                sensitivityCeiling: ceiling,
+                ...(scopeKey !== undefined ? { scopeKey } : {}),
+                ...(domain !== undefined ? { domain } : {}),
+                limit,
+              });
+              const first = listed[0];
+              shown = first === undefined ? null : engine.surfaceQuestion({ questionId: first.id, sensitivityCeiling: ceiling });
+            } finally {
+              await engine.close();
+            }
+          }
+          const open = listed.map(q => ({
+            id: q.id,
+            kind: q.kind,
+            experience_id: q.experienceId,
+            asked_at: q.askedAt,
+            surfaced_count: q.id === shown?.id ? shown.surfacedCount : q.surfacedCount,
+          }));
+          if (asJson) {
+            io.out(jsonEnvelope("memt", "ok", { subcommand: "questions", open, shown }));
+            return 0;
+          }
+          if (open.length === 0) io.out("0 open questions");
+          for (const q of open) {
+            io.out(`question ${clean(q.id)} kind=${q.kind} engram=${clean(q.experience_id)} surfaced=${q.surfaced_count}`);
+          }
+          if (shown !== null) {
+            io.out(`shown ${clean(shown.id)}: ${shown.prompt}`);
+            io.out(`engram says: when ${JSON.stringify(clean(shown.condition))}, do ${JSON.stringify(clean(shown.recommendation))}`);
+          }
+          return 0;
+        },
+        { retrieval: "none" },
+      );
+    }
+
+    if (subcommand === "answer") {
+      const questionId = parsed.options.get("--question");
+      const text = parsed.options.get("--text");
+      const rawVerdict = parsed.options.get("--verdict");
+      const replacementRecommendation = parsed.options.get("--replacement-recommendation");
+      const rawSession = parsed.options.get("--session");
+      if (
+        rest.length !== 0 ||
+        questionId === undefined ||
+        rawSession === undefined ||
+        (text === undefined) === (rawVerdict === undefined)
+      ) {
+        throw new UsageError(MEMT_SUBCOMMANDS.answer.usage);
+      }
+      if (rawVerdict !== undefined && !(ENGRAM_ANSWER_VERDICTS as readonly string[]).includes(rawVerdict)) {
+        throw new UsageError(`invalid --verdict (expected ${ENGRAM_ANSWER_VERDICTS.join("|")})`);
+      }
+      if ((rawVerdict === "changed") !== (replacementRecommendation !== undefined)) {
+        throw new UsageError("--replacement-recommendation goes with --verdict changed, and only with it");
+      }
+      const verdict = rawVerdict as EngramAnswerVerdict | undefined;
+      const sessionKey = parseSessionOption(rawSession);
+      const ceiling = parseSensitivityOption(parsed.options.get("--ceiling"), "private", "--ceiling");
+
+      return withReadVault(
+        io,
+        async ctx => {
+          const notFound = () =>
+            refuse(io, asJson, { subcommand: "answer", question: questionId, error: "not_found" }, `question not found: ${questionId}`);
+          if (!existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) return notFound();
+          const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
+          try {
+            let answered: AnswerQuestionResult;
+            try {
+              answered = engine.answerQuestion({
+                questionId,
+                ...(text !== undefined ? { answer: text } : {}),
+                ...(verdict !== undefined ? { verdict } : {}),
+                ...(replacementRecommendation !== undefined
+                  ? { replacement: { recommendation: replacementRecommendation } }
+                  : {}),
+                sessionKey,
+                sensitivityCeiling: ceiling,
+              });
+            } catch (error) {
+              const message = errorText(error);
+              if (message === "unknown engram question") return notFound();
+              return refuse(io, asJson, { subcommand: "answer", question: questionId, error: "rejected", message }, message);
+            }
+            const payload = {
+              subcommand: "answer" as const,
+              question: answered.question,
+              lesson: answered.lesson ?? null,
+              replacement: answered.replacement ?? null,
+              superseded_id: answered.supersededId ?? null,
+            };
+            if (asJson) io.out(jsonEnvelope("memt", "ok", payload));
+            else {
+              io.out(
+                `answered ${clean(answered.question.id)} status=${answered.question.status} verdict=${answered.question.verdict ?? "none"}` +
+                  (answered.lesson === undefined ? "" : ` lesson=${answered.lesson.id}`) +
+                  (answered.replacement === undefined ? "" : ` replacement=${answered.replacement.id}`) +
+                  (answered.supersededId === undefined ? "" : ` superseded=${clean(answered.supersededId)}`),
+              );
+            }
+            return 0;
+          } finally {
+            await engine.close();
+          }
+        },
+        { retrieval: "none" },
+      );
+    }
+
+    if (subcommand === "dream") {
+      if (rest.length !== 0) throw new UsageError(MEMT_SUBCOMMANDS.dream.usage);
+      const ceiling = parseSensitivityOption(parsed.options.get("--ceiling"), "private", "--ceiling");
+
+      return withReadVault(
+        io,
+        async ctx => {
+          let report: ConsolidateReport = { examined: 0, linksFormed: 0, questionsQueued: 0, questionsRetired: 0, purged: 0 };
+          if (existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) {
+            const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
+            try {
+              report = engine.consolidate({
+                purgedSourceRefs: listPurgedEventIds(ctx.db),
+                sensitivityCeiling: ceiling,
+              });
+            } finally {
+              await engine.close();
+            }
+          }
+          const payload = {
+            subcommand: "dream" as const,
+            examined: report.examined,
+            links_formed: report.linksFormed,
+            questions_queued: report.questionsQueued,
+            questions_retired: report.questionsRetired,
+            purged: report.purged,
+          };
+          if (asJson) io.out(jsonEnvelope("memt", "ok", payload));
+          else {
+            io.out(
+              `dream examined=${payload.examined} links_formed=${payload.links_formed} questions_queued=${payload.questions_queued} questions_retired=${payload.questions_retired} purged=${payload.purged}`,
+            );
+          }
+          return 0;
+        },
+        { retrieval: "none" },
+      );
+    }
+
+    if (subcommand === "brief") {
+      if (rest.length !== 0) throw new UsageError(MEMT_SUBCOMMANDS.brief.usage);
+      const scopeKey = parsed.options.get("--scope-key");
+      const domain = parsed.options.get("--domain");
+      const ceiling = parseSensitivityOption(parsed.options.get("--ceiling"), "private", "--ceiling");
+      const maxChars = parseMaxCharsOption(parsed.options.get("--max-chars"));
+
+      return withReadVault(
+        io,
+        async ctx => {
+          const config = loadMemtConfig(ctx.vaultPath, io.env);
+          const allow = createEngramEvidenceAuthorizer(
+            { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, sourcePurpose: "session" },
+            OWNER,
+          );
+          const input = {
+            sensitivityCeiling: ceiling,
+            ...(scopeKey !== undefined ? { scopeKey } : {}),
+            ...(domain !== undefined ? { domain } : {}),
+            maxChars,
+            allow,
+          };
+          const briefing = existsSync(config.registryPath)
+            ? withReadOnlyBank(config.registryPath, bank => bank.briefing(input))
+            : renderEngramBriefing({ standing: [], recent: [], lessons: [], question: null }, maxChars);
+          if (asJson) io.out(jsonEnvelope("memt", "ok", { subcommand: "brief", ...briefing }));
+          else io.out(briefing.text.length === 0 ? "0 engrams" : briefing.text);
+          return 0;
+        },
+        { retrieval: "none" },
+      );
+    }
+
     if (subcommand === "sync") {
       if (rest.length !== 0) {
-        throw new UsageError(
-          "memt sync [--dry-run] [--domain D] [--partition P] [--ceiling L] [--min-confidence N] [--include-canon-summaries] [--json]",
-        );
+        throw new UsageError(MEMT_SUBCOMMANDS.sync.usage);
       }
       const dryRun = parsed.flags.has("--dry-run");
       const domainFilter = parsed.options.get("--domain");
@@ -824,9 +1202,70 @@ export const memtCommand: Command = {
       return withReadVault(
         io,
         async ctx => {
+          const config = loadMemtConfig(ctx.vaultPath, io.env);
+          if (dryRun && !existsSync(config.registryPath)) {
+            const purgedIds = listPurgedEventIds(ctx.db);
+            let gpuOnline = false;
+            if (config.enabled && config.url !== null) {
+              const client = new MemTClient({
+                baseUrl: config.url,
+                ...(config.apiKey !== null ? { apiKey: config.apiKey } : {}),
+                probeTimeoutMs: config.probeTimeoutMs,
+                timeoutMs: config.probeTimeoutMs,
+              });
+              try {
+                await client.getCapabilities({ timeoutMs: config.probeTimeoutMs });
+                gpuOnline = true;
+              } catch {
+                gpuOnline = false;
+              }
+            }
+            const canonSummaries: string[] = [];
+            if (includeCanonSummaries) {
+              const pages = listCanonPagesReport(ctx.vaultPath).pages;
+              for (const page of pages.slice(0, 64)) {
+                const sens = mapCoreSensitivity(page.data["sensitivity"]);
+                if (!withinSensitivityCeiling(sens, ceiling)) continue;
+                const title = typeof page.data["title"] === "string" ? page.data["title"] : page.relPath;
+                const snippet = page.body.trim().slice(0, 400);
+                if (snippet.length > 0) canonSummaries.push(`[Canon ${page.relPath}] ${title}: ${snippet}`);
+              }
+            }
+            const domains =
+              domainFilter !== undefined
+                ? [domainFilter]
+                : canonSummaries.length > 0
+                  ? [config.defaultPartition]
+                  : [];
+            const plannedPartitions = domains.map(dom => ({
+              domain: dom,
+              partition_key: explicitPartition ?? dom,
+              pending_experiences: 0,
+            }));
+            const mode = gpuOnline ? "native-gpu" : "local-hybrid";
+            const gpuBackend = gpuOnline ? "online" : "offline";
+            const payload = {
+              subcommand: "sync" as const,
+              dry_run: true,
+              mode,
+              gpu_backend: gpuBackend,
+              pending_experiences: 0,
+              canon_summaries: canonSummaries.length,
+              planned_partitions: plannedPartitions,
+              purged_source_candidates: purgedIds.length,
+            };
+            if (asJson) io.out(jsonEnvelope("memt", "ok", payload));
+            else {
+              io.out(
+                `Dry run: mode=${mode} gpu_backend=${gpuBackend} pending_experiences=0 partitions=${plannedPartitions.length}`,
+              );
+            }
+            return 0;
+          }
+
           const engine = createMemtEngine(ctx.vaultPath, { env: io.env });
           try {
-            const purgedIds = purgedEventIdsFromVaultDb(ctx.db);
+            const purgedIds = listPurgedEventIds(ctx.db);
             const purged =
               !dryRun && purgedIds.length > 0
                 ? engine.purgeSources(purgedIds)
@@ -969,7 +1408,7 @@ export const memtCommand: Command = {
     if (subcommand === "snapshot") {
       const [action, ...snapArgs] = rest;
       if (action === undefined || !["list", "verify", "export"].includes(action)) {
-        throw new UsageError("memt snapshot <list|verify|export> [options] [--json]");
+        throw new UsageError(MEMT_SUBCOMMANDS.snapshot.usage);
       }
 
       if (action === "list") {
@@ -1156,7 +1595,7 @@ export const memtCommand: Command = {
         async ctx => {
           const engine: MemtEngine = createMemtEngine(ctx.vaultPath, { env: io.env });
           try {
-            const purgedIds = purgedEventIdsFromVaultDb(ctx.db);
+            const purgedIds = listPurgedEventIds(ctx.db);
             if (purgedIds.length > 0) engine.purgeSources(purgedIds);
 
             const status = await engine.probe({ force: true });
@@ -1264,9 +1703,7 @@ export const memtCommand: Command = {
 
     if (subcommand === "deploy-check") {
       if (rest.length !== 0) {
-        throw new UsageError(
-          "memt deploy-check [--url URL] [--model memt-nano|memt-flash|memt-pro] [--require-online] [--json]",
-        );
+        throw new UsageError(MEMT_SUBCOMMANDS["deploy-check"].usage);
       }
       const rawModel = parsed.options.get("--model") ?? "memt-nano";
       if (!(MEMT_MODEL_FAMILIES as readonly string[]).includes(rawModel)) {

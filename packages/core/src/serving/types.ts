@@ -50,6 +50,12 @@ export interface ServeContext {
   requestCanon?: Map<string, import("./canon").CanonIndex>;
   /** Host-supplied MemT-1.0 operational status hook for scoped/owner health checks. */
   memtHealth?: (ctx: ServeContext) => MemtHealthSnapshot;
+  /**
+   * Host-supplied engram briefing for session packets: read-only text of at
+   * most `maxChars` under the caller's ceiling, empty when one exists but
+   * cannot fit, or null when there is none.
+   */
+  memtBriefing?: (ctx: ServeContext, input: { readonly maxChars: number }) => string | null;
 }
 
 export interface CanonChunk {

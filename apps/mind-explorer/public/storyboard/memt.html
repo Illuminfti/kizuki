@@ -17,8 +17,8 @@
 </style>
 <div class="msb">
   <div>
-    <h2 class="msb-title">MemT library</h2>
-    <p class="msb-lede">Components added to the MemT view in Wave 10. They come from public/ext/97b-w10-memt.js, so this page shows the same code the view runs. The live hero reads /api/memt. Everything else uses inputs marked <span class="msb-tag">Sample</span>.</p>
+    <h2 class="msb-title">Engrams (MemT-1.0)</h2>
+    <p class="msb-lede">Components for the living engram view. They come from public/ext/97b-w10-memt.js, so this page shows the same code the view runs. The live hero reads /api/memt. Everything else uses inputs marked <span class="msb-tag">Sample</span>.</p>
   </div>
   <div id="msb-specs" class="w10m-sb"></div>
 </div>
@@ -53,30 +53,40 @@
 
     var sampleExps = [
       { id: 's1', domain: 'Sample ops', scope_key: 'deploys', sensitivity: 'work', outcome: 'verified', confidence: 0.98, use_count: 4,
+        trace: { strength: 0.86, stability: 0.54, accessibility: 0.94, state: 'active', useCount: 4, standing: true, isLesson: false, linkCount: 3 },
         condition: 'Sample: restarting a service that owns a shared port',
         recommendation: 'Sample: wait for the port to be released before binding again, and fail loudly if it is still held after a minute.',
         verification: 'Sample: lsof shows no listener before the new process starts',
         citations: ['vault/ops/runbook.md', 'vault/ops/restart.sh'], created_at: iso(1), updated_at: iso(1) },
-      { id: 's2', domain: 'Sample design', scope_key: 'general', sensitivity: 'public', outcome: 'verified', confidence: 0.91, use_count: 0,
+      { id: 's2', domain: 'Sample design', scope_key: 'general', sensitivity: 'public', outcome: 'verified', confidence: 0.91, use_count: 2,
+        trace: { strength: 0.62, stability: 0.31, accessibility: 0.72, state: 'active', useCount: 2, standing: false, isLesson: true, linkCount: 2 },
         condition: 'Sample: a dashboard number has no source', recommendation: 'Sample: render an explicit unavailable state instead of a stand-in number.',
         verification: '', citations: [], created_at: iso(3), updated_at: iso(2) },
-      { id: 's3', domain: 'Sample video', scope_key: 'general', sensitivity: 'private', outcome: 'observed', confidence: null, use_count: null,
-        condition: 'Sample: recipe stored without a confidence score', recommendation: 'Sample: the ring is dashed, the score reads two dashes, and the card sorts last under Weakest first.',
+      { id: 's3', domain: 'Sample video', scope_key: 'general', sensitivity: 'private', outcome: 'observed', confidence: null, use_count: 0,
+        trace: { strength: 0.11, stability: 0.13, accessibility: 0.18, state: 'fading', useCount: 0, standing: false, isLesson: false, linkCount: 1 },
+        condition: 'Sample: fading engram awaiting lesson distillation', recommendation: 'Sample: strength below 15 percent moves the engram to fading and queues a question on the next dream pass.',
         verification: '', citations: [], created_at: iso(5), updated_at: iso(5) },
       { id: 's4', domain: 'Sample ops', scope_key: 'general', sensitivity: 'work', outcome: 'verified', confidence: 0.95, use_count: 1,
+        trace: { strength: 0.48, stability: 0.22, accessibility: 0.55, state: 'active', useCount: 1, standing: false, isLesson: false, linkCount: 1 },
         condition: 'Sample: long recommendation text',
         recommendation: 'Sample: recommendations longer than about 240 characters are clamped to four lines with a Show more control. ' +
           'The control is a real button with aria-expanded and aria-controls, so keyboard and screen reader users can open the full text. ' +
           'The expanded state is remembered while the view stays open, so filtering does not collapse what you were reading.',
         verification: 'Sample: press Show more and check `aria-expanded` flips to `true`', citations: ['vault/notes/clamp.md'], created_at: iso(9), updated_at: iso(4) },
       { id: 's5', domain: 'Sample ops', scope_key: 'general', sensitivity: 'work', confidence: 0.72, use_count: 0,
-        condition: 'Sample: record with no status field and a low score', recommendation: 'Sample: the status reads Unknown, never Verified, and a score under 80 turns the ring orange.',
+        trace: { strength: 0.03, stability: 0.13, accessibility: 0.04, state: 'dormant', useCount: 0, standing: false, isLesson: false, linkCount: 0 },
+        condition: 'Sample: dormant engram stays findable without crowding active hits', recommendation: 'Sample: dormant cards recede gently and lift to full contrast on hover or focus.',
         verification: '', citations: [], created_at: iso(12), updated_at: iso(12) },
     ];
-    var sampleStatus = function (total, verified) { return { mode: 'sample-mode', gpu_backend: 'sample', experiences: { total: total, verified: verified, observed: 1, failed: 0, uninternalized: total }, snapshots: { total: 0 } }; };
-    var sampleData = { status: sampleStatus(5, 3), experiences: sampleExps };
-    var truncData = { status: sampleStatus(62, 58), experiences: sampleExps };
-    var noEngineData = { status: { mode: 'unavailable', experiences: { total: 0, verified: 0 } }, experiences: sampleExps };
+    var sampleQuestions = [
+      { id: 'q1', experienceId: 's3', kind: 'lesson', status: 'open', prompt: 'This engram is fading. What did it teach you?', askedAt: iso(1), surfacedCount: 1, condition: sampleExps[2].condition, recommendation: sampleExps[2].recommendation },
+      { id: 'q2', experienceId: 's5', kind: 'fact', status: 'open', prompt: 'Is this still true?', askedAt: iso(2), surfacedCount: 2, condition: sampleExps[4].condition, recommendation: sampleExps[4].recommendation },
+    ];
+    var sampleBriefing = { text: '## Engrams (MemT-1.0)\n### Standing\n- [Sample ops] restarting a service that owns a shared port -> wait for the port to be released before binding again.\n### Lessons\n- [Sample design] render an explicit unavailable state instead of a stand-in number.', truncated: false };
+    var sampleStatus = function (total, verified) { return { mode: 'local-hybrid', gpu_backend: 'none', experiences: { total: total, verified: verified, observed: 1, failed: 0, uninternalized: total }, engrams: { active: 3, fading: 1, dormant: 1, standing: 1, lessons: 1, links: 3, open_questions: 2, capped: false }, snapshots: { total: 0 } }; };
+    var sampleData = { status: sampleStatus(5, 3), experiences: sampleExps, questions: sampleQuestions, briefing: sampleBriefing };
+    var truncData = { status: sampleStatus(62, 58), experiences: sampleExps, questions: [], briefing: null };
+    var noEngineData = { status: { mode: 'unavailable', experiences: { total: 0, verified: 0 } }, experiences: sampleExps, questions: [], briefing: null };
 
     function cardShell(exp) {
       var verif = exp.verification || '';
@@ -121,7 +131,7 @@
     out.innerHTML = html;
 
     var cards = out.querySelectorAll('#msb-cards .memt-card');
-    cards.forEach(function (el, i) { M.decorateCard(el, sampleExps[i], { usesTracked: true }); });
+    cards.forEach(function (el, i) { M.decorateCard(el, sampleExps[i], { usesTracked: true, staticPreview: true }); });
     out.querySelectorAll('.w10m-domain-bars[data-active]').forEach(function (bars) {
       var act = bars.getAttribute('data-active');
       bars.querySelectorAll('[data-k10-id]').forEach(function (b) { b.classList.toggle('is-active', b.getAttribute('data-k10-id') === act); });

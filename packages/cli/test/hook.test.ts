@@ -14,6 +14,7 @@ import { rebuildDerived } from "@kizuki/core/internal";
 import { openLedger } from "@kizuki/core/testing";
 import type { Grant } from "@kizuki/core";
 import { packetTokens } from "../../core/src/serving/packet-tokenizer";
+import { memtBriefingPort } from "../src/memt-briefing";
 import { createHelpers, fixtureConsent } from "./helpers";
 
 // These tests spawn real CLI processes; bound them for a loaded host.
@@ -287,6 +288,86 @@ describe("hook session-start output", () => {
       out: "",
     });
     expect(run.stderr).toBe("hook: nothing injected (empty)\n");
+  });
+});
+
+describe("hook session-start engram briefing", () => {
+  const registry = (vault: string) => join(vault, ".kizuki", "memt", "registry.sqlite");
+  const addEngram = (env: Record<string, string | undefined>, vault: string, condition: string, recommendation: string, sensitivity = "work") => {
+    const added = runCli(env, "--vault", vault, "memt", "engram", "add", "--domain", "ops", "--sensitivity", sensitivity, "--condition", condition, "--recommendation", recommendation, "--json");
+    expect(added.exitCode, added.stderr).toBe(0);
+    return (JSON.parse(added.stdout) as { data: { experience: { id: string } } }).data.experience.id;
+  };
+
+  test("the packet carries the briefing when engrams exist and has no such section otherwise", async () => {
+    const setup = seededVault();
+    const before = await hook(setup.env, INPUT, "--harness", "generic", "--vault", setup.vault);
+    expect(before.exitCode, before.stderr).toBe(0);
+    expect(before.stdout).toContain("Mira leads Project Atlas");
+    expect(before.stdout).not.toContain("## Engrams");
+    expect(existsSync(registry(setup.vault))).toBe(false);
+
+    const id = addEngram(setup.env, setup.vault, "when the atlas build is red", "rerun the flaky atlas suite once");
+    for (const extra of [[], ["--direct"]]) {
+      const run = await hook(setup.env, INPUT, "--harness", "generic", "--vault", setup.vault, ...extra);
+      expect(run.exitCode, run.stderr).toBe(0);
+      const lines = run.stdout.split("\n");
+      expect(lines.slice(0, 1)).toEqual(["KIZUKI CONTEXT v2"]);
+      expect(lines[4]).toBe("## Engrams");
+      expect(run.stdout).toContain(`"${id}" in "ops/general", observed: when "when the atlas build is red", do "rerun the flaky atlas suite once"`);
+      expect(run.stdout).toContain("Mira leads Project Atlas");
+      expect(packetTokens(run.stdout.replace(/\n$/, ""))).toBeLessThanOrEqual(450);
+    }
+  });
+
+  test("engrams alone are enough to inject, and a budget with no room for them injects nothing", async () => {
+    const setup = tempVault();
+    addEngram(setup.env, setup.vault, "when the release branch is cut", "freeze the schema migrations");
+    const run = await hook(setup.env, INPUT, "--harness", "claude-code", "--vault", setup.vault);
+    expect(run.exitCode, run.stderr).toBe(0);
+    const context = (JSON.parse(run.stdout) as { hookSpecificOutput: { additionalContext: string } }).hookSpecificOutput.additionalContext;
+    expect(context).toContain("## Engrams");
+    expect(context).toContain("freeze the schema migrations");
+
+    const tight = await hook(setup.env, INPUT, "--harness", "generic", "--vault", setup.vault, "--budget", "120", "--verbose");
+    expect({ code: tight.exitCode, out: tight.stdout, err: tight.stderr }).toEqual({ code: 0, out: "", err: "hook: nothing injected (empty)\n" });
+  });
+
+  test("the real daemon carries the same briefing section", async () => {
+    const setup = seededVault();
+    addEngram(setup.env, setup.vault, "when the atlas daemon restarts", "check the endpoint hint first");
+    const db = openLedger(join(setup.vault, ".kizuki", "kizuki.db"));
+    let viaDaemon: HookRun | undefined;
+    const port = memtBriefingPort(setup.env);
+    let daemonBriefings = 0;
+    try {
+      db.query("UPDATE schedules SET enabled=0 WHERE rail <> 'sync'").run();
+      await runServeDaemon(db, setup.vault, {
+        once: true,
+        rails: ["sync"],
+        memtBriefing: (ctx, input) => {
+          daemonBriefings += 1;
+          return port(ctx, input);
+        },
+        acquireRuntime: async () => ({
+          hooks: {
+            sync: async () => {
+              viaDaemon = await hook(setup.env, INPUT, "--harness", "generic", "--vault", setup.vault);
+              return { events_synced: 0, events_stored: 0, events_duplicate: 0, events_self_skipped: 0, errors: [] };
+            },
+          },
+          close: async () => {},
+        }),
+      });
+    } finally {
+      db.close();
+    }
+    const direct = await hook(setup.env, INPUT, "--harness", "generic", "--vault", setup.vault, "--direct");
+    expect(viaDaemon?.exitCode, viaDaemon?.stderr).toBe(0);
+    expect(daemonBriefings).toBe(1);
+    const section = (out: string) => out.slice(out.indexOf("## Engrams"), out.indexOf("\n## ", out.indexOf("## Engrams") + 1));
+    expect(section(viaDaemon!.stdout)).toContain("check the endpoint hint first");
+    expect(section(viaDaemon!.stdout)).toBe(section(direct.stdout));
   });
 });
 
@@ -763,13 +844,13 @@ const qualified =
   })();
 
 describe("hook session-start as an enrolled agent", () => {
-  function enrolled() {
+  function enrolled(grant: Grant = GRANT) {
     const setup = seededVault();
     const credentials = join(setup.vault, ".kizuki", "agent-credentials");
     mkdirSync(credentials, { mode: 0o700 });
     const tokenRef = `file:${join(credentials, "helper.credential")}`;
     const grantPath = join(setup.root, "grant.json");
-    writeFileSync(grantPath, JSON.stringify(GRANT), { mode: 0o600 });
+    writeFileSync(grantPath, JSON.stringify(grant), { mode: 0o600 });
     const added = runCli(
       setup.env,
       "--vault",
@@ -856,6 +937,27 @@ describe("hook session-start as an enrolled agent", () => {
         expect(run.stdout + run.stderr).not.toContain(token);
       } finally {
         daemon.stop();
+      }
+    },
+  );
+
+  test.if(qualified)(
+    "an agent's briefing stays under its ceiling and needs the grants engram recall needs",
+    async () => {
+      for (const [grant, expected] of [
+        [{ ...GRANT, ceiling: "public", tools: ["context_packet", "search"] }, ["public runbook step"]],
+        [GRANT, []],
+      ] as const) {
+        const f = enrolled(grant as Grant);
+        for (const [sensitivity, text] of [["public", "public runbook step"], ["work", "work runbook step"], ["private", "private runbook step"]]) {
+          const added = runCli(f.env, "--vault", f.vault, "memt", "engram", "add", "--domain", "ops", "--sensitivity", sensitivity!, "--condition", `when ${sensitivity} applies`, "--recommendation", text!, "--json");
+          expect(added.exitCode, added.stderr).toBe(0);
+        }
+        const run = await hook(f.env, INPUT, "--harness", "generic", "--token-ref", f.tokenRef, "--vault", f.vault, "--direct");
+        expect(run.exitCode, run.stderr).toBe(0);
+        const shown = ["public runbook step", "work runbook step", "private runbook step"].filter(text => run.stdout.includes(text));
+        expect(shown).toEqual([...expected]);
+        expect(run.stdout.includes("## Engrams")).toBe(expected.length > 0);
       }
     },
   );

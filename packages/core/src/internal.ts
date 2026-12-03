@@ -2,6 +2,7 @@
  * Composition-root opener. Not the public policy boundary: callers still go
  * through accept, purge, ingest, and the receipted writer for mutation.
  */
+export { listPurgedEventIds } from "./ledger/purge";
 export { LEDGER_SCHEMA_VERSION, openLedger, openLedgerForServing } from "./ledger/db";
 export { ledgerAccepted, readLedgerMark, sealLedger } from "./ledger/mark";
 export {
@@ -39,4 +40,6 @@ export { CANON_RECOVERY_RESOLUTIONS_PATH, readCanonRecoveryResolutions } from ".
 export type { CanonRecoveryResolutionRecord } from "./canon/stage-recovery";
 export { trimServingCaches } from "./serving/canon";
 export { packetTokens } from "./serving/packet-tokenizer";
+export { createEngramEvidenceAuthorizer } from "./serving/engram-auth";
+export type { EngramAuthCandidate } from "./serving/engram-auth";
 export type { MemtHealthSnapshot } from "./serving/types";

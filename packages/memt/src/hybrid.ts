@@ -13,7 +13,19 @@ import {
 } from "./db";
 import type { MemtSensitivity } from "./db";
 import { ExperienceBank } from "./experience";
-import type { ExperienceRecord, ExperienceSearchHit } from "./experience";
+import type {
+  AnswerQuestionInput,
+  AnswerQuestionResult,
+  ConsolidatePassInput,
+  EngramBriefingInput,
+  EngramQuestion,
+  ExperienceRecord,
+  ExperienceSearchHit,
+  OpenQuestionsInput,
+  SurfaceQuestionInput,
+} from "./experience";
+import type { EngramBriefing } from "./briefing";
+import type { EngramParams } from "./engram";
 import { CollaborationSliceStore } from "./collaboration";
 import type {
   CollaborationSlice,
@@ -264,11 +276,14 @@ export interface HybridRecallItem {
   readonly title?: string;
   readonly citations: readonly string[];
   readonly experience?: ExperienceRecord;
+  /** Set only on an engram reached through links; it always ranks below every id in `litBy`. */
+  readonly via?: "link";
+  readonly litBy?: readonly string[];
 }
 
 export interface FuseHybridRecallInput {
   readonly system2Hits: readonly System2EvidenceHit[];
-  readonly experienceHits: readonly ExperienceSearchHit[];
+  readonly experienceHits: readonly Omit<ExperienceSearchHit, "trace">[];
   readonly sensitivityCeiling: MemtSensitivity;
   readonly memtSynthesis?: MemtLatentSynthesis | null;
   readonly mode?: "native-gpu" | "local-hybrid";
@@ -418,7 +433,20 @@ export function fuseHybridRecall(
       title: `${exp.domain}/${exp.scope_key}`,
       citations: Object.freeze(citations),
       experience: exp,
+      ...(hit.via === "link" ? { via: "link" as const, litBy: hit.litBy ?? [] } : {}),
     });
+  }
+
+  const directScore = new Map<string, number>();
+  for (const item of expItems) {
+    if (item.via === undefined) directScore.set(item.experience!.id, item.score);
+  }
+  for (let i = 0; i < expItems.length; i += 1) {
+    const item = expItems[i]!;
+    if (item.via !== "link") continue;
+    let cap = item.score;
+    for (const root of item.litBy ?? []) cap = Math.min(cap, directScore.get(root) ?? cap);
+    if (cap < item.score) expItems[i] = { ...item, score: cap };
   }
 
   const fused: HybridRecallItem[] = [];
@@ -458,6 +486,7 @@ export function fuseHybridRecall(
 
   fused.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
+    if ((a.via === "link") !== (b.via === "link")) return a.via === "link" ? 1 : -1;
     return a.id.localeCompare(b.id);
   });
 
@@ -498,6 +527,25 @@ export interface MemtHybridRecallInput {
   readonly limit?: number;
   readonly includeSynthesis?: boolean;
   readonly maxSynthesisTokens?: number;
+  readonly now?: Date;
+  /** Read-side override of the engine's engram dynamics, for evaluation. */
+  readonly engramParams?: Partial<EngramParams>;
+  /** Spreading activation over links; default on. */
+  readonly spreading?: boolean;
+}
+
+export interface ConsolidateInput extends ConsolidatePassInput {
+  /** Source refs the caller found purged; they are purged here first, through `purgeSources`. */
+  readonly purgedSourceRefs?: readonly string[];
+}
+
+export interface ConsolidateReport {
+  readonly examined: number;
+  readonly linksFormed: number;
+  readonly questionsQueued: number;
+  readonly questionsRetired: number;
+  /** Engrams removed by the purge catch-up, lessons included. */
+  readonly purged: number;
 }
 
 export interface InternalizePartitionInput {
@@ -527,6 +575,7 @@ export interface MemtPurgeResult {
   readonly experiences: {
     readonly purgedIds: readonly string[];
     readonly purgedCount: number;
+    readonly visiblePurgedCount?: number;
   };
   readonly collaboration: PurgeCollaborationResult;
 }
@@ -539,6 +588,8 @@ export interface MemtEngineOptions {
   readonly fetch?: typeof fetch;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly now?: () => number;
+  /** Engram dynamics for both the write and the read path of this engine's bank. */
+  readonly engramParams?: Partial<EngramParams>;
 }
 
 export class MemtEngine {
@@ -576,7 +627,10 @@ export class MemtEngine {
 
     const dbPath = options.dbPath ?? this.config.registryPath;
     this.db = openMemtRegistryDb(dbPath);
-    this.experiences = new ExperienceBank({ db: this.db });
+    this.experiences = new ExperienceBank({
+      db: this.db,
+      ...(options.engramParams !== undefined ? { engramParams: options.engramParams } : {}),
+    });
     this.snapshots = new SnapshotCustodyRegistry({ db: this.db });
     this.collaboration = new CollaborationSliceStore({ db: this.db });
 
@@ -701,17 +755,26 @@ export class MemtEngine {
   async recall(input: MemtHybridRecallInput): Promise<HybridRecallResult> {
     const degraded: string[] = [];
 
-    const expHits = this.experiences.searchExperiences({
-      query: input.query,
+    const filters = {
       sensitivityCeiling: input.sensitivityCeiling,
       ...(input.domain !== undefined ? { domain: input.domain } : {}),
       ...(input.scopeKey !== undefined ? { scopeKey: input.scopeKey } : {}),
+      ...(input.now !== undefined ? { now: input.now } : {}),
+      ...(input.engramParams !== undefined ? { engramParams: input.engramParams } : {}),
+    };
+    const expHits = this.experiences.searchExperiences({
+      ...filters,
+      query: input.query,
       ...(input.queryVector !== undefined
         ? { queryVector: input.queryVector }
         : {}),
       limit: input.limit ?? 10,
       rrfK: this.config.rrfK,
     });
+    const recalledHits =
+      input.spreading === false
+        ? expHits
+        : this.experiences.spreadActivation({ ...filters, hits: expHits });
 
     let synthesis: MemtLatentSynthesis | null = null;
     const wantSynthesis = input.includeSynthesis ?? true;
@@ -751,7 +814,7 @@ export class MemtEngine {
 
     return fuseHybridRecall({
       system2Hits: input.system2Hits ?? [],
-      experienceHits: expHits,
+      experienceHits: recalledHits,
       sensitivityCeiling: input.sensitivityCeiling,
       memtSynthesis: synthesis,
       mode: this.gpuOnline ? "native-gpu" : "local-hybrid",
@@ -964,12 +1027,48 @@ export class MemtEngine {
     return this.collaboration.compileSlice(input);
   }
 
-  purgeSources(sourceIds: readonly string[]): MemtPurgeResult {
+  /**
+   * The consolidation pass: purge catch-up for the refs the caller supplies,
+   * then the bank's bounded link discovery and question queueing. A system
+   * action that marks no lived hour.
+   */
+  consolidate(input: ConsolidateInput = {}): ConsolidateReport {
+    const purgedExperiences =
+      input.purgedSourceRefs !== undefined && input.purgedSourceRefs.length > 0
+        ? this.purgeSources(
+            input.purgedSourceRefs,
+            input.sensitivityCeiling === undefined ? undefined : { sensitivityCeiling: input.sensitivityCeiling },
+          ).experiences
+        : null;
+    const purged = purgedExperiences === null ? 0 : (purgedExperiences.visiblePurgedCount ?? purgedExperiences.purgedCount);
+    return { ...this.experiences.consolidate(input), purged };
+  }
+
+  openQuestions(input: OpenQuestionsInput): EngramQuestion[] {
+    return this.experiences.openQuestions(input);
+  }
+
+  surfaceQuestion(input: SurfaceQuestionInput): EngramQuestion | null {
+    return this.experiences.surfaceQuestion(input);
+  }
+
+  answerQuestion(input: AnswerQuestionInput): AnswerQuestionResult {
+    return this.experiences.answerQuestion(input);
+  }
+
+  briefing(input: EngramBriefingInput): EngramBriefing {
+    return this.experiences.briefing(input);
+  }
+
+  purgeSources(
+    sourceIds: readonly string[],
+    options?: { readonly sensitivityCeiling?: MemtSensitivity },
+  ): MemtPurgeResult {
     const snapshots = this.snapshots.invalidateForPurgedSources(sourceIds);
     for (const partitionKey of snapshots.invalidatedPartitions) {
       this.loadedSnapshotByPartition.delete(partitionKey);
     }
-    const experiences = this.experiences.purgeBySourceRefs(sourceIds);
+    const experiences = this.experiences.purgeBySourceRefs(sourceIds, options);
     const collaboration = this.collaboration.purgeBySourceRefs(sourceIds);
     return { snapshots, experiences, collaboration };
   }

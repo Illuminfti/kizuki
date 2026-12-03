@@ -10,7 +10,7 @@ Every fresh agent starts cold. Kizuki turns the sources you choose into a local,
 
 Local-first · Source-linked · Reversible · Harness-neutral
 
-[How it works](#how-kizuki-works) · [Quick start](#quick-start) · [Frontends](#optional-frontends) · [Agents](#bring-your-agents) · [Architecture](#architecture) · [Vision](#the-vision) · [Status](#status)
+[What's new](#whats-new) · [How it works](#how-kizuki-works) · [Quick start](#quick-start) · [Frontends](#optional-frontends) · [Agents](#bring-your-agents) · [Architecture](#architecture) · [Vision](#the-vision) · [Status](#status)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563eb)](LICENSE)
 [![Release: 1.0.2](https://img.shields.io/badge/release-1.0.2-64748b)](#status)
@@ -19,6 +19,13 @@ Local-first · Source-linked · Reversible · Harness-neutral
 </div>
 
 ---
+
+## What's new
+
+- **Engram living memory (`@kizuki/memt`):** Stored memories are now **engrams** with a per-scope lived clock, two-timescale traces (fast recall lift separated from slow retention strength), competitor interference demotion, associative links with 2-hop spreading activation, pull-based lessons and fact checks for fading engrams, deterministic `kizuki memt dream` consolidation with fail-closed purge catch-up, and read-only continuity briefings wired into `context_packet` (`purpose=session`) and `kizuki hook session-start`. All new verbs run on the existing `memt_experience` MCP tool under existing grants and sensitivity ceilings; `kizuki memt engram` is the canonical CLI command with `experience` retained as a backward-compatible alias.
+- **Downloadable Mac app for Mind OS Rune:** The native Rust GPU desktop client in [`apps/mind-rune`](apps/mind-rune/README.md) is now packaged as an Apple Silicon macOS app (`Kizuki Mind OS`, `.dmg` and `.zip` on GitHub Releases). It launches immediately on a built-in snapshot with no server required and connects to a local Mind Explorer at `http://127.0.0.1:8797` when running. Builds are ad-hoc signed and not notarized yet (see [first-launch steps](apps/mind-rune/README.md#first-launch)); Intel builds are not published yet.
+- **Mind Explorer Wave 10 & living Engram view:** [`apps/mind-explorer`](apps/mind-explorer/README.md) ships the quiet single-plane shell, Wave 10 component kit, Auto-Ontology Studio (`Alt+O`), and the Engrams workspace (dual-timescale Strength and Recall Lift trace gauges, read-only open questions deck with inline lesson distillation and fact verdicts, session continuity briefing drawer, and explicit Dream / Pin / Mark-used actions).
+- **Compiled semantic ontology (`@kizuki/ontology`):** Zero-model local ontology compilation (`<vault>/.kizuki/ontology.sqlite`) with pre-flight answerability grading, multi-hop join paths, sticky owner certifications, Apache Ossie YAML export, and four derived-grant MCP tools (bringing the stdio MCP surface to 18 tools total).
 
 ## The reset problem
 
@@ -57,7 +64,7 @@ On top of that substrate, 1.0 ships the first world-model layer:
 - **Receipted cross-client correction:** `kizuki tell --world-claim` and MCP `correct` supersede a world claim with a receipt that `undo` reverses. A second authorized client sees the correction on its next read.
 - **Shared world-reader baseline:** This checkout implements current evidence and recorded-time history reads, shared/resumed views, **World Slice**, **World Diff**, domain readers, captured **ArtifactVersions**, **Outcomes**, **Attention**, a frozen uncalibrated **Forecast** baseline, and **Atlas** on that same authorization-bound world reader.
 - **Opt-in local CPU semantic retrieval:** Lexical FTS works with zero setup. [`deploy/local-embed`](deploy/local-embed/README.md) provides an opt-in, loopback-only local CPU embedding service paired with `kizuki.retrieval.embedded-pg` (off by default).
-- **Dual-system procedural memory (`@kizuki/memt`):** `kizuki memt` and four MemT MCP tools store and retrieve verified procedural experiences under sensitivity ceilings and purge-custody tracking, falling back automatically to `local-hybrid` mode when no GPU server is configured.
+- **Living engram memory (`@kizuki/memt`):** `kizuki memt` (`engram`, `questions`, `answer`, `dream`, `brief`, `recall`, `status`, `sync`, `snapshot`, `deploy-check`) and four MemT MCP tools store, reinforce, link, consolidate, and retrieve verified engrams under sensitivity ceilings and purge-custody tracking, falling back automatically to `local-hybrid` mode when no GPU server is configured. Session packets and `kizuki hook session-start` lead with a bounded, read-only engram continuity briefing.
 
 **Explicit boundaries:** Implementation and extraction activation are separate. Extraction for **Question, Person, Skill, Framework, Procedure, Commitment, and Decision** stays gated (disabled by default) pending real-model qualification. See [Current implementation and limits](docs/CURRENT.md) for the exact breakdown. Synthetic cross-client integration coverage is documented in the [golden journey](docs/world/golden-journey.md) and is not a live-account or model-quality claim. Adaptive domain expansion and task-aware collaboration remain [v2 requirements](docs/v2-adaptive-collaboration.md). **No roadmap concept becomes a public feature until its implementation exists.** Owner decision **D23 (2026-09-23)** set the 1.0.0 launch bar at the world model as built and Telegram native sign-in.
 
@@ -139,7 +146,7 @@ Importing does **not** write canon. Without a configured model, expect `canon wr
 ### Optional add-ons
 
 - **Local CPU semantic search (opt-in, off by default):** Run the bundled loopback-only CPU embedding service in [`deploy/local-embed`](deploy/local-embed/README.md) (`BAAI/bge-small-en-v1.5`, 384d, OpenAI and Ollama wire contracts) and configure `kizuki.retrieval.embedded-pg` with `kizuki.embedding.local-http` in `<vault>/.kizuki/serve.toml`. See [semantic retrieval setup and limits](docs/cli.md#semantic-retrieval-embedding-port).
-- **Dual-system procedural memory (`@kizuki/memt`):** Use `kizuki memt status`, `kizuki memt experience add`, and `kizuki memt recall` to store and retrieve verified procedural experiences under sensitivity ceilings and purge-custody tracking. Without a GPU backend, MemT runs automatically in `local-hybrid` mode; when an optional MemT-1.0 SGLang GPU server is online, `kizuki memt sync` internalizes experiences into verified `.safetensors` KV snapshots. See [`kizuki memt`](docs/cli.md#memt).
+- **Living engram memory (`@kizuki/memt`):** Use `kizuki memt status`, `kizuki memt engram add`, `kizuki memt engram used`, `kizuki memt dream`, `kizuki memt brief`, and `kizuki memt recall` to store, reinforce, consolidate, and retrieve engrams under sensitivity ceilings and purge-custody tracking (`experience` stays an alias of `engram`). Without a GPU backend, MemT runs automatically in `local-hybrid` mode; when an optional MemT-1.0 SGLang GPU server is online, `kizuki memt sync` internalizes engrams into verified `.safetensors` KV snapshots. See [`kizuki memt`](docs/cli.md#memt).
 - **Compiled semantic ontology (`@kizuki/ontology`):** Zero-model, local-first semantic layer (`<vault>/.kizuki/ontology.sqlite`) with incremental compilation, prefix/twin term-family detection, data-confirmed semantic join paths, pre-flight answerability and coverage grading (`kizuki ontology check` / MCP `ontology_check_answerable`), sticky owner certifications with undoable receipts, and Apache Ossie YAML/JSON import and export (`kizuki ontology export --format ossie-yaml`).
 - **Optional rich frontends (`apps/mind-explorer` and `apps/mind-rune`):** Standalone web and native Rust GPU workspaces for browsing a local Kizuki vault. See [Optional frontends](#optional-frontends) below.
 
@@ -151,8 +158,8 @@ Importing does **not** write canon. Without a configured model, expect `canon wr
 
 | Frontend | Path | Stack | What it provides |
 | --- | --- | --- | --- |
-| **Mind Explorer (Web)** | [`apps/mind-explorer`](apps/mind-explorer/README.md) | Bun HTTP server + zero-dependency browser UI | Local-only multi-view workspace (Today, Flow Deck, Board, People, Taste, Codex, AI Live), sub-millisecond cached reads, live SSE delta stream, `Cmd+K` command palette, `Alt+O` Auto-Ontology Studio (compiler, pre-flight answerability checker, join-path tracer, one-click certification, Ossie YAML export), `Alt+I` local AI process observatory, `Alt+U` tactile UI studio drawer, and WCAG-audited dark/light themes. |
-| **Mind OS Rune (Native GPU)** | [`apps/mind-rune`](apps/mind-rune/README.md) | Rust (`#![forbid(unsafe_code)]`) + Anomaly Rune GPU | Native macOS/Linux desktop client with unified macOS titlebar, anodized graphite dark and warm-neutral porcelain light palettes, Flow Deck Sankey ribbons, 3-pane Board workspace, Today 24h Day Dial, Mind 8-axis Taste Radar + log-time People Cadence ribbon, AI Live conduit manifold, and automated headless restraint checks. |
+| **Mind Explorer (Web)** | [`apps/mind-explorer`](apps/mind-explorer/README.md) | Bun HTTP server + zero-dependency browser UI | Local-only multi-view workspace (Today, Flow Deck, Board, People, Taste, Codex, Engrams, AI Live), sub-millisecond cached reads, live SSE delta stream, `Cmd+K` command palette, living Engrams view (dual-timescale trace gauges, fading question deck, continuity briefing, Dream pass), `Alt+O` Auto-Ontology Studio, `Alt+I` local AI process observatory, `Alt+U` tactile UI studio drawer, and WCAG-audited dark/light themes. |
+| **Mind OS Rune (Native GPU)** | [`apps/mind-rune`](apps/mind-rune/README.md) | Rust (`#![forbid(unsafe_code)]`) + Anomaly Rune GPU | Downloadable Apple Silicon macOS app (`.dmg` / `.zip`) and build-from-source desktop client with unified macOS titlebar, anodized graphite dark and warm-neutral porcelain light palettes, Flow Deck Sankey ribbons, 3-pane Board workspace, Today 24h Day Dial, Mind 8-axis Taste Radar + log-time People Cadence ribbon, AI Live conduit manifold, and automated headless restraint checks. |
 
 ### Run Mind Explorer (Web)
 
@@ -163,9 +170,11 @@ cd apps/mind-explorer
 KIZUKI_VAULT=/path/to/your/vault bun run start
 ```
 
-### Run Mind OS Rune (Native GPU desktop)
+### Download or run Mind OS Rune (Native GPU desktop)
 
-Build with Cargo and connect to a running `apps/mind-explorer` instance (or pass `--offline` to preview with the bundled synthetic snapshot):
+**Download for macOS (Apple Silicon):** Kizuki Mind OS is packaged as a standalone Mac app (`kizuki-mind-os-<version>-<commit>-macos-arm64.dmg` and matching `.zip` + `.SHA256SUMS`) on [GitHub Releases](https://github.com/Illuminfti/kizuki/releases). Drag **Kizuki Mind OS.app** to Applications and open it: it launches immediately on a built-in synthetic snapshot with no server required and connects to a local Mind Explorer at `http://127.0.0.1:8797` whenever one is running. Because the app is ad-hoc signed and not notarized yet, allow the first launch once in **System Settings > Privacy & Security** ([first-launch steps](apps/mind-rune/README.md#first-launch)). There is no Intel macOS download yet.
+
+**Run from source (macOS or Linux):** Build with Cargo and connect to a running `apps/mind-explorer` instance (or pass `--offline` to preview with the bundled synthetic snapshot):
 
 ```bash
 cd apps/mind-rune
@@ -370,16 +379,16 @@ Full harness recipes, troubleshooting, and security invariants live in the [harn
 | | `world_view` | Read Concept and Situation cards plus implemented world operations (`slice`, `diff`, evidence/history/domain reads) with explicit coverage gaps. | `world_view` |
 | **Core Write (2)** | `propose` | File a source-linked claim (including typed outcome predicates) for the receipted writer. No unrestricted `put_page`. | `propose` |
 | | `correct` | Relay an owner correction against a `ClaimRef`, `ClaimGroupRef`, or `RawSubjectRef` with `dry_run`, optional `refreshWorld`, and an undoable receipt. | `correct` |
-| **`@kizuki/memt` (4)** | `memt_status` | Inspect MemT-1.0 mode (`local-hybrid` or `native-gpu`), active partitions, experience stats, and purge custody. | Derived: `system_health` |
-| | `memt_recall` | Fuse authorized System 2 Kizuki evidence with System 1 procedural experiences under the caller's sensitivity ceiling. | Derived: `search` + `context_packet` |
-| | `memt_experience` | Record, search, or verify scoped procedural experiences (`action=record\|search\|verify`). | Derived: `propose` (or `search` + `context_packet` for read-only `search`) |
+| **`@kizuki/memt` (4)** | `memt_status` | Inspect MemT-1.0 mode (`local-hybrid` or `native-gpu`), active partitions, engram stats, and purge custody. | Derived: `system_health` |
+| | `memt_recall` | Fuse authorized System 2 Kizuki evidence with living engrams (traces + 2-hop spreading activation) and collaboration slices under the caller's sensitivity ceiling. | Derived: `search` + `context_packet` |
+| | `memt_experience` | Record, search, verify, reinforce (`used`), pin (`standing`), inspect (`trace`), link, consolidate, list/surface questions, and answer fading engrams, plus collaboration facets/handoffs (`progress`). | Derived: `propose` (or `search` + `context_packet` for read-only `search`, `questions`, `trace`, `progress`; `questions` increments surfacing only with `propose` or owner access) |
 | | `memt_snapshot` | Inspect `.safetensors` purge custody or internalize authorized partitions into MemT-1.0 KV snapshots (`action=inspect\|check\|export\|sync`). | Derived: `system_health` + `propose` |
 | **`@kizuki/ontology` (4)** | `ontology_status` | Inspect compiled semantic ontology stats (terms, certified count, term families, data-confirmed relations, metrics, readiness). | Derived: `system_health` |
 | | `ontology_search` | Two-tier budget-bounded semantic retrieval over compiled ontology terms, relations, and metrics under caller ceiling and subject scope. | Derived: `search` + `context_packet` |
 | | `ontology_check_answerable` | Pre-flight answerability and coverage check returning verdict, coverage ratio, resolved terms, multi-hop join paths, and explicit missing gaps. | Derived: `search` + `context_packet` |
 | | `ontology_certify` | Certify or refine an ontology term definition and synonyms with an auditable receipt that survives incremental recompiles. | Derived: `propose` |
 
-- **Zero widening for procedural memory:** The four `@kizuki/memt` tools inherit the caller's existing core tool allowlist and sensitivity ceiling rather than introducing a parallel permission model. Without a GPU backend online, MemT automatically runs in `local-hybrid` mode; `context_packet` also enriches briefs best-effort with matching verified/observed experiences when budget remains. See [`kizuki memt`](docs/cli.md#memt).
+- **Zero widening for engram memory:** The four `@kizuki/memt` tools inherit the caller's existing core tool allowlist and sensitivity ceiling rather than introducing a parallel permission model. Without a GPU backend online, MemT automatically runs in `local-hybrid` mode; `context_packet` (`purpose=session`) leads with the bounded, read-only engram continuity briefing when engrams exist. See [`kizuki memt`](docs/cli.md#memt).
 - **Principal-bound world references:** Every object token and cursor returned by `world_view` (including bounded [World Slices](docs/world/slice.md)) is cryptographically bound to the calling principal and grant epoch. Changing or revoking a grant invalidates prior tokens; foreign, erased, or inaccessible references return `not_found` rather than leaking existence.
 
 ### What a `SessionStart` hook injects
@@ -628,16 +637,17 @@ A capability is not finished if one surface is excellent and the other two are a
 | Layer | Readiness | What 1.0.2 supports and where the line sits |
 | --- | --- | --- |
 | **Capture** | Shipped (unqualified live accounts) | Local folders, exports, offline Screenpipe, coding transcripts, ICS, and selected sign-in connectors. Live-account qualification remains unrun on this revision. |
-| **Recall & MCP** | Shipped | Model-free lexical FTS search, bounded context packets, `kizuki hook session-start`, and 14 scoped stdio MCP tools (10 core + 4 MemT). |
+| **Recall & MCP** | Shipped | Model-free lexical FTS search, bounded context packets with engram continuity briefings, `kizuki hook session-start`, and 18 scoped stdio MCP tools (10 core + 4 MemT + 4 ontology). |
 | **Local semantic search** | Shipped (opt-in) | Loopback-only local CPU embedding service (`deploy/local-embed`) + `kizuki.retrieval.embedded-pg`. Off by default; live model-quality qualification unrun. |
 | **Claims** | Shipped | Source-linked working claims with authority precedence, confidence, validity, sensitivity ceilings, and supersession. |
 | **Autonomous canon** | Shipped (model required) | Single receipted autonomous writer with conversational correction (`kizuki tell` / MCP `correct`), audit trail, and receipt-backed undo. |
 | **World model: Concepts & Situations** | Shipped (model required) | Default typed extraction when a model and grant exist; `kizuki world`, MCP/HTTP `world_view`, `kizuki app` World views, and reversible world-claim correction. |
 | **World reader operations** | Shipped | Shared authorization-bound reader for evidence/history, shared/resumed views, World Slice, World Diff, domain readers, captured ArtifactVersions, Outcomes, Attention, frozen forecast baseline, and Atlas. |
 | **World extraction (7 other kinds)** | Gated | Extraction activation for Question, Person, Skill, Framework, Procedure, Commitment, and Decision stays disabled by default pending real-model qualification. |
-| **Procedural memory (`@kizuki/memt`)** | Shipped | `kizuki memt` and 4 MCP tools with sensitivity ceilings, purge-custody tracking, automatic `local-hybrid` fallback without a GPU, and optional `native-gpu` KV snapshots. |
+| **Engram living memory (`@kizuki/memt`)** | Shipped | `kizuki memt` (`engram`, `questions`, `answer`, `dream`, `brief`, `recall`, `status`, `sync`, `snapshot`) and 4 MCP tools with per-scope lived clock, two-timescale traces, interference, spreading activation, pull-based lessons, sensitivity ceilings, purge-custody tracking, automatic `local-hybrid` fallback without a GPU, and optional `native-gpu` KV snapshots. |
+| **Compiled ontology (`@kizuki/ontology`)** | Shipped | Zero-model local SQLite ontology compiler, pre-flight answerability checker, join-path tracer, sticky owner certifications, Ossie YAML export, and 4 derived-grant MCP tools. |
 | **Operations** | Shipped | Loopback `serve` daemon, `doctor` diagnostics, live backups/exports/restores, and rebuildable retrieval indexes. |
-| **Packaging** | Shipped (unsigned) | Source execution (`Bun 1.3.14`) and unsigned Linux x64 baseline release archive (macOS arm64 remains an unsigned candidate). No npm package and no signed installer. |
+| **Packaging** | Shipped (unsigned) | Source execution (`Bun 1.3.14`), unsigned Linux x64 baseline CLI release archive, and ad-hoc signed Apple Silicon macOS `.dmg`/`.zip` for Mind OS Rune (`apps/mind-rune`). No npm package and no notarized installer. |
 | **Adaptive collaboration** | Roadmap (v2) | Deeper domain world models and task-aware collaboration through World Slices remain [v2 requirements](docs/v2-adaptive-collaboration.md). |
 
 ## What Kizuki is not
@@ -674,7 +684,7 @@ bun run verify
 
 [Beacon](https://github.com/Asymptote-Labs/agent-beacon) informed the agent-run evidence capture seam. Kizuki's [local Beacon importer](docs/beacon-import.md) reads selected snapshots; Beacon is not installed or bundled.
 
-The hybrid retrieval recipe and entity-graph walk are a permitted fork of [GBrain](https://github.com/garrytan/gbrain) at public commit `8c70f6255047a7647adb30b1d6333a48068d9fa5`, vendored under `packages/retrieval-pg/vendor/`. It is not a registry dependency. Rerank and local GGUF remain Kizuki's own work. [Upstream policy and attribution](docs/upstream-policy.md)
+The hybrid retrieval recipe and entity-graph walk are a permitted fork of [GBrain](https://github.com/garrytan/gbrain) at public commit `8c70f6255047a7647adb30b1d6333a48068d9fa5`, vendored under `packages/retrieval-pg/vendor/`. It is not a registry dependency. Rerank and local GGUF remain Kizuki's own work. Living engram mechanics in `@kizuki/memt` (lived-time fading, use-reinforced traces, associative links, spreading activation, and pull-based distillation) were inspired by Mnemos (Apache-2.0) and implemented from scratch in TypeScript with no copied code. [Upstream policy and attribution](docs/upstream-policy.md)
 
 ## License
 

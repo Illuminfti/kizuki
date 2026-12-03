@@ -63,6 +63,19 @@ export interface AppMemtExperienceItem {
     has_embedding: boolean;
     updated_at: string;
     score?: number;
+    trace?: AppMemtEngramTrace;
+}
+/** An engram's derived trace, projected read-only to the time of the request. */
+export interface AppMemtEngramTrace {
+    state: 'active' | 'fading' | 'dormant';
+    strength: number;
+    stability: number;
+    accessibility: number;
+    use_count: number;
+    last_used_at: string | null;
+    standing: boolean;
+    is_lesson: boolean;
+    link_count: number;
 }
 export interface AppMemtExperiencesResponse {
     experiences: AppMemtExperienceItem[];

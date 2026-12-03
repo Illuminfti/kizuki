@@ -82,6 +82,122 @@ const CONNECT_CONSENT_HELP: Readonly<Record<ConnectConsentAction, HelpTopic>> = 
   ),
 };
 
+export const MEMT_SCHEMA = {
+  options: [
+    "--domain",
+    "--scope-key",
+    "--partition",
+    "--ceiling",
+    "--sensitivity",
+    "--limit",
+    "--condition",
+    "--recommendation",
+    "--verification",
+    "--outcome",
+    "--confidence",
+    "--min-confidence",
+    "--citation",
+    "--taint",
+    "--out",
+    "--name",
+    "--url",
+    "--model",
+    "--ids",
+    "--session",
+    "--id",
+    "--from",
+    "--to",
+    "--relation",
+    "--question",
+    "--text",
+    "--verdict",
+    "--replacement-recommendation",
+    "--max-chars",
+  ],
+  flags: [
+    "--json",
+    "--dry-run",
+    "--uninternalized",
+    "--no-synthesis",
+    "--include-canon-summaries",
+    "--require-online",
+    "--on",
+    "--off",
+  ],
+  defaults: {
+    "--ceiling": "private",
+    "--sensitivity": "work",
+    "--limit": "10",
+    "--outcome": "observed",
+    "--max-chars": "2000",
+  },
+  bounds: {
+    "--ceiling": "public|work|personal|private",
+    "--sensitivity": "public|work|personal|private",
+    "--limit": "1..100",
+    "--outcome": "verified|observed|failed|superseded",
+    "--confidence": "0..1",
+    "--min-confidence": "0..1",
+    "--taint": "clean|stale|purged_invalidated",
+    "--model": "memt-nano|memt-flash|memt-pro",
+    "--ids": "1..100 comma-separated engram ids",
+    "--relation": "supports|contradicts",
+    "--verdict": "still_true|changed|no_longer_true|unsure|skip",
+    "--max-chars": "200..20000",
+  },
+} as const satisfies CommandHelpSchema;
+
+/** One usage line and summary per `memt` subcommand; `experience` is an alias of `engram`. */
+export const MEMT_SUBCOMMANDS = {
+  status: {
+    usage: "memt status [--json]",
+    summary: "read-only MemT mode, engram counts by state, links, open questions and snapshot custody; never creates the registry",
+  },
+  recall: {
+    usage: "memt recall <query> [--domain D] [--scope-key S] [--partition P] [--ceiling L] [--limit N] [--no-synthesis] [--json]",
+    summary: "hybrid recall over canon, capture and engrams, with each engram's trace and the link that lit it",
+  },
+  engram: {
+    usage: "memt engram <add|list|search|verify|used|standing|trace|link> [options] [--json]",
+    summary: "record, list, search and verify engrams, report their use in a session, mark them standing, read their trace and link them; `experience` is an alias",
+  },
+  questions: {
+    usage: "memt questions [--scope-key S] [--domain D] [--ceiling L] [--limit N] [--json]",
+    summary: "list open questions about fading engrams and show the oldest one in full; showing it counts as one surfacing, and a question shown 3 times unanswered retires",
+  },
+  answer: {
+    usage: "memt answer --question ID (--text T | --verdict still_true|changed|no_longer_true|unsure|skip) [--replacement-recommendation R] --session KEY [--ceiling L] [--json]",
+    summary: "answer an open question: a lesson text records a lesson engram; a fact verdict reinforces, replaces or supersedes the engram",
+  },
+  dream: {
+    usage: "memt dream [--ceiling L] [--json]",
+    summary: "one bounded consolidation pass: purge catch-up, link discovery and question queueing; prints counts only and never marks lived time",
+  },
+  brief: {
+    usage: "memt brief [--scope-key S] [--domain D] [--ceiling L] [--max-chars N] [--json]",
+    summary: "print the read-only start-of-session engram briefing; never creates the registry",
+  },
+  sync: {
+    usage: "memt sync [--dry-run] [--domain D] [--partition P] [--ceiling L] [--min-confidence N] [--include-canon-summaries] [--json]",
+    summary: "purge catch-up, then internalize pending engrams into GPU snapshots when the MemT server is online",
+  },
+  snapshot: {
+    usage: "memt snapshot <list|verify|export> [options] [--json]",
+    summary: "list, verify or export MemT snapshot custody",
+  },
+  "deploy-check": {
+    usage: "memt deploy-check [--url URL] [--model memt-nano|memt-flash|memt-pro] [--require-online] [--json]",
+    summary: "probe a MemT server and print the deploy steps",
+  },
+} as const;
+
+export type MemtSubcommand = keyof typeof MEMT_SUBCOMMANDS;
+
+export function memtSubcommand(name: string): MemtSubcommand | undefined {
+  if (name === "experience") return "engram";
+  return Object.hasOwn(MEMT_SUBCOMMANDS, name) ? (name as MemtSubcommand) : undefined;
+}
+
 export const AGENT_REVOKE_SCHEMA = {
   options: [],
   flags: ["--json"],
@@ -123,6 +239,10 @@ export function lookupCommandHelp(
   rest: readonly string[],
 ): HelpTopic | undefined {
   if (rest.length !== 1) return undefined;
+  if (verb === "memt") {
+    const name = memtSubcommand(rest[0]!);
+    return name === undefined ? undefined : { name: `memt ${name}`, ...MEMT_SUBCOMMANDS[name], schema: MEMT_SCHEMA };
+  }
   if (verb === "agent") {
     if (rest[0] === "revoke") return AGENT_REVOKE_HELP;
     if (rest[0] === "grant") return AGENT_GRANT_HELP;

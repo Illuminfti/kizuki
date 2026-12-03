@@ -5,6 +5,7 @@ export {
   compareSensitivity,
   defaultMemtRegistryPath,
   defaultMemtSnapshotDir,
+  hasEngramSchema,
   isMemtSensitivity,
   maxSensitivity,
   normalizeSourceRefVariants,
@@ -105,6 +106,35 @@ export type {
 } from "./snapshot";
 
 export {
+  DEFAULT_ENGRAM_PARAMS,
+  createLivedClock,
+  engramState,
+  hourEpoch,
+  initialTrace,
+  livedHoursAt,
+  livedHoursBetween,
+  projectTrace,
+  reinforceTrace,
+  replayTrace,
+  resolveEngramParams,
+  tieBreak,
+  useSignal,
+} from "./engram";
+export type {
+  EngramParams,
+  EngramState,
+  EngramTrace,
+  LivedClock,
+  ProjectTraceInput,
+  ReplayTraceInput,
+  TraceState,
+} from "./engram";
+
+export {
+  ENGRAM_ANSWER_VERDICTS,
+  ENGRAM_LINK_RELATIONS,
+  ENGRAM_QUESTION_KINDS,
+  ENGRAM_QUESTION_STATUSES,
   EXPERIENCE_OUTCOMES,
   ExperienceBank,
   cosineSimilarity,
@@ -112,6 +142,20 @@ export {
   encodeFloat32Vector,
 } from "./experience";
 export type {
+  AddLinkInput,
+  AddLinkResult,
+  AnswerQuestionInput,
+  AnswerQuestionResult,
+  ConsolidatePassInput,
+  ConsolidatePassReport,
+  EngramAnswerVerdict,
+  EngramBriefingCandidate,
+  EngramBriefingInput,
+  EngramLink,
+  EngramLinkRelation,
+  EngramQuestion,
+  EngramQuestionKind,
+  EngramQuestionStatus,
   ExperienceBankOptions,
   ExperienceCountStats,
   ExperienceOutcome,
@@ -121,9 +165,17 @@ export type {
   PurgeExperiencesResult,
   RecordExperienceInput,
   RecordExperienceResult,
+  RecordUseInput,
+  OpenQuestionsInput,
+  RecordUseResult,
   SearchExperiencesInput,
+  SpreadActivationInput,
+  SurfaceQuestionInput,
   UninternalizedExperiencesFilter,
 } from "./experience";
+
+export { renderEngramBriefing } from "./briefing";
+export type { BriefingEngram, BriefingSections, EngramBriefing } from "./briefing";
 
 export {
   MemtEngine,
@@ -132,6 +184,8 @@ export {
   loadMemtConfig,
 } from "./hybrid";
 export type {
+  ConsolidateInput,
+  ConsolidateReport,
   FuseHybridRecallInput,
   HybridRecallItem,
   HybridRecallResult,

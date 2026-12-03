@@ -10,6 +10,7 @@ import { PACKET_V2_SCHEMA, ENVELOPE_V2_SCHEMA, isWorldWireToken } from "@kizuki/
 import type { ContextPacketDataV2 } from "@kizuki/core/world";
 import { UsageError, parseArguments } from "../args";
 import { withReadVault, withVault } from "../context";
+import { memtBriefingPort } from "../memt-briefing";
 import { jsonEnvelope } from "../output";
 import { RESPONSE_CONTRACT_BOUND, RESPONSE_CONTRACT_OPTION, cliResultV2, contractFailure, responseContract, serveV2 } from "../response-contract";
 import type { CliIo, Command, CommandHelpSchema } from "./index";
@@ -164,7 +165,7 @@ export const contextCommand: Command = {
     if (contract !== undefined) {
       return withVault(io, async (ctx) => {
         const envelope = await serveV2(
-          { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, ...(ctx.retrieval === undefined ? {} : { retrieval: ctx.retrieval }), ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}) },
+          { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, memtBriefing: memtBriefingPort(io.env), ...(ctx.retrieval === undefined ? {} : { retrieval: ctx.retrieval }), ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}) },
           "context_packet",
           { ...request, ...(taskVersion === undefined ? {} : { taskEventVersion: { kind: "event_version", token: taskVersion } }) },
           contract,
@@ -182,7 +183,7 @@ export const contextCommand: Command = {
 
     return withReadVault(io, async (ctx) => {
       const envelope = await serveContextPacket(
-        { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, ...(ctx.retrieval === undefined ? {} : { retrieval: ctx.retrieval }), ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}) },
+        { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, memtBriefing: memtBriefingPort(io.env), ...(ctx.retrieval === undefined ? {} : { retrieval: ctx.retrieval }), ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}) },
         request,
       );
       ctx.assertCurrent();

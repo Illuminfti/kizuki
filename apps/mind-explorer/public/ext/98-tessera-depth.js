@@ -22,7 +22,7 @@
     graph: 'Graph',
     stream: 'Stream',
     atlas: 'Atlas',
-    memt: 'MemT',
+    memt: 'Engrams',
   };
 
   const OWNER_NAME = (D && D.body && D.body.dataset.ownerName) || 'You';

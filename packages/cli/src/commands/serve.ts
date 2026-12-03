@@ -30,6 +30,7 @@ import { UsageError, parseArguments } from "../args";
 import { LedgerMigrationRequiredError, withReadVault, withVault } from "../context";
 import { liveReadDaemon } from "./daemon-read";
 import { jsonEnvelope } from "../output";
+import { memtBriefingPort } from "../memt-briefing";
 import type { CliIo, Command, CommandHelpSchema } from "./index";
 import { serveSupervisorHost } from "../service-host";
 import { embeddingConfigured, openConfiguredRetrieval } from "../retrieval-runtime";
@@ -290,6 +291,7 @@ export const serveCommand: Command = {
           ? { crashAfter }
           : {}),
         process: thisProcess(),
+        memtBriefing: memtBriefingPort(io.env),
         ...(daemon ? { signal: stop.signal, onStarted: () => { started = true; } } : {}),
         log: line => io.err(line),
         acquireRuntime: async ({ signal }) => {

@@ -546,7 +546,7 @@ export function createServer(ctx: ServeContext, options: ServerOptions = {}): Mc
     "memt_recall",
     {
       title: "Hybrid recall",
-      description: `Fuse Kizuki evidence with MemT memory and collaboration slices. ${TAINT_RULE}`,
+      description: `Fuse Kizuki evidence with MemT engrams and collaboration slices. ${TAINT_RULE}`,
       inputSchema: MEMT_RECALL_INPUT,
       outputSchema: MEMT_GENERIC_OUTPUT,
       annotations: READ_ONLY,
@@ -557,8 +557,8 @@ export function createServer(ctx: ServeContext, options: ServerOptions = {}): Mc
   server.registerTool(
     "memt_experience",
     {
-      title: "MemT experiences",
-      description: `Manage MemT experiences, collaboration facets, handoffs, undo, progress. ${TAINT_RULE}`,
+      title: "MemT engrams",
+      description: `Manage MemT engrams, collaboration facets, handoffs, undo, progress. ${TAINT_RULE}`,
       inputSchema: MEMT_EXPERIENCE_INPUT,
       outputSchema: MEMT_GENERIC_OUTPUT,
       annotations: WRITE,

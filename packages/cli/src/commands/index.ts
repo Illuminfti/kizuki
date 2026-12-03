@@ -1,5 +1,6 @@
 // Compiled workers enter the same executable. Load the private worker bootstrap before command dispatch.
 import "@kizuki/retrieval-pg/worker-entry";
+import { MEMT_SCHEMA } from "../option-schema";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -364,54 +365,9 @@ const worldCommand: Command = lazyCommand(
 const memtCommand: Command = lazyCommand(
   {
     name: "memt",
-    usage: "memt <status|recall|experience|sync|snapshot|deploy-check> [options] [--json]",
-    summary: "inspect, query, record experiences, sync, and verify snapshots in the MemT-1.0 native memory layer",
-    schema: {
-      options: [
-        "--domain",
-        "--scope-key",
-        "--partition",
-        "--ceiling",
-        "--sensitivity",
-        "--limit",
-        "--condition",
-        "--recommendation",
-        "--verification",
-        "--outcome",
-        "--confidence",
-        "--min-confidence",
-        "--citation",
-        "--taint",
-        "--out",
-        "--name",
-        "--url",
-        "--model",
-      ],
-      flags: [
-        "--json",
-        "--dry-run",
-        "--uninternalized",
-        "--no-synthesis",
-        "--include-canon-summaries",
-        "--require-online",
-      ],
-      defaults: {
-        "--ceiling": "private",
-        "--sensitivity": "work",
-        "--limit": "10",
-        "--outcome": "observed",
-      },
-      bounds: {
-        "--ceiling": "public|work|personal|private",
-        "--sensitivity": "public|work|personal|private",
-        "--limit": "1..100",
-        "--outcome": "verified|observed|failed|superseded",
-        "--confidence": "0..1",
-        "--min-confidence": "0..1",
-        "--taint": "clean|stale|purged_invalidated",
-        "--model": "memt-nano|memt-flash|memt-pro",
-      },
-    },
+    usage: "memt <status|recall|engram|questions|answer|dream|brief|sync|snapshot|deploy-check> [options] [--json]",
+    summary: "record, recall, reinforce and consolidate engrams, brief a session, and sync and verify snapshots in the MemT-1.0 native memory layer",
+    schema: MEMT_SCHEMA,
   },
   () => import("./memt").then((mod) => mod.memtCommand),
 );

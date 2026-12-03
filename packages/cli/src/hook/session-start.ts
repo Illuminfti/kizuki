@@ -20,6 +20,7 @@ import { ENVELOPE_V2_SCHEMA, PACKET_V2_SCHEMA } from "@kizuki/core/world";
 import type { CliIo } from "../commands/index";
 import { readConfig, configPath } from "../config";
 import { resolveVault, withVault } from "../context";
+import { memtBriefingPort } from "../memt-briefing";
 import { cliArgs } from "../runtime";
 import { tokenResolver } from "../secrets";
 
@@ -225,6 +226,7 @@ async function readInProcess(io: CliIo, options: SessionStartOptions, request: R
           principal,
           ...(standing === null ? {} : { servingSecrets: [standing] }),
           ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}),
+          memtBriefing: memtBriefingPort(io.env),
         },
         "context_packet", request, { response_contract: ENVELOPE_V2_SCHEMA },
       );
@@ -242,7 +244,7 @@ async function readInProcess(io: CliIo, options: SessionStartOptions, request: R
 /** Another copy of this CLI reads the vault, so a stalled read can be killed at the deadline. */
 async function readInChild(io: CliIo, options: SessionStartOptions, vault: string, input: string, ms: number): Promise<HookResult> {
   const env: Record<string, string> = {};
-  for (const key of ["HOME", "XDG_CONFIG_HOME", "KIZUKI_CONFIG", "TMPDIR", "TEMP", "TMP"]) {
+  for (const key of ["HOME", "XDG_CONFIG_HOME", "KIZUKI_CONFIG", "KIZUKI_MEMT_ENABLED", "TMPDIR", "TEMP", "TMP"]) {
     const value = io.env[key];
     if (value !== undefined) env[key] = value;
   }

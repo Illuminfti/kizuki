@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -292,4 +293,147 @@ describe("Kizuki Mind Explorer portable server smoke suite", () => {
     expect(readFileSync(draftPath, "utf8")).toContain('status: "draft"');
     expect(readFileSync(canonPath, "utf8")).toBe(canonBefore);
   });
+
+  test("GET /api/memt and POST /api/interact surface live engram traces, questions, briefing, and actions", async () => {
+    const cliEntry = join(import.meta.dir, "..", "..", "packages", "cli", "src", "main.ts");
+    const engramVault = mkdtempSync(join(tmpdir(), "kizuki-explorer-engram-"));
+    let engramApp: ReturnType<typeof createExplorerApp> | null = null;
+    try {
+      const initProc = Bun.spawnSync(["bun", cliEntry, "init", engramVault, "--no-default", "--no-service"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(initProc.exitCode).toBe(0);
+
+      engramApp = createExplorerApp({
+        hostname: "127.0.0.1",
+        port: 0,
+        publicDir: join(import.meta.dir, "public"),
+        vaultConfig: {
+          vaultPath: engramVault,
+          dbPath: join(engramVault, ".kizuki", "kizuki.db"),
+          kizukiBin: cliEntry,
+          bridgesDir: join(engramVault, ".kizuki", "bridges"),
+          antigravityJsonlPath: join(engramVault, ".kizuki", "evidence.jsonl"),
+          lifeosPeopleDir: null,
+          relationshipsDir: null,
+        },
+        agentBoardConfig: {
+          dbPath: join(engramVault, ".kizuki", "agent-board.db"),
+        },
+      });
+
+      const postInteract = (body: Record<string, unknown>) =>
+        engramApp!.fetch(
+          new Request("http://127.0.0.1:8797/api/interact", {
+            method: "POST",
+            headers: {
+              Origin: "http://127.0.0.1:8797",
+              "Sec-Fetch-Site": "same-origin",
+              "Content-Type": "application/json",
+              "X-Kizuki-Request": "1",
+            },
+            body: JSON.stringify(body),
+          }),
+        );
+
+      const addedRes = await postInteract({
+        mode: "memt",
+        input: "Check socket ownership before restart",
+        domain: "ops",
+        condition: "When restarting a loopback daemon",
+        recommendation: "Wait for the socket to release before rebinding",
+        verification: "lsof confirms zero listeners",
+      });
+      expect(addedRes.status).toBe(200);
+
+      const memtRes = await engramApp.fetch(new Request("http://127.0.0.1:8797/api/memt"));
+      expect(memtRes.status).toBe(200);
+      const memt = (await memtRes.json()) as {
+        status: { engrams?: { active: number; standing: number } };
+        experiences: Array<{ id: string; trace?: { state: string; standing: boolean; useCount: number } }>;
+        questions?: unknown[];
+        briefing?: { text: string } | null;
+      };
+      expect(memt.status.engrams?.active).toBe(1);
+      expect(memt.experiences.length).toBe(1);
+      expect(memt.experiences[0]?.trace?.state).toBe("active");
+      expect(Array.isArray(memt.questions)).toBe(true);
+      expect(memt.briefing?.text).toContain("Engrams");
+
+      const id = memt.experiences[0]!.id;
+      const pinRes = await postInteract({ mode: "memt", input: "", engramAction: "standing", id, standing: true });
+      expect(pinRes.status).toBe(200);
+
+      const useRes = await postInteract({ mode: "memt", input: "", engramAction: "used", id, session: "explorer-test" });
+      expect(useRes.status).toBe(200);
+      const useBody = (await useRes.json()) as { summary?: string };
+      expect(useBody.summary).toContain("Recorded use");
+
+      const repeatUseRes = await postInteract({ mode: "memt", input: "", engramAction: "used", id, session: "explorer-test" });
+      expect(repeatUseRes.status).toBe(200);
+      const repeatUseBody = (await repeatUseRes.json()) as { summary?: string };
+      expect(repeatUseBody.summary).toContain("Already recorded use");
+
+      const dreamRes = await postInteract({ mode: "memt", input: "", engramAction: "dream" });
+      expect(dreamRes.status).toBe(200);
+
+      const afterRes = await engramApp.fetch(new Request("http://127.0.0.1:8797/api/memt"));
+      const after = (await afterRes.json()) as typeof memt;
+      expect(after.status.engrams?.standing).toBe(1);
+      expect(after.experiences[0]?.trace?.standing).toBe(true);
+      expect(after.experiences[0]?.trace?.useCount).toBe(1);
+
+      const badIdRes = await postInteract({ mode: "memt", input: "", engramAction: "standing", id: "--bad", standing: true });
+      expect(badIdRes.status).toBe(400);
+
+      const unknownActRes = await postInteract({ mode: "memt", input: "", engramAction: "bogus" });
+      expect(unknownActRes.status).toBe(400);
+
+      const nonStringIdRes = await postInteract({ mode: "memt", input: "", engramAction: "used", id: 12345 });
+      expect(nonStringIdRes.status).toBe(400);
+
+      const bothAnswerRes = await postInteract({ mode: "memt", input: "", engramAction: "answer", id, verdict: "still_true", answer: "lesson text here" });
+      expect(bothAnswerRes.status).toBe(400);
+
+      const dryDreamRes = await postInteract({ mode: "memt", input: "", engramAction: "dream", dryRun: true });
+      expect(dryDreamRes.status).toBe(200);
+      const dryDreamBody = (await dryDreamRes.json()) as { dryRun?: boolean; action?: string };
+      expect(dryDreamBody.dryRun).toBe(true);
+      expect(dryDreamBody.action).toBe("engram_dream");
+
+      // Seed an open lesson question and verify end-to-end lesson distillation via engramAction=answer.
+      const qId = "q_explorer_lesson_1";
+      const regDb = new Database(join(engramVault, ".kizuki", "memt", "registry.sqlite"));
+      try {
+        regDb
+          .query(
+            `INSERT INTO engram_questions (id, experience_id, kind, status, asked_at, surfaced_count)
+             VALUES (?, ?, 'lesson', 'open', '2026-10-01T00:00:00Z', 0)`,
+          )
+          .run(qId, id);
+      } finally {
+        regDb.close();
+      }
+      const answerRes = await postInteract({
+        mode: "memt",
+        input: "",
+        engramAction: "answer",
+        id: qId,
+        session: "explorer-test-answer",
+        answer: "Always confirm port release before restarting loopback services.",
+      });
+      expect(answerRes.status).toBe(200);
+      const answerBody = (await answerRes.json()) as { action?: string; ok?: boolean };
+      expect(answerBody.ok).toBe(true);
+      expect(answerBody.action).toBe("engram_answer");
+    } finally {
+      try {
+        engramApp?.close();
+      } catch {
+        // ignore
+      }
+      rmSync(engramVault, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

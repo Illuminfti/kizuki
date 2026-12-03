@@ -260,7 +260,7 @@ describe("MemT-1.0 MCP tools & context_packet integration", () => {
     expect(checkPurged["loadable"]).toBe(false);
     expect(checkPurged["code"]).toBe("purged_invalidated");
 
-    // Re-add high-confidence experience and verify context_packet v2 appends Procedural Memory within budget
+    // Re-add high-confidence experience and verify context_packet v2 appends the Engrams section within budget
     engine.experiences.recordExperience({
       domain: "kettle-ops",
       scope_key: "ada",
@@ -281,7 +281,7 @@ describe("MemT-1.0 MCP tools & context_packet integration", () => {
       result: { status: string; data: { packetMd: string; tokens: number; budgetTokens: number } };
     };
     expect(["current", "incomplete"]).toContain(packetData.result.status);
-    expect(packetData.result.data.packetMd).toContain("## Procedural Memory (MemT-1.0)");
+    expect(packetData.result.data.packetMd).toContain("## Engrams (MemT-1.0)");
     expect(packetData.result.data.packetMd).toContain("check Ada kettle readiness checklist");
     expect(packetData.result.data.tokens).toBeLessThanOrEqual(packetData.result.data.budgetTokens);
 

@@ -1,11 +1,12 @@
 # Connect a harness to Kizuki
 
 Kizuki is not an agent harness. It gives whichever harness you run two things: a
-scoped read/write surface over MCP (14 tools total: 10 core tools plus 4 MemT
-procedural-memory tools), and a hook command that hands a session a short,
-labelled block of context when it starts. This guide wires both into Claude Code,
-Codex, Cursor, and any other client that can launch a stdio MCP server or run a
-command.
+scoped read/write surface over MCP (18 tools total: 10 core tools, 4 MemT
+living-engram tools, and 4 compiled ontology tools), and a hook command that
+hands a session a short, labelled block of context (including the read-only
+engram continuity briefing when engrams exist) when it starts. This guide wires
+both into Claude Code, Codex, Cursor, and any other client that can launch a
+stdio MCP server or run a command.
 
 Every path below is a placeholder. Replace `/absolute/path/to/vault` and
 `/absolute/path/to/credential` with your own, and keep them absolute. From a
@@ -19,7 +20,7 @@ launcher shown in [How the hook behaves](#how-the-hook-behaves) for
 | Piece             | Command                     | What it gives the agent                                                            |
 | ----------------- | --------------------------- | ---------------------------------------------------------------------------------- |
 | Scoped credential | `kizuki agent add`          | An identity with an explicit grant. Every call it makes is audited under its name. |
-| MCP server        | `kizuki-mcp`                | The 10 core read/write tools plus 4 MemT tools allowed by the grant.               |
+| MCP server        | `kizuki-mcp`                | The 10 core read/write tools, 4 MemT engram tools, and 4 ontology tools allowed by the grant. |
 | Session hook      | `kizuki hook session-start` | A bounded context block injected once, at session start.                           |
 
 The hook is a pull. It asks Kizuki for a `context_packet` with `purpose=session`,
@@ -62,11 +63,13 @@ kizuki agent add my-harness \
 The `ceiling` is the most sensitive label the agent may read. `world_view` in
 `tools` lets the session block include Situations from the world model; without
 it those parts of the block say so and stay empty. Access to the four MemT
-procedural-memory MCP tools derives from the same core `tools` list without
+living-engram MCP tools derives from the same core `tools` list without
 widening the grant: `memt_status` requires `system_health`; `memt_recall`
 requires `search` + `context_packet`; `memt_experience` requires `propose` (or
-`search` + `context_packet` for read-only search); `memt_snapshot` requires
-`system_health` + `propose`. See the
+`search` + `context_packet` for read-only `search`, `questions`, `trace`, and
+`progress`, with `questions` surfacing only when `propose` or owner access is
+granted);
+`memt_snapshot` requires `system_health` + `propose`. See the
 [agent enrollment guide](agent-enrollment.md) for recovery and revocation. To end
 access later, run `kizuki agent revoke my-harness`.
 

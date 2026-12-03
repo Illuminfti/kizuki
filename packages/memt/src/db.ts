@@ -194,6 +194,87 @@ CREATE VIRTUAL TABLE IF NOT EXISTS experiences_fts USING fts5(
 INSERT INTO experiences_fts(experiences_fts, rank)
   VALUES('rank', 'bm25(0.0, 2.5, 2.0, 3.0, 2.5, 1.0)');
 
+CREATE TABLE IF NOT EXISTS engram_lived_hours (
+  scope_key TEXT NOT NULL,
+  hour INTEGER NOT NULL CHECK (hour >= 0),
+  PRIMARY KEY (scope_key, hour)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS engram_uses (
+  experience_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  session_key TEXT NOT NULL,
+  used_at TEXT NOT NULL,
+  PRIMARY KEY (experience_id, session_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_engram_uses_order
+  ON engram_uses(experience_id, used_at);
+
+CREATE TABLE IF NOT EXISTS engram_trace (
+  experience_id TEXT PRIMARY KEY REFERENCES experiences(id) ON DELETE CASCADE,
+  strength REAL NOT NULL CHECK (strength >= 0.0 AND strength <= 1.0),
+  stability REAL NOT NULL CHECK (stability >= 0.0 AND stability <= 1.0),
+  accessibility REAL NOT NULL CHECK (accessibility >= 0.0 AND accessibility <= 1.0),
+  as_of_lived_hours REAL NOT NULL CHECK (as_of_lived_hours >= 0.0),
+  use_count INTEGER NOT NULL CHECK (use_count >= 1),
+  spaced_uses REAL NOT NULL CHECK (spaced_uses >= 0.0),
+  last_used_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS engram_links (
+  source_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  target_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  relation TEXT NOT NULL CHECK (
+    relation IN ('co_activated', 'distilled_into', 'supports', 'contradicts')
+  ),
+  weight REAL NOT NULL CHECK (weight > 0.0 AND weight <= 1.0),
+  formed_at TEXT NOT NULL,
+  formed_by TEXT NOT NULL,
+  PRIMARY KEY (source_id, target_id, relation),
+  CHECK (source_id != target_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_engram_links_target
+  ON engram_links(target_id);
+
+CREATE TABLE IF NOT EXISTS engram_interference (
+  experience_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  cause_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  session_key TEXT NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (experience_id, cause_id, session_key),
+  CHECK (experience_id != cause_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_engram_interference_since
+  ON engram_interference(experience_id, at);
+
+CREATE INDEX IF NOT EXISTS idx_engram_interference_cause
+  ON engram_interference(cause_id);
+
+CREATE INDEX IF NOT EXISTS idx_engram_trace_last_used
+  ON engram_trace(last_used_at);
+
+CREATE INDEX IF NOT EXISTS idx_experiences_created
+  ON experiences(created_at);
+
+CREATE TABLE IF NOT EXISTS engram_questions (
+  id TEXT PRIMARY KEY,
+  experience_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('lesson', 'fact')),
+  status TEXT NOT NULL CHECK (status IN ('open', 'answered', 'retired', 'skipped')),
+  asked_at TEXT NOT NULL,
+  surfaced_count INTEGER NOT NULL DEFAULT 0 CHECK (surfaced_count >= 0),
+  answered_at TEXT,
+  verdict TEXT CHECK (
+    verdict IS NULL OR verdict IN ('still_true', 'changed', 'no_longer_true', 'unsure', 'skip')
+  ),
+  UNIQUE (experience_id, kind)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_engram_questions_open
+  ON engram_questions(status, asked_at, id);
+
 CREATE TABLE IF NOT EXISTS collaboration_records (
   id TEXT PRIMARY KEY,
   person_id TEXT NOT NULL,
@@ -316,6 +397,58 @@ CREATE TABLE IF NOT EXISTS collaboration_progress (
 ) STRICT;
 `;
 
+/** Columns added to `experiences` after its first release; fresh and old registries both gain them here. */
+const EXPERIENCE_ADDED_COLUMNS = [
+  "standing INTEGER NOT NULL DEFAULT 0 CHECK (standing IN (0, 1))",
+  "is_lesson INTEGER NOT NULL DEFAULT 0 CHECK (is_lesson IN (0, 1))",
+  "examined_at TEXT",
+] as const;
+
+/** Indexes over added columns; they can only be created once the columns exist. */
+const EXPERIENCE_ADDED_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_experiences_examined
+  ON experiences(examined_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_experiences_standing
+  ON experiences(updated_at) WHERE standing = 1;
+
+CREATE INDEX IF NOT EXISTS idx_experiences_lessons
+  ON experiences(created_at) WHERE is_lesson = 1;
+`;
+
+function addMissingColumns(db: Database, table: string, ddls: readonly string[]): void {
+  const existing = new Set(
+    db
+      .query<{ name: string }, [string]>("SELECT name FROM pragma_table_info(?)")
+      .all(table)
+      .map(({ name }) => name),
+  );
+  for (const ddl of ddls) {
+    const name = ddl.split(/\s+/)[0];
+    if (name === undefined || existing.has(name)) continue;
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  }
+}
+
+/** True when the handle carries the engram tables and columns, so a read-only handle on an older registry can skip them. */
+export function hasEngramSchema(db: Database): boolean {
+  const tables = db
+    .query<{ n: number }, []>(
+      `SELECT count(*) AS n FROM sqlite_master WHERE type = 'table'
+         AND name IN ('engram_lived_hours', 'engram_uses', 'engram_trace', 'engram_links', 'engram_interference',
+           'engram_questions')`,
+    )
+    .get();
+  if (tables?.n !== 6) return false;
+  const columns = db
+    .query<{ n: number }, []>(
+      `SELECT count(*) AS n FROM pragma_table_info('experiences')
+         WHERE name IN ('standing', 'is_lesson', 'examined_at')`,
+    )
+    .get();
+  return columns?.n === 3;
+}
+
 function enforceFileMode0600(filePath: string): void {
   if (filePath === ":memory:" || filePath === "") return;
   for (const candidate of [filePath, `${filePath}-wal`, `${filePath}-shm`]) {
@@ -407,6 +540,8 @@ export function openMemtRegistryDb(
       db.exec("PRAGMA mmap_size = 67108864");
     }
     db.exec(REGISTRY_SCHEMA_SQL);
+    addMissingColumns(db, "experiences", EXPERIENCE_ADDED_COLUMNS);
+    db.exec(EXPERIENCE_ADDED_INDEXES_SQL);
     backfillExperienceSourcesIfNeeded(db);
     enforceFileMode0600(dbPath);
     return db;

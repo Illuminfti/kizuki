@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { ServeError, SourceGrantError, UndoError, WorldViewError, CanonRecoveryError, getCanonReceipt, inspectCanonRecovery, OWNER, getClaimsEpoch, sourcePolicyEpoch, getCheckpoint, inspectCheckpoints, initAgents, inspectSourceGrant, installServeService, queryServeService, readServeIntent, readVaultId, listCanonReceipts, listConnections, loadConfiguredRetrieval, loadEmbeddingSelection, resumeSourceRevocation, revokeSourceGrant, runBackfill, runSync, runRail, serveSearch, setSourceGrant, undoReceipt, withDeadline } from '@kizuki/core';
 import type { Checkpoint, Connector, SourceGrantPolicy, ServeContext } from '@kizuki/core';
 import { activeWorldOps, worldOpInputKeys, serveWorldView } from '@kizuki/core/world';
-import { ExperienceBank, SnapshotCustodyRegistry, allowedSensitivitiesForCeiling, loadMemtConfig, isMemtSensitivity, EXPERIENCE_OUTCOMES, type ExperienceOutcome, type ExperienceRecord, type MemtSensitivity } from '@kizuki/memt';
+import { ExperienceBank, SnapshotCustodyRegistry, allowedSensitivitiesForCeiling, loadMemtConfig, isMemtSensitivity, EXPERIENCE_OUTCOMES, type EngramTrace, type ExperienceOutcome, type ExperienceRecord, type MemtSensitivity } from '@kizuki/memt';
 import { createGmailConnector, inspectGmailState, assertSameGmailIdentity } from '@kizuki/connector-gmail';
 import { createGoogleCalendarConnector, inspectGoogleCalendarState, assertSameGoogleCalendarIdentity } from '@kizuki/connector-google-calendar';
 import { inspectXApiState } from '@kizuki/connectors';
@@ -27,7 +27,7 @@ import { readModelSelection, readModelSettings, saveModelSettings, testModelSett
 import { enrollAppAgentSetup, revokeAppAgent } from './agents';
 import { inspectOwnerPageCorrectionTargets, inspectOwnerCorrectionPageCount, listAgents, serveCorrect, type Grant } from '@kizuki/core';
 import type { CliIo } from '../commands';
-import { APP_API_PREFIX, type AppCatalogEntry, type AppError, type AppLocalCapabilities, type AppMemtExperienceItem, type AppMemtExperiencesResponse, type AppMemtStatus, type AppOperation, type AppRoute, type AppSource, type AppServiceStatus, type AppModelStatus, type AppModelTest, type AppWorldCorrectionTarget } from './protocol';
+import { APP_API_PREFIX, type AppCatalogEntry, type AppError, type AppLocalCapabilities, type AppMemtEngramTrace, type AppMemtExperienceItem, type AppMemtExperiencesResponse, type AppMemtStatus, type AppOperation, type AppRoute, type AppSource, type AppServiceStatus, type AppModelStatus, type AppModelTest, type AppWorldCorrectionTarget } from './protocol';
 export interface AppHostDeps {
     gmail?: GmailFactory;
     calendar?: GoogleCalendarFactory;
@@ -168,7 +168,24 @@ interface MemtExperienceSqlRow {
     has_embedding: number;
     updated_at: string;
 }
-function projectMemtExperience(record: ExperienceRecord, score?: number): AppMemtExperienceItem {
+function projectEngramTrace(trace: EngramTrace): AppMemtEngramTrace {
+    return {
+        state: trace.state,
+        strength: trace.strength,
+        stability: trace.stability,
+        accessibility: trace.accessibility,
+        use_count: trace.useCount,
+        last_used_at: trace.lastUsedAt,
+        standing: trace.standing,
+        is_lesson: trace.isLesson,
+        link_count: trace.linkCount,
+    };
+}
+function traceOf(bank: ExperienceBank, id: string): { trace?: AppMemtEngramTrace } {
+    const trace = bank.getTrace(id);
+    return trace === null ? {} : { trace: projectEngramTrace(trace) };
+}
+function projectMemtExperience(record: ExperienceRecord, score: number, trace: EngramTrace): AppMemtExperienceItem {
     return {
         id: record.id,
         domain: record.domain,
@@ -184,7 +201,8 @@ function projectMemtExperience(record: ExperienceRecord, score?: number): AppMem
         internalized_in_snapshot: record.internalized_in_snapshot,
         has_embedding: record.has_embedding,
         updated_at: record.updated_at,
-        ...(score !== undefined && Number.isFinite(score) ? { score } : {}),
+        ...(Number.isFinite(score) ? { score } : {}),
+        trace: projectEngramTrace(trace),
     };
 }
 /** Strictly read-only, zero-network MemT status projection; never creates registry.sqlite or discloses paths/URLs/keys. */
@@ -262,8 +280,8 @@ function inspectAppMemtExperiences(
         const domains = db.query<{ domain: string }, string[]>(
             `SELECT DISTINCT domain FROM experiences WHERE sensitivity IN (${allowed.map(() => '?').join(', ')}) ORDER BY domain ASC LIMIT 64`,
         ).all(...allowed).map(row => row.domain);
+        const bank = new ExperienceBank({ db });
         if (mode === 'search') {
-            const bank = new ExperienceBank({ db });
             const hits = bank.searchExperiences({
                 query: input.query,
                 sensitivityCeiling: input.ceiling,
@@ -272,7 +290,7 @@ function inspectAppMemtExperiences(
                 limit: input.limit + 1,
             });
             return {
-                experiences: hits.slice(0, input.limit).map(hit => projectMemtExperience(hit.experience, hit.score)),
+                experiences: hits.slice(0, input.limit).map(hit => projectMemtExperience(hit.experience, hit.score, hit.trace)),
                 domains,
                 truncated: hits.length > input.limit,
                 mode,
@@ -314,6 +332,7 @@ function inspectAppMemtExperiences(
                 internalized_in_snapshot: row.internalized_in_snapshot,
                 has_embedding: row.has_embedding !== 0,
                 updated_at: row.updated_at,
+                ...traceOf(bank, row.id),
             })),
             domains,
             truncated: rows.length > input.limit,

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ExperienceBank,
   MEMT_PROTOCOL_VERSION,
   MEMT_SNAPSHOT_FORMAT,
   buildMinimalSafetensorsBuffer,
@@ -326,5 +327,365 @@ describe("kizuki memt CLI & doctor integration", () => {
     expect(docGpu.exitCode).toBe(0);
     expect(docGpu.stdout).toContain("memt native layer: mode=native-gpu gpu=online model=memt-nano");
     expect(docGpu.stdout).toContain("experiences=1 uninternalized=0 snapshots=1");
+  });
+});
+
+const EXPERIENCE_RECORD_KEYS = [
+  "citations", "condition", "confidence", "created_at", "domain", "has_embedding", "id",
+  "internalized_in_snapshot", "outcome", "recommendation", "scope_key", "sensitivity",
+  "updated_at", "use_count", "verification",
+];
+
+type Json = Record<string, any>;
+
+function registryOf(vault: string): string {
+  return join(vault, ".kizuki", "memt", "registry.sqlite");
+}
+
+function data(result: { exitCode: number; stdout: string; stderr: string }): Json {
+  expect(result.exitCode, result.stderr).toBe(0);
+  expect(result.stderr).toBe("");
+  const parsed = JSON.parse(result.stdout) as Json;
+  expect(parsed.status).toBe("ok");
+  return parsed.data as Json;
+}
+
+function addEngram(
+  run: (...args: string[]) => { exitCode: number; stdout: string; stderr: string },
+  condition: string,
+  recommendation: string,
+  ...extra: string[]
+): string {
+  return data(run("memt", "engram", "add", "--domain", "ops", "--condition", condition, "--recommendation", recommendation, ...extra, "--json")).experience.id as string;
+}
+
+const DAY_MS = 86_400_000;
+
+/**
+ * A registry whose engrams were recorded 40 days ago and never used since, so
+ * the next consolidation finds them fading. A standing engram used twelve
+ * times a day, each in its own hour and session, supplies the lived time
+ * without becoming a candidate itself.
+ */
+function seedFadingEngrams(vault: string): { lesson: string; facts: string[]; secret: string } {
+  mkdirSync(join(vault, ".kizuki", "memt"), { recursive: true, mode: 0o700 });
+  const bank = new ExperienceBank({ dbPath: registryOf(vault) });
+  try {
+    const start = Date.now() - 40 * DAY_MS;
+    const at = (day: number, hour = 0) => new Date(start + day * DAY_MS + hour * 3_600_000);
+    const record = (condition: string, recommendation: string, outcome: "observed" | "verified", sensitivity: "work" | "private" = "work") =>
+      bank.recordExperience({ domain: "ops", scope_key: "seed", sensitivity, condition, recommendation, outcome, now: at(0).toISOString() }).experience.id;
+    const lesson = record("when the nightly cache warmer stalls", "restart the warmer before the backup window", "observed");
+    const facts = [
+      record("when grafana panels go blank", "reload the datasource proxy", "verified"),
+      record("when the queue depth alarm fires", "scale consumers to four replicas", "verified"),
+      record("when certificates near expiry", "run the acme renewal timer by hand", "verified"),
+      record("when the ledger lease is held", "wait for the holder pid before retrying", "verified"),
+    ];
+    const secret = record("when the private vault key rotates", "update the sealed escrow note", "observed", "private");
+    const filler = record("standing filler supplies lived days", "keep it standing", "observed");
+    bank.setStanding(filler, true, at(0));
+    for (let day = 1; day < 40; day += 1) {
+      for (let hour = 0; hour < 12; hour += 1) {
+        bank.recordUse({ ids: [filler], sessionKey: `seed-${day}-${hour}`, now: at(day, hour) });
+      }
+    }
+    return { lesson, facts, secret };
+  } finally {
+    bank.close();
+  }
+}
+
+describe("kizuki memt engrams", () => {
+  test("journey: add, recall with trace, used once per session, trace and link, standing, dream twice, brief", () => {
+    const setup = tempVault();
+    const run = (...args: string[]) => runCli(setup.env, ...args);
+    const first = addEngram(run, "when the deploy pipeline breaks", "roll back to the last green build");
+    const second = addEngram(run, "when the staging database migration locks", "release the advisory lock and rerun");
+
+    const recalled = data(run("memt", "recall", "deploy pipeline", "--json"));
+    const hit = (recalled.items as Json[]).find(item => item.experience?.id === first);
+    expect(hit?.trace).toMatchObject({ useCount: 0, state: "active", standing: false, isLesson: false, linkCount: 0 });
+    const recallPlain = run("memt", "recall", "deploy pipeline");
+    expect(recallPlain.exitCode, recallPlain.stderr).toBe(0);
+    expect(recallPlain.stdout).toMatch(/citations=experience:exp_\S+ state=active strength=\d\.\d\d stability=\d\.\d\d accessibility=\d\.\d\d uses=0/);
+
+    const before = data(run("memt", "engram", "trace", "--id", first, "--json")).trace as Json;
+    const used = data(run("memt", "engram", "used", "--ids", `${first},${second}`, "--session", "session-1", "--json"));
+    expect(used).toEqual({ subcommand: "engram.used", reinforced: [first, second], already_this_session: [], unknown: [], links_formed: 1 });
+    const again = data(run("memt", "engram", "used", "--ids", `${first},${second}`, "--session", "session-1", "--json"));
+    expect(again).toEqual({ subcommand: "engram.used", reinforced: [], already_this_session: [first, second], unknown: [], links_formed: 0 });
+
+    const traced = data(run("memt", "engram", "trace", "--id", first, "--json"));
+    expect(traced.subcommand).toBe("engram.trace");
+    expect(traced.trace.useCount).toBe(1);
+    expect(traced.trace.accessibility).toBeGreaterThan(before.accessibility);
+    expect(traced.trace.strength).toBeGreaterThanOrEqual(before.strength);
+    expect(traced.trace.linkCount).toBe(1);
+    expect(traced.links).toEqual([expect.objectContaining({ sourceId: first, targetId: second, relation: "co_activated", formedBy: "used" })]);
+    const tracePlain = run("memt", "engram", "trace", "--id", first);
+    expect(tracePlain.stdout).toContain(`link co_activated ${first} -> ${second}`);
+
+    const linked = data(run("memt", "engram", "link", "--from", second, "--to", first, "--relation", "supports", "--json"));
+    expect(linked).toMatchObject({ subcommand: "engram.link", created: true, link: { sourceId: second, targetId: first, relation: "supports" } });
+    expect(data(run("memt", "engram", "link", "--from", second, "--to", first, "--relation", "supports", "--json")).created).toBe(false);
+
+    const standing = data(run("memt", "engram", "standing", "--id", second, "--on", "--json"));
+    expect(standing).toMatchObject({ subcommand: "engram.standing", id: second, standing: true, trace: { standing: true } });
+
+    const dream1 = data(run("memt", "dream", "--json"));
+    expect(Object.keys(dream1).sort()).toEqual(["examined", "links_formed", "purged", "questions_queued", "questions_retired", "subcommand"]);
+    expect(dream1.examined).toBe(2);
+    const dream2 = data(run("memt", "dream", "--json"));
+    expect(dream2).toMatchObject({ subcommand: "dream", links_formed: 0, questions_queued: 0, purged: 0 });
+    const dreamPlain = run("memt", "dream");
+    expect(dreamPlain.stdout).toBe("dream examined=2 links_formed=0 questions_queued=0 questions_retired=0 purged=0\n");
+
+    const brief = data(run("memt", "brief", "--json"));
+    expect(brief.subcommand).toBe("brief");
+    expect(brief.standing.map((e: Json) => e.id)).toEqual([second]);
+    expect(brief.recent.map((e: Json) => e.id)).toEqual([first]);
+    expect(brief.text).toStartWith("## Engrams");
+    expect(brief.text.length).toBeLessThanOrEqual(2000);
+    const briefPlain = run("memt", "brief", "--max-chars", "200");
+    expect(briefPlain.exitCode).toBe(0);
+    expect(briefPlain.stdout.trimEnd().length).toBeLessThanOrEqual(200);
+
+    const status = data(run("memt", "status", "--json"));
+    expect(status.engrams).toEqual({ active: 2, fading: 0, dormant: 0, standing: 1, lessons: 0, links: 2, open_questions: 0, capped: false });
+    const statusPlain = run("memt", "status");
+    expect(statusPlain.stdout).toContain("experiences total=2 uninternalized=2\n");
+    expect(statusPlain.stdout).toContain("engrams active=2 fading=0 dormant=0 standing=1 lessons=0 links=2 open_questions=0\n");
+  });
+
+  test("experience stays an alias of engram with the same output", () => {
+    const setup = tempVault();
+    const run = (...args: string[]) => runCli(setup.env, ...args);
+    const viaAlias = data(run("memt", "experience", "add", "--domain", "ops", "--condition", "when the alias is used", "--recommendation", "route to the same handler", "--json"));
+    expect(viaAlias.subcommand).toBe("experience.add");
+    const id = viaAlias.experience.id as string;
+
+    const strip = (result: { exitCode: number; stdout: string; stderr: string }) => {
+      const body = JSON.parse(result.stdout) as Json;
+      for (const exp of body.data.experiences) {
+        expect(Object.keys(exp).sort()).toEqual([...EXPERIENCE_RECORD_KEYS, "trace"].sort());
+        delete exp.trace;
+      }
+      return JSON.stringify(body);
+    };
+    const aliasList = run("memt", "experience", "list", "--json");
+    const canonicalList = run("memt", "engram", "list", "--json");
+    expect(strip(aliasList)).toBe(strip(canonicalList));
+    expect(Object.keys(JSON.parse(aliasList.stdout).data)).toEqual(["subcommand", "experiences", "total"]);
+    expect(JSON.parse(aliasList.stdout).data.subcommand).toBe("experience.list");
+
+    for (const verb of [["search", "alias"], ["verify", id]] as const) {
+      const alias = data(run("memt", "experience", ...verb, "--json"));
+      const canonical = data(run("memt", "engram", ...verb, "--json"));
+      expect(alias.subcommand).toBe(`experience.${verb[0]}`);
+      expect(canonical.subcommand).toBe(alias.subcommand);
+    }
+    expect(data(run("memt", "experience", "trace", "--id", id, "--json")).subcommand).toBe("engram.trace");
+    const plainWithoutTrace = (verb: string) => run("memt", verb, "list").stdout.replace(/ state=.*$/gm, "");
+    expect(plainWithoutTrace("experience")).toBe(plainWithoutTrace("engram"));
+    expect(plainWithoutTrace("engram")).toStartWith(`engram ${id} ops/general outcome=verified`);
+  });
+
+  test("questions surface one at a time and answers record lessons and settle facts", () => {
+    const setup = tempVault();
+    const run = (...args: string[]) => runCli(setup.env, ...args);
+    const seeded = seedFadingEngrams(setup.vault);
+
+    expect(data(run("memt", "questions", "--json"))).toEqual({ subcommand: "questions", open: [], shown: null });
+    const queued = [1, 2, 3].map(() => data(run("memt", "dream", "--json")).questions_queued as number);
+    expect(queued).toEqual([2, 2, 2]);
+    expect(data(run("memt", "dream", "--json")).questions_queued).toBe(0);
+
+    const listed = data(run("memt", "questions", "--limit", "20", "--json"));
+    expect(new Set(listed.open.map((q: Json) => q.experience_id))).toEqual(new Set([seeded.lesson, ...seeded.facts, seeded.secret]));
+    expect(data(run("memt", "questions", "--ceiling", "public", "--json"))).toEqual({ subcommand: "questions", open: [], shown: null });
+    expect(listed.shown.id).toBe(listed.open[0].id);
+    expect(listed.shown.surfacedCount).toBe(1);
+    expect(listed.open[0].surfaced_count).toBe(1);
+    expect(listed.open.slice(1).every((q: Json) => q.surfaced_count === 0)).toBe(true);
+    const plain = run("memt", "questions");
+    expect(plain.stdout).toContain(`question ${listed.shown.id} kind=${listed.shown.kind} engram=${listed.shown.experienceId} surfaced=2\n`);
+    expect(plain.stdout).toContain(`shown ${listed.shown.id}: `);
+    expect(plain.stdout).toContain("engram says: when ");
+    expect(data(run("memt", "status", "--json")).engrams.open_questions).toBe(6);
+
+    const questionFor = (experienceId: string) => (listed.open as Json[]).find(q => q.experience_id === experienceId)!.id as string;
+    const answer = (questionId: string, ...rest: string[]) => run("memt", "answer", "--question", questionId, "--session", "answers-1", ...rest, "--json");
+
+    const tooShort = answer(questionFor(seeded.lesson), "--text", "short");
+    expect(tooShort.exitCode).toBe(1);
+    expect(JSON.parse(tooShort.stdout).data).toMatchObject({ subcommand: "answer", error: "rejected" });
+
+    const lesson = data(answer(questionFor(seeded.lesson), "--text", "warm the cache before the backup window opens"));
+    expect(lesson.question).toMatchObject({ status: "answered", kind: "lesson" });
+    expect(lesson.lesson.recommendation).toBe("warm the cache before the backup window opens");
+    expect(lesson.lesson.sensitivity).toBe("work");
+    expect(data(run("memt", "engram", "trace", "--id", lesson.lesson.id, "--json")).trace.isLesson).toBe(true);
+    expect(data(run("memt", "engram", "trace", "--id", seeded.lesson, "--json")).links).toEqual([
+      expect.objectContaining({ sourceId: seeded.lesson, targetId: lesson.lesson.id, relation: "distilled_into" }),
+    ]);
+
+    const [stillTrue, changed, gone, unsure] = seeded.facts as [string, string, string, string];
+    const beforeUse = data(run("memt", "engram", "trace", "--id", stillTrue, "--json")).trace.useCount as number;
+    expect(data(answer(questionFor(stillTrue), "--verdict", "still_true")).question).toMatchObject({ status: "answered", verdict: "still_true" });
+    expect(data(run("memt", "engram", "trace", "--id", stillTrue, "--json")).trace.useCount).toBe(beforeUse + 1);
+
+    const replaced = data(answer(questionFor(changed), "--verdict", "changed", "--replacement-recommendation", "scale consumers to six replicas"));
+    expect(replaced.superseded_id).toBe(changed);
+    expect(replaced.replacement.recommendation).toBe("scale consumers to six replicas");
+
+    expect(data(answer(questionFor(gone), "--verdict", "no_longer_true")).superseded_id).toBe(gone);
+    const notSure = data(answer(questionFor(unsure), "--verdict", "unsure"));
+    expect(notSure).toMatchObject({ question: { verdict: "unsure" }, lesson: null, replacement: null, superseded_id: null });
+
+    const closed = answer(questionFor(unsure), "--verdict", "skip");
+    expect(closed.exitCode).toBe(1);
+    expect(JSON.parse(closed.stdout).data).toMatchObject({ error: "rejected" });
+    const unknown = answer("q_missing", "--verdict", "skip");
+    expect(unknown.exitCode).toBe(1);
+    expect(JSON.parse(unknown.stdout).data).toEqual({ subcommand: "answer", question: "q_missing", error: "not_found" });
+    const unknownPlain = run("memt", "answer", "--question", "q_missing", "--verdict", "skip", "--session", "s");
+    expect(unknownPlain).toMatchObject({ exitCode: 1, stdout: "", stderr: "error: question not found: q_missing\n" });
+
+    expect(data(run("memt", "questions", "--ceiling", "work", "--json"))).toEqual({ subcommand: "questions", open: [], shown: null });
+    const alreadyShown = listed.shown.experienceId === seeded.secret ? 2 : 0;
+    const showings = [1, 2, 3].slice(alreadyShown).map(() => data(run("memt", "questions", "--json")).shown?.surfacedCount);
+    expect(showings).toEqual([1, 2, 3].slice(alreadyShown));
+    expect(data(run("memt", "questions", "--json"))).toEqual({ subcommand: "questions", open: [], shown: null });
+    const brief = data(run("memt", "brief", "--json"));
+    expect(brief.lessons.map((e: Json) => e.id)).toEqual([lesson.lesson.id]);
+    expect(brief.text).toContain("### Lessons");
+    expect(brief.text).toContain(seeded.secret);
+    expect(data(run("memt", "brief", "--ceiling", "work", "--json")).text).not.toContain(seeded.secret);
+    expect(data(run("memt", "brief", "--ceiling", "public", "--json")).text).toBe("");
+  });
+
+  test("an untouched vault stays untouched by every read and by the write verbs that find nothing", () => {
+    const setup = tempVault();
+    const run = (...args: string[]) => runCli(setup.env, ...args);
+    expect(data(run("memt", "brief", "--json"))).toEqual({ subcommand: "brief", text: "", standing: [], recent: [], lessons: [], question: null, truncated: false });
+    expect(run("memt", "brief").stdout).toBe("0 engrams\n");
+    expect(data(run("memt", "status", "--json")).engrams).toEqual({ active: 0, fading: 0, dormant: 0, standing: 0, lessons: 0, links: 0, open_questions: 0, capped: false });
+    expect(data(run("memt", "engram", "list", "--json"))).toEqual({ subcommand: "experience.list", experiences: [], total: 0 });
+    expect(data(run("memt", "engram", "search", "anything", "--json"))).toEqual({ subcommand: "experience.search", query: "anything", hits: [] });
+    expect(data(run("memt", "questions", "--json"))).toEqual({ subcommand: "questions", open: [], shown: null });
+    expect(data(run("memt", "dream", "--json"))).toEqual({ subcommand: "dream", examined: 0, links_formed: 0, questions_queued: 0, questions_retired: 0, purged: 0 });
+    expect(data(run("memt", "recall", "anything", "--json")).items).toEqual([]);
+    for (const args of [
+      ["engram", "trace", "--id", "exp_missing"],
+      ["engram", "used", "--ids", "exp_missing", "--session", "s"],
+      ["engram", "standing", "--id", "exp_missing", "--on"],
+      ["engram", "link", "--from", "exp_a", "--to", "exp_b", "--relation", "supports"],
+      ["answer", "--question", "q_missing", "--verdict", "skip", "--session", "s"],
+    ]) {
+      const result = run("memt", ...args, "--json");
+      expect(result.exitCode, args.join(" ")).toBe(1);
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout).data.error).toBe("not_found");
+    }
+    expect(existsSync(registryOf(setup.vault))).toBe(false);
+  });
+
+  test("every new command honours the sensitivity ceiling", () => {
+    const setup = tempVault();
+    const run = (...args: string[]) => runCli(setup.env, ...args);
+    const work = addEngram(run, "when the work runbook applies", "follow the work runbook", "--sensitivity", "work");
+    const secret = addEngram(run, "when the private journal reminder fires", "write the private entry", "--sensitivity", "private");
+    const pub = ["--ceiling", "public"];
+
+    const used = data(run("memt", "engram", "used", "--ids", `${work},${secret}`, "--session", "s1", "--ceiling", "work", "--json"));
+    expect(used).toMatchObject({ reinforced: [work], unknown: [secret], links_formed: 0 });
+    expect(run("memt", "engram", "used", "--ids", secret, "--session", "s2", "--ceiling", "work", "--json").exitCode).toBe(1);
+    expect(data(run("memt", "engram", "trace", "--id", secret, "--json")).trace.useCount).toBe(0);
+
+    for (const args of [
+      ["engram", "trace", "--id", work, ...pub],
+      ["engram", "standing", "--id", work, "--on", ...pub],
+      ["engram", "link", "--from", work, "--to", secret, "--relation", "supports", "--ceiling", "work"],
+      ["engram", "verify", work, ...pub],
+    ]) {
+      const result = run("memt", ...args, "--json");
+      expect(result.exitCode, args.join(" ")).toBe(1);
+      expect(JSON.parse(result.stdout).data.error).toBe("not_found");
+    }
+    expect(data(run("memt", "engram", "trace", "--id", work, "--json")).trace.standing).toBe(false);
+
+    data(run("memt", "engram", "link", "--from", work, "--to", secret, "--relation", "contradicts", "--json"));
+    expect(data(run("memt", "engram", "trace", "--id", work, "--ceiling", "work", "--json")).links).toEqual([]);
+    expect(data(run("memt", "engram", "trace", "--id", work, "--json")).links).toHaveLength(1);
+
+    const workBrief = data(run("memt", "brief", "--ceiling", "work", "--json"));
+    expect(workBrief.recent.map((e: Json) => e.id)).toEqual([work]);
+    expect(workBrief.text).not.toContain("private entry");
+    expect(data(run("memt", "brief", ...pub, "--json")).text).toBe("");
+    expect(data(run("memt", "engram", "list", ...pub, "--json")).total).toBe(0);
+    const recall = data(run("memt", "recall", "private journal", "--ceiling", "work", "--json"));
+    expect((recall.items as Json[]).some(item => item.experience?.id === secret)).toBe(false);
+  });
+
+  test("argument errors exit 2 on stderr with nothing on stdout, even with --json", () => {
+    const setup = tempVault();
+    for (const [args, message] of [
+      [["engram"], "memt engram <add|list|search|verify|used|standing|trace|link> [options] [--json]"],
+      [["engram", "forget"], "memt engram <add|list|search|verify|used|standing|trace|link> [options] [--json]"],
+      [["engram", "used", "--ids", "exp_a"], "memt engram used --ids ID[,ID...] --session KEY [--ceiling L] [--json]"],
+      [["engram", "used", "--session", "s"], "memt engram used --ids ID[,ID...] --session KEY [--ceiling L] [--json]"],
+      [["engram", "used", "--ids", ",", "--session", "s"], "invalid --ids (expected 1 to 100 comma-separated engram ids)"],
+      [["engram", "used", "--ids", Array.from({ length: 101 }, (_, i) => `exp_${i}`).join(","), "--session", "s"], "invalid --ids (expected 1 to 100 comma-separated engram ids)"],
+      [["engram", "used", "--ids", "exp_a", "--session", " "], "invalid --session (expected 1 to 200 characters)"],
+      [["engram", "standing", "--id", "exp_a"], "memt engram standing --id ID (--on|--off) [--ceiling L] [--json]"],
+      [["engram", "standing", "--id", "exp_a", "--on", "--off"], "memt engram standing --id ID (--on|--off) [--ceiling L] [--json]"],
+      [["engram", "trace"], "memt engram trace --id ID [--ceiling L] [--json]"],
+      [["engram", "link", "--from", "exp_a", "--to", "exp_b"], "memt engram link --from ID --to ID --relation supports|contradicts [--ceiling L] [--json]"],
+      [["engram", "link", "--from", "exp_a", "--to", "exp_b", "--relation", "co_activated"], "invalid --relation (expected supports|contradicts)"],
+      [["engram", "link", "--from", "exp_a", "--to", "exp_a", "--relation", "supports"], "--from and --to must name two different engrams"],
+      [["engram", "trace", "--id", "exp_a", "--ceiling", "secret"], "invalid --ceiling (expected public|work|personal|private)"],
+      [["answer", "--question", "q", "--session", "s"], "memt answer --question ID (--text T | --verdict still_true|changed|no_longer_true|unsure|skip) [--replacement-recommendation R] --session KEY [--ceiling L] [--json]"],
+      [["answer", "--question", "q", "--text", "t", "--verdict", "skip", "--session", "s"], "memt answer --question ID (--text T | --verdict still_true|changed|no_longer_true|unsure|skip) [--replacement-recommendation R] --session KEY [--ceiling L] [--json]"],
+      [["answer", "--question", "q", "--verdict", "skip"], "memt answer --question ID (--text T | --verdict still_true|changed|no_longer_true|unsure|skip) [--replacement-recommendation R] --session KEY [--ceiling L] [--json]"],
+      [["answer", "--question", "q", "--verdict", "maybe", "--session", "s"], "invalid --verdict (expected still_true|changed|no_longer_true|unsure|skip)"],
+      [["answer", "--question", "q", "--verdict", "changed", "--session", "s"], "--replacement-recommendation goes with --verdict changed, and only with it"],
+      [["answer", "--question", "q", "--verdict", "unsure", "--replacement-recommendation", "r", "--session", "s"], "--replacement-recommendation goes with --verdict changed, and only with it"],
+      [["questions", "extra"], "memt questions [--scope-key S] [--domain D] [--ceiling L] [--limit N] [--json]"],
+      [["questions", "--limit", "21"], "invalid --limit (expected 1..20)"],
+      [["dream", "now"], "memt dream [--ceiling L] [--json]"],
+      [["brief", "--max-chars", "199"], "invalid --max-chars (expected 200..20000)"],
+      [["brief", "--max-chars", "2k"], "invalid --max-chars (expected 200..20000)"],
+    ] as const) {
+      const result = runCli(setup.env, "memt", ...args, "--json");
+      expect(result.exitCode, args.join(" ")).toBe(2);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toStartWith(`error: ${message}\nusage: kizuki memt <status|recall|engram|questions|answer|dream|brief|sync|snapshot|deploy-check>`);
+    }
+    expect(existsSync(registryOf(setup.vault))).toBe(false);
+  });
+
+  test("help covers every memt subcommand and says questions counts a showing", () => {
+    const env = isolatedEnv();
+    const main = runCli(env, "help", "memt");
+    expect(main.exitCode).toBe(0);
+    for (const example of ["memt engram used", "memt engram trace", "memt questions", "memt answer", "memt dream", "memt brief"]) {
+      expect(main.stdout).toContain(example);
+    }
+    for (const sub of ["status", "recall", "engram", "questions", "answer", "dream", "brief", "sync", "snapshot", "deploy-check"]) {
+      const help = runCli(env, "memt", sub, "--help");
+      expect(help.exitCode, sub).toBe(0);
+      expect(help.stdout).toStartWith(`usage: kizuki memt ${sub}`);
+      const structured = JSON.parse(runCli(env, "memt", sub, "--help", "--json").stdout) as Json;
+      expect(structured.data.name).toBe(`memt ${sub}`);
+      expect(structured.data.options).toEqual(JSON.parse(runCli(env, "help", "memt", "--json").stdout).data.options);
+    }
+    expect(runCli(env, "memt", "experience", "--help").stdout).toBe(runCli(env, "memt", "engram", "--help").stdout);
+    expect(runCli(env, "memt", "questions", "--help").stdout).toContain("showing it counts as one surfacing");
+    expect(runCli(env, "memt", "dream", "--help").stdout).toContain("never marks lived time");
+    expect(runCli(env, "memt", "brief", "--help").stdout).toContain("read-only");
+    const unknown = runCli(env, "memt", "forget", "--help");
+    expect(unknown.exitCode).toBe(2);
+    expect(unknown.stdout).toBe("");
   });
 });

@@ -516,6 +516,9 @@ test('memt_status and memt_experiences stay strictly read-only on an untouched v
         expect(allExp.data.mode).toBe('list');
         expect(allExp.data.experiences).toHaveLength(3);
         expect(allExp.data.domains).toEqual(['deploy', 'security', 'testing']);
+        for (const item of allExp.data.experiences) {
+            expect(item.trace).toMatchObject({ state: 'active', use_count: 0, standing: false, is_lesson: false, link_count: 0, last_used_at: null });
+        }
 
         const publicOnly = await call('memt_experiences', { ceiling: 'public' });
         expect(publicOnly.ok).toBe(true);
@@ -533,6 +536,7 @@ test('memt_status and memt_experiences stay strictly read-only on an untouched v
         expect(searched.data.mode).toBe('search');
         expect(searched.data.experiences[0].domain).toBe('deploy');
         expect(typeof searched.data.experiences[0].score).toBe('number');
+        expect(searched.data.experiences[0].trace.state).toBe('active');
 
         for (const bad of [{ ceiling: 'root' }, { outcome: 'bogus' }, { limit: 999 }, { extra: true }]) {
             expect(await call('memt_experiences', bad)).toEqual({ ok: false, error: { code: 'invalid_request', retryable: false } });

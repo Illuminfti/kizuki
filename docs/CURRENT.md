@@ -105,14 +105,18 @@ session-start` delivers that packet to Claude Code, Codex or any command-running
 harness at session start and prints nothing on any failure; see
 [integrations](integrations.md).
 
-Dual-system procedural memory (`@kizuki/memt`): `kizuki memt` (`status`,
-`recall`, `experience`, `sync`, `snapshot`, `deploy-check`) and four additional
-MCP tools (`memt_status`, `memt_recall`, `memt_experience`, `memt_snapshot`,
-bringing the stdio MCP adapter to 14 tools total) store and retrieve verified
-procedural experiences under the caller's sensitivity ceiling and purge-custody
-rules. Without a configured MemT-1.0 SGLang GPU server, MemT operates
-automatically in `local-hybrid` mode; `kizuki memt status` and `kizuki doctor`
-stay strictly read-only on an untouched vault.
+Living engram memory (`@kizuki/memt`): `kizuki memt` (`status`, `recall`,
+`engram` with `experience` alias, `questions`, `answer`, `dream`, `brief`,
+`sync`, `snapshot`, `deploy-check`) and four MemT MCP tools (`memt_status`,
+`memt_recall`, `memt_experience`, `memt_snapshot`, alongside the four ontology
+tools bringing the stdio MCP adapter to 18 tools total) store, reinforce, link,
+consolidate, and retrieve engrams with a per-scope lived clock, two-timescale
+traces, interference demotion, spreading activation, pull-based lessons and fact
+checks, and read-only session continuity briefings under caller sensitivity
+ceilings and fail-closed purge-custody rules. Without a configured MemT-1.0
+SGLang GPU server, MemT operates automatically in `local-hybrid` mode;
+`kizuki memt status`, `kizuki memt brief`, `kizuki memt recall`, and
+`kizuki doctor` stay strictly read-only on an untouched vault.
 
 Optional local semantic retrieval: lexical FTS works with no model or extra
 service. `deploy/local-embed` provides a loopback-only local CPU embedding
