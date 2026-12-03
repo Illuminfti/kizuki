@@ -32,6 +32,7 @@ Open `http://127.0.0.1:8797` in your browser.
 - **People**: Relationship radar, cross-channel cadence visuals, dossier cards, and local-only meeting prep drafts.
 - **Taste**: Multi-domain calibration cards, rule synthesis, and autonomous domain gardener console.
 - **Codex**: Living operating principles, interests, hobbies, projects, and action plane constellation.
+- **Engrams**: Living engram memory (`@kizuki/memt`) with dual-timescale Strength and Recall Lift trace gauges, read-only open questions deck (lesson distillation and fact checks), session continuity briefing drawer, and Dream consolidation controls.
 - **AI Live**: Local host AI process radar and neural observatory (`Alt+I`).
 
 ## Keyboard Shortcuts

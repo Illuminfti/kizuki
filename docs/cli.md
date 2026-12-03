@@ -1493,14 +1493,16 @@ startup wait or fail. A ledger that needs repair is repaired on open, as
 before. A session ends when stdin closes.
 
 `tools/list` names only the tools the principal's current grant allows (the
-owner sees all 14: the 10 core tools `search`, `get_page`, `query_entities`,
+owner sees all 18: the 10 core tools `search`, `get_page`, `query_entities`,
 `timeline`, `context_packet`, `graph_neighbors`, `system_health`, `world_view`,
-`propose`, `correct`, plus the 4 MemT procedural-memory tools `memt_status`,
-`memt_recall`, `memt_experience`, `memt_snapshot`), read from the store on every
-listing, and stays under 40 KB. Agent visibility of the 4 MemT tools derives
+`propose`, `correct`, the 4 MemT living-engram tools `memt_status`,
+`memt_recall`, `memt_experience`, `memt_snapshot`, and the 4 ontology tools
+`ontology_status`, `ontology_search`, `ontology_check_answerable`,
+`ontology_certify`), read from the store on every
+listing, and stays under 38 KB. Agent visibility of the 4 MemT tools derives
 from existing core tool grants (`memt_status`: `system_health`; `memt_recall`:
 `search` + `context_packet`; `memt_experience`: `propose`, or `search` +
-`context_packet` for read-only search; `memt_snapshot`: `system_health` +
+`context_packet` for read-only `search`, `questions`, and `trace`; `memt_snapshot`: `system_health` +
 `propose`) under the same sensitivity ceiling. A call to a tool the grant excludes still reaches the engine, which
 refuses and audits it. `world_view` advertises one object: `operation`
 (`find_concepts`, `find_situations`, `concept` or `situation`), `label`
@@ -1679,23 +1681,39 @@ excluded-directory semantics.
 ## memt
 
 ```text
-usage: kizuki memt <status|recall|experience|sync|snapshot|deploy-check> [options] [--json]
+usage: kizuki memt <status|recall|engram|questions|answer|dream|brief|sync|snapshot|deploy-check> [options] [--json]
 ```
 
-Dual-system procedural memory (`@kizuki/memt`):
+Living engram memory (`@kizuki/memt`):
 
 - `memt status [--json]`: strictly read-only inspection of mode (`local-hybrid`
-  or `native-gpu`), GPU backend status, experience counts, and snapshot custody
-  state. Never creates `.kizuki/memt/registry.sqlite` on an untouched vault.
+  or `native-gpu`), GPU backend status, engram lifecycle counts (`active`,
+  `fading`, `dormant`, `standing`, `lessons`, `links`, `open_questions`), and
+  snapshot custody state. Never creates `.kizuki/memt/registry.sqlite` on an
+  untouched vault.
 - `memt recall "<query>" [--domain D] [--scope-key K] [--partition P] [--ceiling public|work|personal|private] [--limit 1..50] [--no-synthesis] [--json]`:
-  fuses authorized System 2 search hits with System 1 procedural experiences
-  under the caller's sensitivity ceiling.
-- `memt experience <add|list|search|verify> ...`: records, lists, searches, or
-  verifies procedural experiences (`--domain`, `--condition`, `--recommendation`,
-  `--sensitivity`, `--outcome verified|observed|failed|superseded`,
-  `--confidence 0..1`, `--citation`).
+  fuses authorized System 2 search hits with living engrams (two-timescale
+  traces, interference-aware ranking, and 2-hop spreading activation) under the
+  caller's sensitivity ceiling. Strictly read-only.
+- `memt engram <add|list|search|verify|used|standing|trace|link> ...`
+  (alias `memt experience`): records, lists, searches, verifies, reinforces
+  (`used --ids ... --session ...`, once per engram per session), pins
+  (`standing --id ... --on|--off`), inspects (`trace --id ...`), or links
+  (`link --from ... --to ... --relation supports|contradicts`) engrams under
+  sensitivity ceilings.
+- `memt questions [--scope-key K] [--domain D] [--ceiling L] [--limit N] [--json]`:
+  lists open pull-based questions for fading engrams and surfaces the first
+  question (3 unanswered showings retire a question).
+- `memt answer --question ID --session S (--text "..." | --verdict still_true|changed|no_longer_true|unsure|skip) [--replacement-recommendation "..."] [--ceiling L] [--json]`:
+  distills a lesson engram from a fading engram or records a fact-check verdict.
+- `memt dream [--ceiling L] [--json]`: deterministic, zero-model consolidation
+  pass (fail-closed purge catch-up from `event_purges`, bounded link discovery,
+  and fading question queueing). Marks no lived hours.
+- `memt brief [--scope-key K] [--ceiling L] [--max-chars N] [--json]`:
+  strictly read-only session continuity briefing (standing engrams, recent
+  activity, distilled lessons, and one open question).
 - `memt sync [--domain D] [--partition P] [--dry-run] [--include-canon-summaries] [--json]`:
-  internalizes uninternalized experiences into MemT-1.0 KV snapshots when the
+  internalizes uninternalized engrams into MemT-1.0 KV snapshots when the
   optional GPU backend is online; remains safe and non-destructive offline.
 - `memt snapshot <list|verify|export> ...`: lists stored partitions, validates
   `memt-memory-v1` `.safetensors` custody and purge taint state, or exports a
