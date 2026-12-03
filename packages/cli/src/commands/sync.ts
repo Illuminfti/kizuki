@@ -13,7 +13,7 @@ import {
 import { withVault } from "../context";
 import { refreshAndPublishDerived } from "../derived";
 import { formatRunCounts } from "../output";
-import { createServeRuntime } from "../serve-runtime";
+import { createServeRuntime } from "../serve-runtime-llm";
 import { withdrawalHoldLine } from "../withdrawal-hold";
 import type { CliIo, Command, CommandHelpSchema } from "./index";
 

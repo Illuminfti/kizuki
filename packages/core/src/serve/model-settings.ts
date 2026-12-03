@@ -294,13 +294,20 @@ export function saveAppModelConfigurationOwned(scope: VaultMutationScope, target
     if (current.revision !== update.expected_revision) fail("revision_conflict");
     if (!isPlainObject(update.llm)) fail("configuration_invalid");
     const llm = { ...update.llm }; delete llm.secret_ref;
+    const isChatGptSubscription = llm.id === "kizuki.llm.chatgpt-subscription";
+    if (isChatGptSubscription) {
+      if (llm.retention !== undefined && llm.retention !== "logged_and_trained") fail("configuration_invalid");
+      llm.retention = "logged_and_trained";
+    }
     const id = randomUUID(); let key: Buffer | null = null;
     if (update.credential.action === "keep") {
-      if (isPlainObject(current.llm) && current.llm.secret_ref !== undefined) llm.secret_ref = current.llm.secret_ref;
+      if (!isChatGptSubscription && isPlainObject(current.llm) && current.llm.secret_ref !== undefined) {
+        llm.secret_ref = current.llm.secret_ref;
+      }
     } else if (update.credential.action === "replace") {
       const value = update.credential.value;
       if (typeof value !== "string" || !value || Buffer.byteLength(value) > 1024 || /\s|[\x00-\x1f\x7f]/.test(value) ||
-          Buffer.from(value).toString("utf8") !== value || llm.id === "kizuki.llm.none") fail("credential_invalid");
+          Buffer.from(value).toString("utf8") !== value || llm.id === "kizuki.llm.none" || isChatGptSubscription) fail("credential_invalid");
       key = Buffer.from(value); llm.secret_ref = credentialRef(target.vault_path, id);
     } else if (update.credential.action !== "clear") fail("credential_invalid");
     validate(llm, check);

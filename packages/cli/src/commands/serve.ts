@@ -34,7 +34,7 @@ import { memtBriefingPort } from "../memt-briefing";
 import type { CliIo, Command, CommandHelpSchema } from "./index";
 import { serveSupervisorHost } from "../service-host";
 import { embeddingConfigured, openConfiguredRetrieval } from "../retrieval-runtime";
-import { configuredModelBinding, createServeRuntime, inspectModelBinding } from "../serve-runtime";
+import { configuredModelBinding, createServeRuntime, inspectModelBinding } from "../serve-runtime-llm";
 import { runServiceCustodyBroker, startServiceCustody, ServiceCustodyError, type ServiceCustodyHandle } from "@kizuki/core/internal";
 import { untilLedgerFree } from "../startup-wait";
 import { custodyUnavailableMessage, launchServiceCustodyBroker, serviceStartupExit } from "../service-custody";

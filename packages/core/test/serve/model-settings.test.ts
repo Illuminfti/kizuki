@@ -278,3 +278,60 @@ test.skipIf(process.platform !== "linux" || process.arch !== "x64")("in-vault ex
   const result = Bun.spawnSync([process.execPath, "-e", script], {stdout:"pipe",stderr:"pipe",timeout:15_000});
   expect({code:result.exitCode,stderr:result.stderr.toString()}).toEqual({code:0,stderr:""});
 });
+
+test("chatgpt-subscription config enforces logged_and_trained and never stores vault credentials", () => {
+  const validateWithSub = (value: unknown): void => {
+    if (value === undefined) return;
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      !("id" in value) ||
+      !["kizuki.llm.none", "kizuki.llm.openai-compatible", "kizuki.llm.chatgpt-subscription"].includes(String(value.id))
+    ) {
+      throw Error("invalid fixture selection");
+    }
+  };
+  const root = fixture("# keep header\n[serve]\nhttp = false\n[budget]\ncanon_writes_per_run = 5\n");
+  const initial = saveAppModelConfiguration(root, replacement(root, "synthetic-api-key"), validateWithSub);
+  expect((initial.llm as Record<string, string>).secret_ref).toContain(".key");
+
+  const subModel = {
+    id: "kizuki.llm.chatgpt-subscription",
+    base_url: "https://api.openai.com/v1/responses",
+    model: "gpt-5.4-mini",
+    retention: "logged_and_trained",
+  };
+  expect(() =>
+    saveAppModelConfiguration(
+      root,
+      { expected_revision: initial.revision, llm: subModel, credential: { action: "replace", value: "forbidden-sub-token" } },
+      validateWithSub,
+    ),
+  ).toThrow("credential_invalid");
+
+  expect(() =>
+    saveAppModelConfiguration(
+      root,
+      {
+        expected_revision: initial.revision,
+        llm: { ...subModel, retention: "zero_retention" },
+        credential: { action: "clear" },
+      },
+      validateWithSub,
+    ),
+  ).toThrow("configuration_invalid");
+
+  const switched = saveAppModelConfiguration(
+    root,
+    { expected_revision: initial.revision, llm: subModel, credential: { action: "keep" } },
+    validateWithSub,
+  );
+  expect(switched.revision).not.toBe(initial.revision);
+  expect(switched.llm).toEqual(subModel);
+  const raw = readFileSync(join(root, ".kizuki/serve.toml"), "utf8");
+  expect(raw).toContain("# keep header\n");
+  expect(raw).toContain("[budget]\ncanon_writes_per_run = 5\n");
+  expect(raw).toContain('retention = "logged_and_trained"');
+  expect(raw).not.toContain("secret_ref");
+  expect(raw).not.toContain("forbidden-sub-token");
+});

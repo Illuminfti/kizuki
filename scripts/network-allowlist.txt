@@ -201,3 +201,9 @@ apps/mind-explorer/public/ext/97b-w10-people.js:getJson.fetch#1:same-origin brow
 apps/mind-explorer/public/ext/97b-w10-replay.js:getDay.fetch#1:same-origin browser GET against the local mind-explorer loopback API
 apps/mind-explorer/public/ext/97b-w10-stream.js:getJson.window.fetch#1:same-origin browser GET against the local mind-explorer loopback API
 apps/mind-explorer/public/ext/97b-w10-stream.js:loadReplayIndex.window.fetch#1:same-origin browser GET against the local mind-explorer loopback API
+packages/llm/src/chatgpt-subscription/oauth.ts:fetchDiscoveryDocument.fetch#1:optional OIDC discovery GET for ChatGPT subscription device_authorization_endpoint; HTTPS or loopback only, no redirects, bounded JSON
+packages/llm/src/chatgpt-subscription/responses-client.ts:postResponsesStream.fetch#1:explicitly signed-in ChatGPT subscription Responses API streaming POST; HTTPS or loopback only, no redirects, bounded SSE response
+packages/llm/test/chatgpt-subscription.test.ts:startMockServer.Bun.serve#1:loopback mock OAuth and Responses API server bound to 127.0.0.1 for ChatGPT subscription tests
+packages/llm/test/chatgpt-subscription.test.ts:triggerLoopbackCallback.fetch#1:loopback OAuth callback request to the test-owned 127.0.0.1 listener
+packages/cli/test/model-chatgpt.test.ts:startMockServer.Bun.serve#1:loopback mock OAuth and Responses API server bound to 127.0.0.1 for CLI and App ChatGPT subscription tests
+packages/cli/test/model-chatgpt.test.ts:hitCallback.fetch#1:loopback OAuth callback request to the test-owned 127.0.0.1 listener

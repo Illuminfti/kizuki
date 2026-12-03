@@ -122,7 +122,25 @@ export interface AppSource {
     purge_blockers: string[];
     model_consent: 'local_only' | 'current' | 'different_model' | 'unavailable';
 }
-export type AppModelSelection = { kind: 'none' } | { kind: 'openai_compatible'; base_url: string; model: string };
+export type AppModelSelection =
+    | { kind: 'none' }
+    | { kind: 'openai_compatible'; base_url: string; model: string }
+    | { kind: 'chatgpt_subscription'; model?: string; base_url?: string };
+export interface AppChatGptSubscriptionStatus {
+    signed_in: boolean;
+    has_refresh_token: boolean;
+    expires_at: string | null;
+    expired: boolean;
+    account_email: string | null;
+    plan_type: string | null;
+    rate_limited: boolean;
+    rate_limited_until: string | null;
+    usage_cap_reached: boolean;
+    last_error_code: string | null;
+    last_ok_at: string | null;
+    retention_class: 'logged_and_trained';
+    terms_disclosure: string;
+}
 export interface AppModelTest {
     revision: string;
     at: string;
@@ -132,9 +150,13 @@ export interface AppModelTest {
 }
 export interface AppModelStatus {
     revision: string;
-    selection: { kind: 'none' } | { kind: 'openai_compatible'; base_url: string; model: string; model_endpoint: string };
+    selection:
+        | { kind: 'none' }
+        | { kind: 'openai_compatible'; base_url: string; model: string; model_endpoint: string }
+        | { kind: 'chatgpt_subscription'; base_url: string; model: string; model_endpoint: string; retention: 'logged_and_trained' };
     credential: 'none' | 'configured' | 'unavailable';
     last_test: AppModelTest | null;
+    subscription?: AppChatGptSubscriptionStatus;
 }
 export type AppModelCredential = { action: 'keep' | 'clear' } | { action: 'replace'; value: string };
 export interface AppCatalogEntry {
@@ -170,6 +192,12 @@ export interface AppOperation {
             claims_extracted: number;
             model_calls: number;
             model_configured: boolean;
+        };
+        chatgpt_subscription?: {
+            signed_in: boolean;
+            model?: string;
+            retention_class: 'logged_and_trained';
+            terms_disclosure: string;
         };
     } | null;
     error: AppError | null;
@@ -242,6 +270,8 @@ export interface AppProtocol {
         response: AppModelStatus;
     };
     model_test: { request: { expected_revision: string }; response: { operation_id: string } };
+    model_chatgpt_login: { request: { model?: string; no_browser?: boolean; device_code?: boolean }; response: { operation_id: string } };
+    model_chatgpt_logout: { request: {}; response: { operation_id: string } };
     source_model_consent: {
         request: { source_key: string; expected_revision: number; expected_model_revision: string; operation_id: string; allow: boolean };
         response: { source_key: string; revision: number; status: string };
