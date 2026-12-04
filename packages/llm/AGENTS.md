@@ -15,17 +15,21 @@ retrieval (D13), or an owner-started daemon (D15).
 ## Responsibility
 
 This package implements `kizuki.llm/v1`. It is the model transport port:
-`kizuki.llm.none` and `kizuki.llm.openai-compatible`. It is not a producer,
-does not write claims or canon, and does not own extraction prompts.
+`kizuki.llm.none`, `kizuki.llm.openai-compatible`, and the optional
+`kizuki.llm.chatgpt-subscription` subpath (`@kizuki/llm/chatgpt-subscription`).
+It is not a producer, does not write claims or canon, and does not own
+extraction prompts.
 
 ## Rules
 
 - `@kizuki/core` must not import this package. Reach the model only through
   `kizuki.llm/v1`.
 - The only runtime dependency is `@kizuki/core`. No provider SDK.
-- Exactly one `fetch` call exists, in `src/transport.ts`. Tests use a
-  loopback fake in `test/fake-endpoint.ts`. Both files stay on the network
-  allowlist with a reason.
+- Every network call site in this package stays explicitly pinned in
+  `test/egress.test.ts` and `scripts/network-allowlist.txt` with a reason:
+  `src/transport.ts`, `src/chatgpt-subscription/oauth.ts`,
+  `src/chatgpt-subscription/responses-client.ts`, and the loopback test fakes
+  in `test/fake-endpoint.ts` and `test/chatgpt-subscription.test.ts`.
 - Unavailable is not empty. `complete` returns a response or throws
   `PortError`. A missing, dead, or rejected model call must never look like
   a successful empty completion.

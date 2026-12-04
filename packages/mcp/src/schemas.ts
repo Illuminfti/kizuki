@@ -374,7 +374,6 @@ export const TIMELINE_INPUT = z.strictObject({
   view: z.enum(["flat", "tree"]).optional(),
   node: boundedText(1, 128).optional(),
   budget_bytes: boundedInt(128, 8192).optional(),
-  budgetBytes: boundedInt(128, 8192).optional(),
   event_id: ID.optional(),
   offset: boundedInt(0, 100_000).optional(),
   span: boundedInt(1, 2_000).optional(),

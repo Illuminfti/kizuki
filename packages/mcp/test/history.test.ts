@@ -68,7 +68,7 @@ function forbiddenV2Keys(value: unknown): string[] {
 }
 
 describe("MCP timeline history tree (opt-in, zero new tools)", () => {
-  test("does not add a new MCP tool and keeps tools/list under 40 KB", async () => {
+  test("does not add a new MCP tool and keeps tools/list within 38 KB", async () => {
     fixture = mcpFixture();
     const client = await connectClient(fixture.owner(), open);
     const listed = await client.listTools();
@@ -78,7 +78,7 @@ describe("MCP timeline history tree (opt-in, zero new tools)", () => {
       ...ONTOLOGY_TOOL_NAMES,
     ]);
     const totalBytes = Buffer.byteLength(JSON.stringify(listed), "utf8");
-    expect(totalBytes).toBeLessThan(40 * 1024);
+    expect(totalBytes).toBeLessThanOrEqual(38 * 1024);
   });
 
   test("owner navigates tree to leaf and recovers original text via integrity-checked timeline expansion", async () => {

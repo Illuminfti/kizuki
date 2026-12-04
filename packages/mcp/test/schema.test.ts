@@ -423,7 +423,8 @@ test("a validating MCP client receives quoted pages as pages in the quoted bucke
 
 test("timeline input accepts opt-in history tree parameters and listed client validates view=tree responses", async () => {
   expect(TIMELINE_INPUT.safeParse({ view: "tree", budget_bytes: 1024 }).success).toBe(true);
-  expect(TIMELINE_INPUT.safeParse({ view: "tree", budgetBytes: 512, node: "ht1:" + "A".repeat(39) }).success).toBe(true);
+  expect(TIMELINE_INPUT.safeParse({ view: "tree", budget_bytes: 512, node: "ht1:" + "A".repeat(39) }).success).toBe(true);
+  expect(TIMELINE_INPUT.safeParse({ view: "tree", budgetBytes: 512 }).success).toBe(false);
   expect(TIMELINE_INPUT.safeParse({ view: "flat" }).success).toBe(true);
   expect(TIMELINE_INPUT.safeParse({ view: "graph" }).success).toBe(false);
   expect(TIMELINE_INPUT.safeParse({ view: "tree", budget_bytes: 64 }).success).toBe(false);
