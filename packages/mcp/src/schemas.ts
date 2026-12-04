@@ -213,6 +213,55 @@ const HEALTH_DATA_V2 = z.strictObject({
   degraded: z.array(z.string()),
 });
 
+const HISTORY_TREE_CHILD_V2 = z.strictObject({
+  handle: z.string(),
+  kind: z.enum(["internal", "leaf"]),
+  from: z.string(),
+  to: z.string(),
+  count: z.int().min(1),
+  summary: z.string(),
+  eventVersion: worldRef("event_version").optional(),
+});
+
+const HISTORY_TREE_LEAF_V2 = z.strictObject({
+  eventVersion: worldRef("event_version"),
+  source: worldRef("source"),
+  integrity: z.string(),
+  occurred_at: z.string(),
+  kind: z.string(),
+  sensitivity: SENSITIVITY,
+  subjects: z.array(worldRef("raw_subject")),
+  preview: z.string(),
+});
+
+const HISTORY_TREE_NODE_V2 = z.strictObject({
+  handle: z.string(),
+  kind: z.enum(["empty", "leaf", "internal"]),
+  depth: z.int().min(0),
+  from: z.string().nullable(),
+  to: z.string().nullable(),
+  count: z.int().min(0),
+  summary: z.string(),
+  left: HISTORY_TREE_CHILD_V2.nullable(),
+  right: HISTORY_TREE_CHILD_V2.nullable(),
+  leaf: HISTORY_TREE_LEAF_V2.nullable(),
+});
+
+const HISTORY_TREE_DATA_V2 = z.strictObject({
+  schema: z.literal("kizuki.history-tree/v1"),
+  view: z.literal("tree"),
+  budget_bytes: z.int().min(128).max(8192),
+  used_bytes: z.int().min(0).max(8192),
+  text: z.string(),
+  root: z.string(),
+  node: HISTORY_TREE_NODE_V2,
+  coverage: z.strictObject({
+    scanned: z.int().min(0),
+    complete: z.boolean(),
+    truncated: z.boolean(),
+  }),
+});
+
 /** The scoped counterpart of `envelopeFor`: the same chunk narrowing, the closed envelope around it. */
 export function envelopeV2For(tool: Tool) {
   return ENVELOPE_V2_SHAPE.extend({
@@ -220,7 +269,8 @@ export function envelopeV2For(tool: Tool) {
     ...(CARRIES_CANON.includes(tool) ? {} : { canon: NO_CHUNKS }),
     ...(CARRIES_QUOTED.includes(tool) ? {} : { quoted: NO_CHUNKS }),
     ...(tool === "context_packet" ? { data: PACKET_DATA_V2 } : {}),
-    ...(["get_page", "query_entities", "timeline"].includes(tool) ? { data: z.null() } : {}),
+    ...(["get_page", "query_entities"].includes(tool) ? { data: z.null() } : {}),
+    ...(tool === "timeline" ? { data: HISTORY_TREE_DATA_V2.nullable() } : {}),
     ...(tool === "search" ? { data: z.strictObject({ gaps: z.array(z.enum(["retrieval_unavailable", "coverage", "budget"])) }) } : {}),
     ...(tool === "graph_neighbors" ? { data: GRAPH_DATA_V2 } : {}),
     ...(tool === "system_health" ? { data: HEALTH_DATA_V2 } : {}),
@@ -321,6 +371,9 @@ export const TIMELINE_INPUT = z.strictObject({
   connector_id: ID.optional(),
   kind: ID.optional(),
   limit: boundedInt(1, 200).optional(),
+  view: z.enum(["flat", "tree"]).optional(),
+  node: boundedText(1, 128).optional(),
+  budget_bytes: boundedInt(128, 8192).optional(),
   event_id: ID.optional(),
   offset: boundedInt(0, 100_000).optional(),
   span: boundedInt(1, 2_000).optional(),

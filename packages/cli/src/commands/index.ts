@@ -147,6 +147,21 @@ const importCommand: Command = lazyCommand(
   () => import("./import").then((mod) => mod.importCommand),
 );
 
+const modelCommand: Command = lazyCommand(
+  {
+    name: "model",
+    usage:
+      "model login chatgpt [--no-browser] [--device-code] [--model ID] [--json] | model logout chatgpt [--json] | model status [--json]",
+    summary: "sign in with ChatGPT, inspect subscription status, or sign out and stop subscription rails",
+    schema: {
+      options: ["--model"],
+      flags: ["--no-browser", "--device-code", "--json"],
+      defaults: { "--model": "gpt-5.4-mini" },
+    },
+  },
+  () => import("./model").then((mod) => mod.modelCommand),
+);
+
 const modelsCommand: Command = lazyCommand(
   {
     name: "models",
@@ -276,6 +291,54 @@ const contextCommand: Command = lazyCommand(
     },
   },
   () => import("./context").then((mod) => mod.contextCommand),
+);
+
+const historyCommand: Command = lazyCommand(
+  {
+    name: "history",
+    usage:
+      "history [--node HANDLE] [--budget-bytes N] [--day YYYY-MM-DD] [--since RFC3339] [--until RFC3339] [--subject ID] [--connector ID] [--kind ID] [--limit N] [--expand EVENT_ID [--offset N] [--span N] [--integrity SHA256]] [--json]",
+    summary: "navigate authorized history as a budgeted binary tree and expand leaf evidence",
+    schema: {
+      options: [
+        "--node",
+        "--budget-bytes",
+        "--day",
+        "--since",
+        "--until",
+        "--subject",
+        "--connector",
+        "--kind",
+        "--limit",
+        "--expand",
+        "--offset",
+        "--span",
+        "--integrity",
+      ],
+      flags: ["--json"],
+      defaults: {
+        "--budget-bytes": "2048",
+        "--offset": "0",
+        "--span": "512",
+      },
+      bounds: {
+        "--node": "ht1:HANDLE",
+        "--budget-bytes": "128..8192",
+        "--day": "YYYY-MM-DD",
+        "--since": "RFC3339",
+        "--until": "RFC3339",
+        "--subject": "identifier",
+        "--connector": "identifier",
+        "--kind": "identifier",
+        "--limit": "1..200",
+        "--expand": "event_id",
+        "--offset": "0..100000",
+        "--span": "1..2000",
+        "--integrity": "sha256",
+      },
+    },
+  },
+  () => import("./history").then((mod) => mod.historyCommand),
 );
 
 const hookCommand: Command = lazyCommand(
@@ -633,12 +696,14 @@ export const COMMANDS: readonly Command[] = [
   backfillCommand,
   syncCommand,
   importCommand,
+  modelCommand,
   modelsCommand,
   auditCommand,
   tellCommand,
   undoCommand,
   queryCommand,
   contextCommand,
+  historyCommand,
   hookCommand,
   worldCommand,
   memtCommand,

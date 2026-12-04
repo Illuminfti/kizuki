@@ -60,6 +60,8 @@ export function appEnvelopes(world: AppWorld): Record<AppRoute, Envelope[]> {
       { expected_revision: world.modelRevision, selection: { kind: "openai_compatible", base_url: "not a url", model: "synthetic" }, credential: { action: "keep" } },
     ],
     model_test: [{ expected_revision: world.modelRevision }],
+    model_chatgpt_login: [{ model: "gpt-5.4-mini", no_browser: true, device_code: false }],
+    model_chatgpt_logout: [],
     source_model_consent: [{ source_key: world.source, expected_revision: world.sourceRevision, expected_model_revision: world.modelRevision, operation_id: operation_id(), allow: false }],
     agent_enroll: [{ name: "synthetic-client", operation_id: operation_id(), grant: GRANT }],
     agent_revoke: [{ name: "synthetic-absent" }],

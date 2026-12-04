@@ -1,6 +1,11 @@
 import { inspectSourceCoverage } from "@kizuki/core/world";
 import { sourceCoverageLines } from "../source-coverage";
-import { inspectSourceGrant, listConnections, massWithdrawalHoldOf, resumeSourceRevocation, revokeSourceGrant, setSourceGrant } from "@kizuki/core";
+import { inspectSourceGrant, listConnections, massWithdrawalHoldOf, retentionAccepted, resumeSourceRevocation, revokeSourceGrant, setSourceGrant } from "@kizuki/core";
+import {
+  CHATGPT_SUBSCRIPTION_RETENTION_CLASS,
+  CHATGPT_SUBSCRIPTION_TERMS_DISCLOSURE,
+} from "@kizuki/llm/chatgpt-subscription";
+import { readModelSelection } from "../app/model-settings";
 import { createOwnedRetrievalInventory, OwnedRetrievalInventoryError } from "../owned-retrieval-inventory";
 import { parseArguments, UsageError } from "../args";
 import { withReadVault, withVault } from "../context";
@@ -50,13 +55,59 @@ export async function runConnectConsent(io: CliIo, args: string[]): Promise<numb
     const coverage = action === "status" ? inspectSourceCoverage(ctx.db).find(report => report.source_key === source) : undefined;
     const hold = enrolled.disconnected_at === null ? massWithdrawalHoldOf(ctx.db, enrolled.connector_id, source) : null;
     const egress = egressView(ctx.vaultPath, grant);
+    let configuredChatGpt: { readonly model_endpoint: string; readonly model: string } | null = null;
+    try {
+      const sel = readModelSelection(ctx.vaultPath, { reconcile: false }).selection;
+      if (sel.kind === "chatgpt_subscription") {
+        configuredChatGpt = { model_endpoint: sel.model_endpoint, model: sel.model };
+      }
+    } catch {
+      configuredChatGpt = null;
+    }
+    const grantTargetsChatGpt =
+      grant !== null &&
+      grant.status === "active" &&
+      grant.policy.egress !== "local_only" &&
+      ((configuredChatGpt !== null &&
+        grant.policy.egress.model_endpoint === configuredChatGpt.model_endpoint) ||
+        grant.policy.egress.model_endpoint === "https://api.openai.com/v1/responses");
+    const showChatGptTerms = configuredChatGpt !== null || grantTargetsChatGpt;
+    const chatGptNeedsRevision =
+      configuredChatGpt !== null &&
+      grant !== null &&
+      grant.status === "active" &&
+      (grant.policy.egress === "local_only" ||
+        grant.policy.egress.model_endpoint !== configuredChatGpt.model_endpoint ||
+        grant.policy.egress.model !== configuredChatGpt.model ||
+        !retentionAccepted(grant.policy.egress.external_retention, CHATGPT_SUBSCRIPTION_RETENTION_CLASS));
     const purge = maintenanceError !== null ? "pending" : grant?.status === "purged" && grant.purge_blockers.length === 0 ? "complete" : grant?.status === "denied" ? "pending" : "not_requested";
     const pending = action === "resume-revocation" && (purge !== "complete" || maintenanceError !== null);
-    if (parsed.flags.has("--json")) io.out(jsonEnvelope("connect", pending ? "degraded" : "ok", { ...(coverage === undefined ? {} : { coverage }), source_key: source, receipt: receipt ?? null, grant, egress, purge, maintenance_error: maintenanceError, hold }));
-    else {
+    if (parsed.flags.has("--json")) {
+      io.out(
+        jsonEnvelope("connect", pending ? "degraded" : "ok", {
+          ...(coverage === undefined ? {} : { coverage }),
+          source_key: source,
+          receipt: receipt ?? null,
+          grant,
+          egress,
+          ...(showChatGptTerms ? { chatgpt_subscription_terms: CHATGPT_SUBSCRIPTION_TERMS_DISCLOSURE } : {}),
+          purge,
+          maintenance_error: maintenanceError,
+          hold,
+        }),
+      );
+    } else {
       if (coverage !== undefined) for (const line of sourceCoverageLines(coverage)) io.out(line);
       io.out(`source=${source} consent=${grant?.status ?? "required"} revision=${grant?.revision ?? 0} purge=${purge}`);
       io.out(`egress=${clean(egressDestination(egress))} retention=${clean(egressRetention(egress))}`);
+      if (showChatGptTerms) {
+        io.out(`terms: ${CHATGPT_SUBSCRIPTION_TERMS_DISCLOSURE}`);
+      }
+      if (chatGptNeedsRevision && grant !== null) {
+        io.out(
+          `note: configured ChatGPT subscription (${configuredChatGpt!.model_endpoint} ${configuredChatGpt!.model}, retention=${CHATGPT_SUBSCRIPTION_RETENTION_CLASS}) requires a new source grant revision (--expected-revision ${grant.revision}).`,
+        );
+      }
       if (maintenanceError !== null) io.out(maintenanceError);
       if (hold !== null) io.out(withdrawalHoldLine(enrolled.connector_id, source, hold));
       if (receipt !== undefined) io.out(`operation_id=${receipt.operation_id} receipt_revision=${receipt.revision}`);

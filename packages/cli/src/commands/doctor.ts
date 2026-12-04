@@ -37,7 +37,13 @@ import { clean, errorText, jsonEnvelope } from "../output";
 import { embeddingConfigured } from "../retrieval-runtime";
 import { effectiveVaultConfig, loadVaultConfig } from "../vault-config";
 import { serveTomlModeHint } from "../config-custody";
-import { configuredModelBinding, inspectModelBinding, type ModelBindingSummary } from "../serve-runtime";
+import { configuredModelBinding, inspectModelBinding, type ModelBindingSummary } from "../serve-runtime-llm";
+import {
+  CHATGPT_SUBSCRIPTION_PROVIDER_ID,
+  CHATGPT_SUBSCRIPTION_RETENTION_CLASS,
+  CHATGPT_SUBSCRIPTION_TERMS_DISCLOSURE,
+  inspectChatGptSubscriptionStatus,
+} from "@kizuki/llm/chatgpt-subscription";
 import { serveSupervisorHost } from "../service-host";
 import { withdrawalHoldLine } from "../withdrawal-hold";
 import { supervisorFailureLine } from "../service-custody";
@@ -96,6 +102,22 @@ interface HashDriftCoverage {
   unreceipted: number;
 }
 
+interface DoctorChatGptSubscription {
+  configured: boolean;
+  signed_in: boolean;
+  expired: boolean;
+  expires_at: string | null;
+  account_email: string | null;
+  plan_type: string | null;
+  rate_limited: boolean;
+  rate_limited_until: string | null;
+  usage_cap_reached: boolean;
+  last_error_code: string | null;
+  retention_class: typeof CHATGPT_SUBSCRIPTION_RETENTION_CLASS;
+  terms_disclosure: string;
+  detail: string;
+}
+
 interface DoctorReport {
   config: string;
   vault: string;
@@ -122,6 +144,7 @@ interface DoctorReport {
   serve: ReturnType<typeof inspectServeDoctor>;
   /** Why a configured model cannot bind, from the model port's config parser. */
   model_config_error: string | null;
+  chatgpt_subscription: DoctorChatGptSubscription | null;
   doctrine: { file: string; state: string }[];
   ledger: ReturnType<typeof inspectLedgerHealth>;
   runtime: SqliteRuntime;
@@ -596,6 +619,34 @@ async function collect(
   // Without the daemon's secret this process cannot bind the model, but the
   // reference is still known, and the daemon's receipts are filed under it.
   const configuredModel = boundModel ?? configuredModelBinding(ctx.vaultPath);
+  const chatgptConfigured =
+    configuredModel?.model_ref.startsWith(`${CHATGPT_SUBSCRIPTION_PROVIDER_ID}:`) === true;
+  const chatgptRaw = inspectChatGptSubscriptionStatus({ env });
+  const chatgptSubscription: DoctorChatGptSubscription | null =
+    chatgptConfigured || chatgptRaw.signedIn
+      ? {
+          configured: chatgptConfigured,
+          signed_in: chatgptRaw.signedIn,
+          expired: chatgptRaw.expired,
+          expires_at: chatgptRaw.expiresAt,
+          account_email: chatgptRaw.accountEmail,
+          plan_type: chatgptRaw.planType,
+          rate_limited: chatgptRaw.rateLimited,
+          rate_limited_until: chatgptRaw.rateLimitedUntil,
+          usage_cap_reached: chatgptRaw.usageCapReached,
+          last_error_code: chatgptRaw.lastErrorCode,
+          retention_class: CHATGPT_SUBSCRIPTION_RETENTION_CLASS,
+          terms_disclosure: CHATGPT_SUBSCRIPTION_TERMS_DISCLOSURE,
+          detail:
+            `chatgpt-subscription configured=${chatgptConfigured ? "yes" : "no"} signed_in=${chatgptRaw.signedIn ? "yes" : "no"}` +
+            ` expired=${chatgptRaw.expired ? "yes" : "no"} expires_at=${chatgptRaw.expiresAt ?? "none"}` +
+            ` rate_limited=${chatgptRaw.rateLimited ? "yes" : "no"}` +
+            (chatgptRaw.rateLimitedUntil === null ? "" : ` rate_limited_until=${chatgptRaw.rateLimitedUntil}`) +
+            ` usage_cap=${chatgptRaw.usageCapReached ? "yes" : "no"}` +
+            (chatgptRaw.lastErrorCode === null ? "" : ` last_error=${chatgptRaw.lastErrorCode}`) +
+            ` retention=${CHATGPT_SUBSCRIPTION_RETENTION_CLASS}`,
+        }
+      : null;
   const serve = inspectServeDoctor(ctx.db, vaultPath, {
     supervisor: host,
     model_ref: boundModel?.model_ref ?? null,
@@ -634,6 +685,7 @@ async function collect(
     hash_drift: hashDriftResult.coverage,
     serve,
     model_config_error: modelConfigError,
+    chatgpt_subscription: chatgptSubscription,
     doctrine: vault.doctrine,
     ledger,
     runtime: readSqliteRuntime(ctx.db),
@@ -745,6 +797,13 @@ function printHuman(io: CliIo, report: DoctorReport): void {
   }
   io.out(report.serve.supervisor.detail);
   io.out(report.serve.model.detail);
+  if (report.chatgpt_subscription !== null) {
+    io.out(report.chatgpt_subscription.detail);
+    io.out(`chatgpt-subscription terms: ${report.chatgpt_subscription.terms_disclosure}`);
+    if (report.chatgpt_subscription.configured && (!report.chatgpt_subscription.signed_in || report.chatgpt_subscription.last_error_code === "refresh_rejected")) {
+      io.out("chatgpt-subscription action: run `kizuki model login chatgpt` to authenticate.");
+    }
+  }
   io.out(report.serve.extraction.detail);
   io.out(report.serve.consolidation.detail);
   io.out(report.serve.attention.detail);

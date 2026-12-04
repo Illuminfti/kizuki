@@ -26,6 +26,31 @@ export { ENTITY_TYPES, serveEntities } from "./entities";
 export type { EntitiesArgs, EntitiesData } from "./entities";
 export { serveTimeline } from "./timeline";
 export type { TimelineArgs, TimelineExpandData } from "./timeline";
+export {
+  HISTORY_DEFAULT_BUDGET_BYTES,
+  HISTORY_HANDLE_PREFIX,
+  HISTORY_MAX_BUDGET_BYTES,
+  HISTORY_MAX_SCAN,
+  HISTORY_MIN_BUDGET_BYTES,
+  HISTORY_TREE_SCHEMA,
+  isHistoryTreeData,
+  readHistoryTree,
+  truncateUtf8,
+} from "./history";
+export type {
+  HistoryTreeArgs,
+  HistoryTreeArgsV2,
+  HistoryTreeChildRef,
+  HistoryTreeChildRefV2,
+  HistoryTreeCoverage,
+  HistoryTreeData,
+  HistoryTreeDataV2,
+  HistoryTreeLeafRef,
+  HistoryTreeLeafRefV2,
+  HistoryTreeNode,
+  HistoryTreeNodeV2,
+  HistoryTreeView,
+} from "./history";
 export { serveGraph } from "./graph";
 export type { GraphArgs, GraphData } from "./graph";
 export { serveHealth } from "./health";

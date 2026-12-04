@@ -9,7 +9,7 @@ import {
 setDefaultTimeout(30_000);
 
 describe("llm egress pin", () => {
-  test("packages/llm has exactly one fetch and one Bun.serve", () => {
+  test("packages/llm has only its pinned fetch and Bun.serve call sites", () => {
     const tracked = Bun.spawnSync({
       cmd: ["git", "ls-files", "-z", "--", "packages/llm"],
       stdout: "pipe",
@@ -30,7 +30,23 @@ describe("llm egress pin", () => {
 
     expect(findings).toEqual([
       {
+        file: "packages/llm/src/chatgpt-subscription/oauth.ts",
+        reason: "network API call: fetch",
+      },
+      {
+        file: "packages/llm/src/chatgpt-subscription/responses-client.ts",
+        reason: "network API call: fetch",
+      },
+      {
         file: "packages/llm/src/transport.ts",
+        reason: "network API call: fetch",
+      },
+      {
+        file: "packages/llm/test/chatgpt-subscription.test.ts",
+        reason: "network API call: Bun.serve",
+      },
+      {
+        file: "packages/llm/test/chatgpt-subscription.test.ts",
         reason: "network API call: fetch",
       },
       {
@@ -40,7 +56,7 @@ describe("llm egress pin", () => {
     ]);
   });
 
-  test("the network allowlist names both llm call sites", () => {
+  test("the network allowlist names every pinned llm call site", () => {
     const entries = parseAllowlist(
       readFileSync("scripts/network-allowlist.txt", "utf8"),
     );
@@ -48,7 +64,11 @@ describe("llm egress pin", () => {
       entry.path.startsWith("packages/llm/"),
     );
     expect(llm.map((entry) => entry.path).sort()).toEqual([
+      "packages/llm/src/chatgpt-subscription/oauth.ts",
+      "packages/llm/src/chatgpt-subscription/responses-client.ts",
       "packages/llm/src/transport.ts",
+      "packages/llm/test/chatgpt-subscription.test.ts",
+      "packages/llm/test/chatgpt-subscription.test.ts",
       "packages/llm/test/fake-endpoint.ts",
     ]);
     expect(llm.every((entry) => entry.reason.length > 0)).toBe(true);

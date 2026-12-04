@@ -28,6 +28,7 @@ import { createRedactor, redactValue } from "./redact";
 import { compareText } from "../util/order";
 import { isPlainObject } from "../util/validate";
 import { LEDGER_BUSY_RETRY_AFTER_SECONDS, ServeError, ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA } from "./types";
+import { isHistoryTreeData, projectHistoryTreeV2 } from "./history";
 import { sealEnvelope } from "./v2/envelope";
 import { validatePublication } from "./v2/publication";
 import type {
@@ -554,7 +555,11 @@ function envelopeOf<T, C extends ResponseContract, V = T | null, Q extends reado
     // Resolve internal identities before redaction; credential-shaped raw IDs
     // must not become different lookup keys. Only the closed scoped DTO is
     // redacted and published, preserving literal source text as quoted text.
-    return redactValue(redactor, sealEnvelope(live, tool, at, served.canon, served.quoted, served.data ?? null, served.scopedMessage)) as unknown as ResponseEnvelope<T, C, V, Q>;
+    const sealed = sealEnvelope(live, tool, at, served.canon, served.quoted, served.data ?? null, served.scopedMessage);
+    const projected = tool === "timeline" && isHistoryTreeData(served.data)
+      ? { ...sealed, data: projectHistoryTreeV2(live, served.data) }
+      : sealed;
+    return redactValue(redactor, projected) as unknown as ResponseEnvelope<T, C, V, Q>;
   }
   const { canon, quoted, data } = redactValue(redactor, { canon: served.canon, quoted: served.quoted, data: served.data });
   // Read once: conditional extra queries would expose the first hidden source

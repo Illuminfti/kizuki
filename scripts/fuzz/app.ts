@@ -23,6 +23,7 @@ const REFUSALS: Partial<Record<AppRoute, readonly string[]>> = {
   revoke: ["source_revision_conflict", "source_not_enrolled"],
   model_save: ["revision_conflict", "configuration_invalid", "credential_invalid"],
   model_test: ["revision_conflict", "model_test_failed"],
+  model_chatgpt_login: ["misconfigured"],
   source_model_consent: ["revision_conflict", "source_revision_conflict", "source_not_active", "model_unconfigured"],
   agent_enroll: ["invalid_grant", "name_conflict", "operation_conflict"],
   agent_revoke: ["name_conflict"],
@@ -36,12 +37,19 @@ export async function appDriver(scratch: string, listening: (origin: string) => 
   const vaultPath = join(scratch, "vault"), notes = join(scratch, "notes");
   mkdirSync(notes, { mode: 0o700 });
   writeFileSync(join(notes, "synthetic.md"), "# Synthetic note\n\nSynthetic memory text.\n");
-  // A supervisor of kind none never reaches a real service manager.
+  // A supervisor of kind none never reaches a real service manager; a synthetic
+  // ChatGPT login stub fails fast as misconfigured without opening a browser or
+  // five-minute loopback OAuth listener during fuzzing.
   const host = createAppHost({
     env: { HOME: scratch, XDG_CONFIG_HOME: join(scratch, "config"), XDG_DATA_HOME: join(scratch, "data"), KIZUKI_SUPERVISOR: "none" },
     vaultOverride: vaultPath, stdinIsTTY: false, stdoutIsTTY: false, stderrIsTTY: false,
     out() {}, err() {}, prompt: async () => { throw new Error("unexpected-prompt"); },
-  }, { supervisor: () => realSupervisorHost("none", scratch, []) }, { noService: true });
+  }, {
+    supervisor: () => realSupervisorHost("none", scratch, []),
+    chatgpt: {
+      login: async () => { throw Object.assign(new Error("synthetic-chatgpt-disabled"), { code: "misconfigured" }); },
+    },
+  }, { noService: true });
   const http = startServeHttp({ mode: "app", assets: {}, handle: host.handle });
   listening(http.url);
   let sequence = 0, cursor = 0, served = 0;

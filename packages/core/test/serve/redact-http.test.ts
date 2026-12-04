@@ -93,3 +93,50 @@ test("new serve tokens have a recognizable credential prefix", async () => {
   try { expect(readFileSync(minted.tokenPath, "utf8").trim()).toMatch(/^kzs_[A-Za-z0-9_-]{43}$/); }
   finally { await minted.stop(); }
 });
+
+test("loopback HTTP timeline view=tree redacts secrets, enforces closed v2 shape, and rejects tampered handles", async () => {
+  const token = fixture.tokens["reader-private"]!;
+  const agent = await post(token, "timeline", {
+    since: "2026-02-28T10:00:00Z",
+    until: "2026-02-28T11:00:00Z",
+    view: "tree",
+    budget_bytes: 1024,
+  });
+  for (const fragment of SECRET_FRAGMENTS) expect(agent.text).not.toContain(fragment);
+  expect(agent.text).not.toContain(OWNER_TOKEN);
+  expect(agent.value["schema"]).toBe("kizuki.envelope/v2");
+  expect(Object.keys(agent.value).sort()).toEqual(["at", "canon", "data", "principal", "quoted", "schema", "tool"]);
+  const data = agent.value["data"] as {
+    schema: string;
+    view: string;
+    root: string;
+    used_bytes: number;
+    budget_bytes: number;
+  };
+  expect(data.schema).toBe("kizuki.history-tree/v1");
+  expect(data.view).toBe("tree");
+  expect(data.used_bytes).toBeLessThanOrEqual(1024);
+
+  const tamperedHandle = `${data.root.slice(0, -1)}${data.root.endsWith("A") ? "B" : "A"}`;
+  const refused = await post(
+    token,
+    "timeline",
+    {
+      since: "2026-02-28T10:00:00Z",
+      until: "2026-02-28T11:00:00Z",
+      view: "tree",
+      node: tamperedHandle,
+    },
+    400,
+  );
+  expect((refused.body["error"] as { code: string }).code).toBe("not_found");
+
+  const owner = await post(OWNER_TOKEN, "timeline", {
+    since: "2026-02-28T10:00:00Z",
+    until: "2026-02-28T11:00:00Z",
+    view: "tree",
+    budget_bytes: 1024,
+  });
+  expect(owner.value["schema"]).toBe("kizuki.envelope/v1");
+  expect(owner.text).not.toContain(OWNER_TOKEN);
+});

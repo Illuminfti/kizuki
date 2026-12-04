@@ -19,6 +19,7 @@ const KNOWN_PORT_IDS: Readonly<Record<PortKey, readonly string[]>> = {
   llm: [
     "kizuki.llm.none",
     "kizuki.llm.openai-compatible",
+    "kizuki.llm.chatgpt-subscription",
     "kizuki.llm.gguf",
   ],
   systemone: ["kizuki.systemone.jev"],
@@ -137,7 +138,12 @@ export function loadVaultConfig(vaultPath: string): VaultConfig {
   const ports: VaultPorts = {
     retrieval: "kizuki.retrieval.fts5",
     embedding: "kizuki.embedding.none",
-    llm: model_ref === null ? "kizuki.llm.none" : "kizuki.llm.openai-compatible",
+    llm:
+      model_ref === null
+        ? "kizuki.llm.none"
+        : model_ref.startsWith("kizuki.llm.chatgpt-subscription:")
+          ? "kizuki.llm.chatgpt-subscription"
+          : "kizuki.llm.openai-compatible",
     systemone: null,
     notifier: [],
     surface: ["kizuki.surface.cli"],

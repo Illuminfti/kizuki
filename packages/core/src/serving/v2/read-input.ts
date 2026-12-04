@@ -24,7 +24,7 @@ export type PacketArgsV2 = Omit<ContextPacketArgs, "subjects" | "capabilities" |
 const KEYS: Partial<Record<Tool, readonly string[]>> = {
   search: ["query", "scope", "limit", "types", "subjects", "since", "until", "full_text"],
   get_page: ["page"], query_entities: ["type", "name", "limit"],
-  timeline: ["day", "since", "until", "subject", "source", "kind", "limit", "eventVersion", "offset", "span", "integrity"],
+  timeline: ["day", "since", "until", "subject", "source", "kind", "limit", "eventVersion", "offset", "span", "integrity", "view", "node", "budget_bytes", "budgetBytes"],
   graph_neighbors: ["anchor", "depth", "kinds"],
   context_packet: ["query", "subjects", "since", "until", "budget_tokens", "include", "purpose", "hooks", "taskEventVersion", "task_integrity", "priorView"],
 };

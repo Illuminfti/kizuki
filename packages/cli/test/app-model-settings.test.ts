@@ -2,7 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readModelSelection, readModelSettings, saveModelSettings, testModelSettings } from "../src/app/model-settings";
+import { readModelEgress, readModelSelection, readModelSettings, saveModelSettings, testModelSettings } from "../src/app/model-settings";
+import { writeChatGptTokens } from "@kizuki/llm/chatgpt-subscription";
 import { withVaultMutationAsync } from "../../core/src/vault/mutation-scope";
 
 const roots: string[] = [], servers: { stop(close?: boolean): void }[] = [];
@@ -210,4 +211,146 @@ test("changing the model clears its retention declaration and preserves provider
     writeFileSync(join(root, ".kizuki/serve.toml"), raw);
   }
   expect(same.selection).toMatchObject({ model: "declared" });
+});
+
+test("chatgpt_subscription settings declare logged_and_trained, keep tokens out of serve.toml, and test via Responses SSE", async () => {
+  const root = fixture();
+  const credsDir = mkdtempSync(join(tmpdir(), "app-chatgpt-creds-"));
+  roots.push(credsDir);
+  const env = { KIZUKI_CREDENTIALS_DIR: credsDir };
+  const seen: { auth: string | null; body: Record<string, unknown> | null } = { auth: null, body: null };
+  const url = endpoint(async (request) => {
+    seen.auth = request.headers.get("authorization");
+    seen.body = (await request.json()) as Record<string, unknown>;
+    const sse =
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK"}\n\n' +
+      'event: response.completed\ndata: {"type":"response.completed","response":{"model":"gpt-5.4-mini","usage":{"input_tokens":5,"output_tokens":2}}}\n\n';
+    return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+  });
+
+  const saved = await saveModelSettings(
+    root,
+    {
+      expected_revision: "absent",
+      selection: { kind: "chatgpt_subscription", model: "gpt-5.4-mini", base_url: `${url}/responses` },
+      credential: { action: "clear" },
+    },
+    env,
+  );
+  expect(saved.selection).toEqual({
+    kind: "chatgpt_subscription",
+    base_url: `${url}/responses`,
+    model: "gpt-5.4-mini",
+    model_endpoint: `${url}/responses`,
+    retention: "logged_and_trained",
+  });
+  expect(saved.credential).toBe("unavailable");
+  expect(saved.subscription?.signed_in).toBe(false);
+  expect(saved.subscription?.retention_class).toBe("logged_and_trained");
+  expect(saved.subscription?.terms_disclosure).toContain("logged_and_trained");
+  expect(readModelEgress(root)).toEqual({
+    model_endpoint: `${url}/responses`,
+    model: "gpt-5.4-mini",
+    provider: null,
+    retention: "logged_and_trained",
+  });
+  expect(await testModelSettings(root, saved.revision, env)).toMatchObject({
+    outcome: "failed",
+    error_code: "credential_unavailable",
+  });
+
+  // Attempting to store an API key under chatgpt_subscription is refused.
+  await expect(
+    saveModelSettings(
+      root,
+      {
+        expected_revision: saved.revision,
+        selection: { kind: "chatgpt_subscription", model: "gpt-5.4-mini", base_url: `${url}/responses` },
+        credential: { action: "replace", value: "synthetic-forbidden-sub-secret" },
+      },
+      env,
+    ),
+  ).rejects.toThrow("credential_invalid");
+
+  writeChatGptTokens(
+    {
+      schema: "kizuki.chatgpt-subscription.tokens/v1",
+      access_token: "synthetic-sub-access-token",
+      refresh_token: "synthetic-sub-refresh-token",
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+      token_type: "Bearer",
+      client_id: "dynamic_agent_client",
+      host_id: "urn:uuid:11111111-2222-4333-8444-555555555555",
+      account_id: "acct_synthetic",
+      account_email: "owner@example.test",
+      plan_type: "plus",
+      retention_class: "logged_and_trained",
+      updated_at: new Date().toISOString(),
+    },
+    { env },
+  );
+
+  const signedInStatus = await readModelSettings(root, env);
+  expect(signedInStatus.credential).toBe("configured");
+  expect(signedInStatus.subscription?.signed_in).toBe(true);
+  expect(JSON.stringify(signedInStatus)).not.toContain("synthetic-sub-access-token");
+  expect(JSON.stringify(signedInStatus)).not.toContain("synthetic-sub-refresh-token");
+  expect(readFileSync(join(root, ".kizuki/serve.toml"), "utf8")).not.toContain("synthetic-sub-access-token");
+
+  const tested = await testModelSettings(root, signedInStatus.revision, env);
+  expect(tested).toMatchObject({ outcome: "succeeded", error_code: null });
+  expect(seen.auth).toBe("Bearer synthetic-sub-access-token");
+  expect(seen.body).toMatchObject({
+    model: "gpt-5.4-mini",
+    store: false,
+    stream: true,
+  });
+  expect(seen.body?.["temperature"]).toBeUndefined();
+  expect(seen.body?.["max_output_tokens"]).toBeUndefined();
+});
+
+test("chatgpt_subscription connection test fails closed on tool_call_in_response and truncated SSE without response.completed", async () => {
+  const credsDir = mkdtempSync(join(tmpdir(), "app-chatgpt-failclosed-"));
+  roots.push(credsDir);
+  const env = { KIZUKI_CREDENTIALS_DIR: credsDir };
+  writeChatGptTokens(
+    {
+      schema: "kizuki.chatgpt-subscription.tokens/v1",
+      access_token: "synthetic-failclosed-access",
+      refresh_token: null,
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+      token_type: "Bearer",
+      client_id: "dynamic_agent_client",
+      host_id: "urn:uuid:11111111-2222-4333-8444-555555555555",
+      account_id: null,
+      account_email: null,
+      plan_type: null,
+      retention_class: "logged_and_trained",
+      updated_at: new Date().toISOString(),
+    },
+    { env },
+  );
+
+  for (const body of [
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK"}\n\n',
+    'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"type":"function_call","name":"act","arguments":"{}","call_id":"c1"}}\n\n',
+  ]) {
+    const root = fixture();
+    const url = endpoint(() => new Response(body, { headers: { "content-type": "text/event-stream" } }));
+    const saved = await saveModelSettings(
+      root,
+      {
+        expected_revision: "absent",
+        selection: { kind: "chatgpt_subscription", model: "gpt-5.4-mini", base_url: `${url}/responses` },
+        credential: { action: "clear" },
+      },
+      env,
+    );
+    expect(await testModelSettings(root, saved.revision, env)).toMatchObject({
+      outcome: "failed",
+      error_code: "model_test_failed",
+    });
+  }
 });

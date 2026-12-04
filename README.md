@@ -391,6 +391,23 @@ Full harness recipes, troubleshooting, and security invariants live in the [harn
 - **Zero widening for engram memory:** The four `@kizuki/memt` tools inherit the caller's existing core tool allowlist and sensitivity ceiling rather than introducing a parallel permission model. Without a GPU backend online, MemT automatically runs in `local-hybrid` mode; `context_packet` (`purpose=session`) leads with the bounded, read-only engram continuity briefing when engrams exist. See [`kizuki memt`](docs/cli.md#memt).
 - **Principal-bound world references:** Every object token and cursor returned by `world_view` (including bounded [World Slices](docs/world/slice.md)) is cryptographically bound to the calling principal and grant epoch. Changing or revoking a grant invalidates prior tokens; foreign, erased, or inaccessible references return `not_found` rather than leaking existence.
 
+### Extractive history tree (opt-in)
+
+Navigate authorized ledger history as a deterministic, UTF-8 byte-budgeted binary tree without adding new MCP tools or background model calls. Older subtrees collapse while recent events keep more detail; snapshot-bound opaque handles (`ht1:...`) drill down to leaves and recover exact original text through existing integrity-checked `timeline` expansion:
+
+```bash
+# CLI: browse root tree, zoom into a node handle, then expand leaf evidence
+kizuki history --budget-bytes 1024 --vault /absolute/path/to/vault
+kizuki history --node ht1:HANDLE --budget-bytes 2048 --vault /absolute/path/to/vault
+kizuki history --expand EVENT_ID --integrity SHA256 --vault /absolute/path/to/vault
+```
+
+```json
+{ "tool": "timeline", "arguments": { "view": "tree", "budget_bytes": 1024 } }
+```
+
+This is a zero-model extractive navigation layer; semantic summarization and context resets stay in the external client. See [Extractive History Tree](docs/history.md).
+
 ### What a `SessionStart` hook injects
 
 `kizuki hook session-start` pulls a `context_packet` (`purpose=session`, default `450` tokens, configurable `50`-`2000`) from the loopback `kizuki serve` daemon or a deadline-reaped child process. Every line carries explicit provenance, sensitivity, taint, and authority stamps so the model can separate owner-authored facts from untrusted captured text:
