@@ -58,160 +58,22 @@ export interface AnswerabilityOptions {
 }
 
 const QUESTION_STOPWORDS: ReadonlySet<string> = new Set([
-  "a",
-  "about",
-  "above",
-  "across",
-  "after",
-  "all",
-  "also",
-  "am",
-  "an",
-  "and",
-  "any",
-  "are",
-  "as",
-  "at",
-  "be",
-  "because",
-  "been",
-  "before",
-  "being",
-  "between",
-  "both",
-  "but",
-  "by",
-  "can",
-  "check",
-  "compare",
-  "connected",
-  "connects",
-  "could",
-  "count",
-  "current",
-  "currently",
-  "describe",
-  "did",
-  "do",
-  "does",
-  "doing",
-  "done",
-  "during",
-  "each",
-  "explain",
-  "find",
-  "for",
-  "from",
-  "get",
-  "give",
-  "had",
-  "has",
-  "have",
-  "having",
-  "he",
-  "her",
-  "here",
-  "him",
-  "his",
-  "how",
-  "i",
-  "if",
-  "in",
-  "include",
-  "into",
-  "is",
-  "it",
-  "its",
-  "know",
-  "last",
-  "link",
-  "linked",
-  "links",
-  "list",
-  "many",
-  "may",
-  "me",
-  "might",
-  "more",
-  "most",
-  "much",
-  "my",
-  "need",
-  "no",
-  "not",
-  "now",
-  "number",
-  "of",
-  "on",
-  "one",
-  "only",
-  "or",
-  "other",
-  "our",
-  "out",
-  "over",
-  "own",
-  "please",
-  "relate",
-  "related",
-  "relates",
-  "relationship",
-  "relationships",
-  "same",
-  "see",
-  "she",
-  "should",
-  "show",
-  "some",
-  "status",
-  "still",
-  "such",
-  "summarize",
-  "summary",
-  "tell",
-  "than",
-  "that",
-  "the",
-  "their",
-  "them",
-  "then",
-  "there",
-  "these",
-  "they",
-  "this",
-  "those",
-  "through",
-  "to",
-  "today",
-  "total",
-  "under",
-  "up",
-  "us",
-  "use",
-  "used",
-  "using",
-  "value",
-  "values",
-  "was",
-  "we",
-  "were",
-  "what",
-  "when",
-  "where",
-  "which",
-  "while",
-  "who",
-  "whom",
-  "why",
-  "will",
-  "with",
-  "within",
-  "without",
-  "work",
-  "works",
-  "would",
-  "you",
-  "your",
+  "a", "about", "above", "across", "after", "all", "also", "am", "an", "and",
+  "any", "are", "as", "at", "be", "because", "been", "before", "being", "between",
+  "both", "but", "by", "can", "check", "compare", "connected", "connects", "could", "count",
+  "current", "currently", "describe", "did", "do", "does", "doing", "done", "during", "each",
+  "explain", "find", "for", "from", "get", "give", "had", "has", "have", "having",
+  "he", "her", "here", "him", "his", "how", "i", "if", "in", "include",
+  "into", "is", "it", "its", "know", "last", "link", "linked", "links", "list",
+  "many", "may", "me", "might", "more", "most", "much", "my", "need", "no",
+  "not", "now", "number", "of", "on", "one", "only", "or", "other", "our",
+  "out", "over", "own", "please", "relate", "related", "relates", "relationship", "relationships", "same",
+  "see", "she", "should", "show", "some", "status", "still", "such", "summarize", "summary",
+  "tell", "than", "that", "the", "their", "them", "then", "there", "these", "they",
+  "this", "those", "through", "to", "today", "total", "under", "up", "us", "use",
+  "used", "using", "value", "values", "was", "we", "were", "what", "when", "where",
+  "which", "while", "who", "whom", "why", "will", "with", "within", "without", "work",
+  "works", "would", "you", "your",
 ]);
 
 function tokenizeForMatching(text: string): string[] {
@@ -221,10 +83,11 @@ function tokenizeForMatching(text: string): string[] {
     .filter((tok) => tok.length > 0 && !QUESTION_STOPWORDS.has(tok));
 }
 
-function tokenOverlapScore(queryTokens: readonly string[], targetTokens: readonly string[]): number {
-  if (queryTokens.length === 0 || targetTokens.length === 0) return 0;
-  const qSet = new Set(queryTokens);
-  const tSet = new Set(targetTokens);
+function tokenSetOverlapScore(
+  qSet: ReadonlySet<string>,
+  tSet: ReadonlySet<string>,
+): number {
+  if (qSet.size === 0 || tSet.size === 0) return 0;
   let hits = 0;
   for (const tok of qSet) {
     if (tSet.has(tok)) hits += 1;
@@ -378,6 +241,22 @@ export function extractQuestionConcepts(
   return concepts;
 }
 
+interface IndexedTerm {
+  readonly term: OntologyTerm;
+  readonly canonicalLower: string;
+  readonly synonymLowers: ReadonlySet<string>;
+  readonly synonymNorms: ReadonlySet<string>;
+  readonly tokenSet: ReadonlySet<string>;
+}
+
+interface IndexedMetric {
+  readonly metric: OntologyMetric;
+  readonly nameLower: string;
+  readonly nameNorm: string;
+  readonly nameTokenSet: ReadonlySet<string>;
+  readonly fullTokenSet: ReadonlySet<string>;
+}
+
 interface CandidateResolution {
   readonly term?: OntologyTerm | undefined;
   readonly metric?: OntologyMetric | undefined;
@@ -387,14 +266,14 @@ interface CandidateResolution {
 
 function resolveConcept(
   concept: string,
-  terms: readonly OntologyTerm[],
-  metrics: readonly OntologyMetric[],
+  indexedTerms: readonly IndexedTerm[],
+  indexedMetrics: readonly IndexedMetric[],
   familiesById: ReadonlyMap<string, OntologyTermFamily>,
   minTokenOverlap: number,
 ): CandidateResolution | null {
   const normConcept = normalizeTermKey(concept);
   const conceptLower = concept.trim().toLowerCase();
-  const conceptTokens = tokenizeForMatching(concept);
+  const conceptTokenSet = new Set(tokenizeForMatching(concept));
 
   let best: CandidateResolution | null = null;
   const consider = (candidate: CandidateResolution): void => {
@@ -425,43 +304,30 @@ function resolveConcept(
     if (candEv > bestEv) best = candidate;
   };
 
-  for (const term of terms) {
-    if (
-      term.normalizedKey === normConcept ||
-      term.canonicalName.toLowerCase() === conceptLower
-    ) {
+  for (const item of indexedTerms) {
+    const { term } = item;
+    if (term.normalizedKey === normConcept || item.canonicalLower === conceptLower) {
       consider({ term, matchedBy: "exact_canonical", score: 1.0 });
       continue;
     }
-
-    const synonymHit = term.synonyms.some(
-      (syn) =>
-        syn.toLowerCase() === conceptLower || normalizeTermKey(syn) === normConcept,
-    );
-    if (synonymHit) {
+    if (item.synonymLowers.has(conceptLower) || item.synonymNorms.has(normConcept)) {
       consider({ term, matchedBy: "exact_synonym", score: 0.95 });
       continue;
     }
-
     if (term.familyId !== null) {
       const family = familiesById.get(term.familyId);
       if (family !== undefined) {
         const baseName = family.members[term.termId];
         if (
           family.prefix.toLowerCase() === conceptLower ||
-          (baseName !== undefined &&
-            normalizeTermKey(baseName) === normConcept)
+          (baseName !== undefined && normalizeTermKey(baseName) === normConcept)
         ) {
           consider({ term, matchedBy: "family_prefix", score: 0.85 });
           continue;
         }
       }
     }
-
-    const termTokens = tokenizeForMatching(
-      [term.canonicalName, ...term.synonyms, term.domain].join(" "),
-    );
-    const overlap = tokenOverlapScore(conceptTokens, termTokens);
+    const overlap = tokenSetOverlapScore(conceptTokenSet, item.tokenSet);
     if (overlap >= minTokenOverlap) {
       consider({
         term,
@@ -471,17 +337,15 @@ function resolveConcept(
     }
   }
 
-  for (const metric of metrics) {
-    const metricNorm = normalizeTermKey(metric.name);
-    if (metricNorm === normConcept || metric.name.toLowerCase() === conceptLower) {
+  const metricThreshold = Math.max(minTokenOverlap, 0.6);
+  for (const item of indexedMetrics) {
+    const { metric } = item;
+    if (item.nameNorm === normConcept || item.nameLower === conceptLower) {
       consider({ metric, matchedBy: "metric_match", score: 0.96 });
       continue;
     }
-    const metricTokens = tokenizeForMatching(
-      `${metric.name.replace(/_/g, " ")} ${metric.description}`,
-    );
-    const overlap = tokenOverlapScore(conceptTokens, metricTokens);
-    if (overlap >= Math.max(minTokenOverlap, 0.6)) {
+    const overlap = tokenSetOverlapScore(conceptTokenSet, item.fullTokenSet);
+    if (overlap >= metricThreshold) {
       consider({
         metric,
         matchedBy: "metric_match",
@@ -518,21 +382,48 @@ export function checkAnswerable(
     allowedSubjects: opts.allowedSubjects,
   };
 
-  // Load strictly scoped visible ontology elements (fail-closed!).
-  const visibleTerms = store.listTerms(scope);
-  const visibleMetrics = store.listMetrics(scope);
-  const visibleRelations = store.listRelations(scope);
+  // Load strictly scoped visible ontology elements in a single pass (fail-closed!).
+  const {
+    terms: visibleTerms,
+    relations: visibleRelations,
+    metrics: visibleMetrics,
+  } = store.listScopedSnapshot(scope);
   const termMap = new Map<string, OntologyTerm>();
   const lexicon: string[] = [];
+  const indexedTerms: IndexedTerm[] = [];
 
   for (const term of visibleTerms) {
     termMap.set(term.termId, term);
     lexicon.push(term.canonicalName);
-    for (const syn of term.synonyms) lexicon.push(syn);
+    const synonymLowers = new Set<string>();
+    const synonymNorms = new Set<string>();
+    for (const syn of term.synonyms) {
+      lexicon.push(syn);
+      synonymLowers.add(syn.toLowerCase());
+      synonymNorms.add(normalizeTermKey(syn));
+    }
+    indexedTerms.push({
+      term,
+      canonicalLower: term.canonicalName.toLowerCase(),
+      synonymLowers,
+      synonymNorms,
+      tokenSet: new Set(
+        tokenizeForMatching([term.canonicalName, ...term.synonyms, term.domain].join(" ")),
+      ),
+    });
   }
+
+  const indexedMetrics: IndexedMetric[] = [];
   for (const metric of visibleMetrics) {
-    lexicon.push(metric.name);
-    lexicon.push(metric.name.replace(/_/g, " "));
+    const spacedName = metric.name.replace(/_/g, " ");
+    lexicon.push(metric.name, spacedName);
+    indexedMetrics.push({
+      metric,
+      nameLower: metric.name.toLowerCase(),
+      nameNorm: normalizeTermKey(metric.name),
+      nameTokenSet: new Set(tokenizeForMatching(spacedName)),
+      fullTokenSet: new Set(tokenizeForMatching(`${spacedName} ${metric.description}`)),
+    });
   }
 
   const familiesById = new Map<string, OntologyTermFamily>();
@@ -548,8 +439,8 @@ export function checkAnswerable(
   for (const concept of candidates) {
     const match = resolveConcept(
       concept,
-      visibleTerms,
-      visibleMetrics,
+      indexedTerms,
+      indexedMetrics,
       familiesById,
       minTokenOverlap,
     );
@@ -585,21 +476,19 @@ export function checkAnswerable(
   }
 
   // Suggest metrics attached to resolved terms or matching question tokens.
-  const resolvedTermIds = [
-    ...new Set(
-      resolved
-        .filter((r) => termMap.has(r.termId))
-        .map((r) => r.termId),
-    ),
-  ];
-  const questionTokens = tokenizeForMatching(question);
-  for (const metric of visibleMetrics) {
-    if (metric.termId !== null && resolvedTermIds.includes(metric.termId)) {
+  const resolvedTermIdSet = new Set<string>();
+  for (const r of resolved) {
+    if (termMap.has(r.termId)) resolvedTermIdSet.add(r.termId);
+  }
+  const resolvedTermIds = [...resolvedTermIdSet];
+  const questionTokenSet = new Set(tokenizeForMatching(question));
+  for (const item of indexedMetrics) {
+    const { metric } = item;
+    if (metric.termId !== null && resolvedTermIdSet.has(metric.termId)) {
       suggestedMetricsById.set(metric.metricId, metric);
       continue;
     }
-    const metricTokens = tokenizeForMatching(metric.name.replace(/_/g, " "));
-    if (tokenOverlapScore(questionTokens, metricTokens) >= 0.5) {
+    if (tokenSetOverlapScore(questionTokenSet, item.nameTokenSet) >= 0.5) {
       suggestedMetricsById.set(metric.metricId, metric);
     }
   }

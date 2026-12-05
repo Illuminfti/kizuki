@@ -1,9 +1,0 @@
-{
-  "name": "kizuki-mind-explorer",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "start": "bun run server.ts",
-    "test": "bun test"
-  }
-}

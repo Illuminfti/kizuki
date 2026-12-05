@@ -109,17 +109,63 @@ export function formatJoinPath(
   return parts.join(" ");
 }
 
-/**
- * Shortest-path BFS over ontology relations with deterministic preference for
- * `isDefaultJoin = true` and higher `evidenceCount`. Strictly enforces
- * `sensitivityCeiling` (and `allowedSubjects` when `termMap` is supplied) on
- * every traversed edge and every endpoint/intermediate node.
- */
-export function findJoinPath(
+function buildAdjacency(
   relations: readonly OntologyRelation[],
+  opts: FindJoinPathOptions,
+): Map<string, JoinPathEdge[]> {
+  const ceiling = opts.sensitivityCeiling;
+  const termMap = opts.termMap;
+  const allowedSubjects = opts.allowedSubjects;
+  const preferDefault = opts.preferDefaultJoins ?? true;
+
+  const adjacency = new Map<string, JoinPathEdge[]>();
+  const addAdj = (node: string, edge: JoinPathEdge): void => {
+    let list = adjacency.get(node);
+    if (list === undefined) {
+      list = [];
+      adjacency.set(node, list);
+    }
+    list.push(edge);
+  };
+
+  for (const rel of relations) {
+    if (ceiling !== undefined && !withinOntologySensitivity(rel.sensitivity, ceiling)) continue;
+    if (
+      !isNodeAllowed(rel.sourceTermId, ceiling, termMap, allowedSubjects) ||
+      !isNodeAllowed(rel.targetTermId, ceiling, termMap, allowedSubjects)
+    ) {
+      continue;
+    }
+    if (rel.sourceTermId === rel.targetTermId) continue;
+
+    const shared = {
+      relationId: rel.relationId,
+      relationKind: rel.relationKind,
+      evidenceCount: rel.evidenceCount,
+      confidence: rel.confidence,
+      isDefaultJoin: rel.isDefaultJoin,
+      sensitivity: rel.sensitivity,
+    };
+    addAdj(rel.sourceTermId, { ...shared, fromTermId: rel.sourceTermId, toTermId: rel.targetTermId, direction: "forward" });
+    addAdj(rel.targetTermId, { ...shared, fromTermId: rel.targetTermId, toTermId: rel.sourceTermId, direction: "reverse" });
+  }
+
+  for (const list of adjacency.values()) {
+    list.sort((a, b) => {
+      if (preferDefault && a.isDefaultJoin !== b.isDefaultJoin) return a.isDefaultJoin ? -1 : 1;
+      if (a.evidenceCount !== b.evidenceCount) return b.evidenceCount - a.evidenceCount;
+      if (a.confidence !== b.confidence) return b.confidence - a.confidence;
+      return a.relationId.localeCompare(b.relationId);
+    });
+  }
+  return adjacency;
+}
+
+function searchAdjacency(
+  adjacency: ReadonlyMap<string, readonly JoinPathEdge[]>,
   fromTermId: string,
   toTermId: string,
-  opts: FindJoinPathOptions = {},
+  opts: FindJoinPathOptions,
 ): JoinPath | null {
   const maxHops = opts.maxHops ?? 6;
   const ceiling = opts.sensitivityCeiling;
@@ -134,9 +180,7 @@ export function findJoinPath(
     return null;
   }
 
-  const startSens: OntologySensitivity =
-    termMap?.get(fromTermId)?.sensitivity ?? "public";
-
+  const startSens: OntologySensitivity = termMap?.get(fromTermId)?.sensitivity ?? "public";
   if (fromTermId === toTermId) {
     return {
       fromTermId,
@@ -150,75 +194,8 @@ export function findJoinPath(
       maxSensitivity: startSens,
     };
   }
-
   if (maxHops <= 0) return null;
 
-  // Build undirected adjacency list with strict sensitivity & node filtering.
-  const adjacency = new Map<string, JoinPathEdge[]>();
-  const addAdj = (node: string, edge: JoinPathEdge): void => {
-    let list = adjacency.get(node);
-    if (list === undefined) {
-      list = [];
-      adjacency.set(node, list);
-    }
-    list.push(edge);
-  };
-
-  for (const rel of relations) {
-    if (ceiling !== undefined && !withinOntologySensitivity(rel.sensitivity, ceiling)) {
-      continue;
-    }
-    if (
-      !isNodeAllowed(rel.sourceTermId, ceiling, termMap, allowedSubjects) ||
-      !isNodeAllowed(rel.targetTermId, ceiling, termMap, allowedSubjects)
-    ) {
-      continue;
-    }
-    if (rel.sourceTermId === rel.targetTermId) continue;
-
-    addAdj(rel.sourceTermId, {
-      relationId: rel.relationId,
-      fromTermId: rel.sourceTermId,
-      toTermId: rel.targetTermId,
-      relationKind: rel.relationKind,
-      direction: "forward",
-      evidenceCount: rel.evidenceCount,
-      confidence: rel.confidence,
-      isDefaultJoin: rel.isDefaultJoin,
-      sensitivity: rel.sensitivity,
-    });
-    addAdj(rel.targetTermId, {
-      relationId: rel.relationId,
-      fromTermId: rel.targetTermId,
-      toTermId: rel.sourceTermId,
-      relationKind: rel.relationKind,
-      direction: "reverse",
-      evidenceCount: rel.evidenceCount,
-      confidence: rel.confidence,
-      isDefaultJoin: rel.isDefaultJoin,
-      sensitivity: rel.sensitivity,
-    });
-  }
-
-  // Sort adjacency lists so traversal order is deterministic.
-  for (const list of adjacency.values()) {
-    list.sort((a, b) => {
-      if (preferDefault && a.isDefaultJoin !== b.isDefaultJoin) {
-        return a.isDefaultJoin ? -1 : 1;
-      }
-      if (a.evidenceCount !== b.evidenceCount) {
-        return b.evidenceCount - a.evidenceCount;
-      }
-      if (a.confidence !== b.confidence) {
-        return b.confidence - a.confidence;
-      }
-      return a.relationId.localeCompare(b.relationId);
-    });
-  }
-
-  // Layered BFS: expand level by level; within each hop depth keep the best
-  // state per reached node according to compareStates.
-  const bestAtDepth = new Map<string, SearchState>();
   const startState: SearchState = {
     nodeId: fromTermId,
     hops: 0,
@@ -229,7 +206,6 @@ export function findJoinPath(
     maxSensitivity: startSens,
     lexicalKey: fromTermId,
   };
-  bestAtDepth.set(fromTermId, startState);
 
   let frontier: SearchState[] = [startState];
   const finalized = new Set<string>([fromTermId]);
@@ -243,8 +219,7 @@ export function findJoinPath(
 
       for (const edge of outEdges) {
         const nextNode = edge.toTermId;
-        if (finalized.has(nextNode)) continue;
-        if (current.nodeIds.includes(nextNode)) continue;
+        if (finalized.has(nextNode) || current.nodeIds.includes(nextNode)) continue;
 
         const nextNodeSens = termMap?.get(nextNode)?.sensitivity ?? "public";
         const nextMaxSens = maxOntologySensitivity(
@@ -263,10 +238,7 @@ export function findJoinPath(
         };
 
         const existing = nextLayer.get(nextNode);
-        if (
-          existing === undefined ||
-          compareStates(candidate, existing, preferDefault) < 0
-        ) {
+        if (existing === undefined || compareStates(candidate, existing, preferDefault) < 0) {
           nextLayer.set(nextNode, candidate);
         }
       }
@@ -287,16 +259,26 @@ export function findJoinPath(
       };
     }
 
-    frontier = [...nextLayer.values()].sort((a, b) =>
-      compareStates(a, b, preferDefault),
-    );
-    for (const state of frontier) {
-      finalized.add(state.nodeId);
-      bestAtDepth.set(state.nodeId, state);
-    }
+    frontier = [...nextLayer.values()].sort((a, b) => compareStates(a, b, preferDefault));
+    for (const state of frontier) finalized.add(state.nodeId);
   }
 
   return null;
+}
+
+/**
+ * Shortest-path BFS over ontology relations with deterministic preference for
+ * `isDefaultJoin = true` and higher `evidenceCount`. Strictly enforces
+ * `sensitivityCeiling` (and `allowedSubjects` when `termMap` is supplied) on
+ * every traversed edge and every endpoint/intermediate node.
+ */
+export function findJoinPath(
+  relations: readonly OntologyRelation[],
+  fromTermId: string,
+  toTermId: string,
+  opts: FindJoinPathOptions = {},
+): JoinPath | null {
+  return searchAdjacency(buildAdjacency(relations, opts), fromTermId, toTermId, opts);
 }
 
 /**
@@ -309,26 +291,17 @@ export function findConnectingPaths(
   termIds: readonly string[],
   opts: FindJoinPathOptions = {},
 ): JoinPath[] {
-  const uniqueIds: string[] = [];
-  const seen = new Set<string>();
-  for (const id of termIds) {
-    if (id.length === 0 || seen.has(id)) continue;
-    seen.add(id);
-    uniqueIds.push(id);
-  }
+  const uniqueIds = [...new Set(termIds.filter((id) => id.length > 0))];
   if (uniqueIds.length < 2) return [];
 
+  // Build and sort the filtered adjacency graph ONCE across all pairs.
+  const adjacency = buildAdjacency(relations, opts);
   const candidatePaths: JoinPath[] = [];
   for (let i = 0; i < uniqueIds.length; i += 1) {
-    const left = uniqueIds[i];
-    if (left === undefined) continue;
+    const left = uniqueIds[i]!;
     for (let j = i + 1; j < uniqueIds.length; j += 1) {
-      const right = uniqueIds[j];
-      if (right === undefined) continue;
-      const path = findJoinPath(relations, left, right, opts);
-      if (path !== null) {
-        candidatePaths.push(path);
-      }
+      const path = searchAdjacency(adjacency, left, uniqueIds[j]!, opts);
+      if (path !== null) candidatePaths.push(path);
     }
   }
 

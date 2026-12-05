@@ -55,36 +55,51 @@ function tokenize(text: string): string[] {
     .filter((t) => t.length >= 2);
 }
 
-function scoreTermAgainstQuery(term: OntologyTerm, query: string): number {
+interface ParsedQuery {
+  readonly empty: boolean;
+  readonly lower: string;
+  readonly norm: string;
+  readonly tokens: readonly string[];
+}
+
+function parseQuery(query: string): ParsedQuery {
   const trimmed = query.trim();
   if (trimmed.length === 0) {
-    return 1.0;
+    return { empty: true, lower: "", norm: "", tokens: [] };
   }
-  const qLower = trimmed.toLowerCase();
-  const qNorm = normalizeTermKey(trimmed);
-  const qTokens = tokenize(trimmed);
+  return {
+    empty: false,
+    lower: trimmed.toLowerCase(),
+    norm: normalizeTermKey(trimmed),
+    tokens: tokenize(trimmed),
+  };
+}
 
-  if (term.normalizedKey === qNorm || term.canonicalName.toLowerCase() === qLower) {
+function scoreTermAgainstQuery(term: OntologyTerm, q: ParsedQuery): number {
+  if (q.empty) return 1.0;
+
+  const canonLower = term.canonicalName.toLowerCase();
+  if (term.normalizedKey === q.norm || canonLower === q.lower) {
     return 1.0;
   }
   if (
     term.synonyms.some(
-      (s) => s.toLowerCase() === qLower || normalizeTermKey(s) === qNorm,
+      (s) => s.toLowerCase() === q.lower || normalizeTermKey(s) === q.norm,
     )
   ) {
     return 0.95;
   }
-  if (term.canonicalName.toLowerCase().includes(qLower)) {
+  if (canonLower.includes(q.lower)) {
     return 0.88;
   }
-  if (term.synonyms.some((s) => s.toLowerCase().includes(qLower))) {
+  if (term.synonyms.some((s) => s.toLowerCase().includes(q.lower))) {
     return 0.84;
   }
-  if (term.domain.toLowerCase() === qLower) {
+  if (term.domain.toLowerCase() === q.lower) {
     return 0.8;
   }
 
-  if (qTokens.length === 0) return 0;
+  if (q.tokens.length === 0) return 0;
 
   const nameTokens = new Set(tokenize(`${term.canonicalName} ${term.synonyms.join(" ")}`));
   const attrTokens = new Set(
@@ -95,7 +110,7 @@ function scoreTermAgainstQuery(term: OntologyTerm, query: string): number {
   let nameHits = 0;
   let attrHits = 0;
   let descHits = 0;
-  for (const tok of qTokens) {
+  for (const tok of q.tokens) {
     if (nameTokens.has(tok)) nameHits += 1;
     else if (attrTokens.has(tok)) attrHits += 1;
     else if (descTokens.has(tok)) descHits += 1;
@@ -104,33 +119,29 @@ function scoreTermAgainstQuery(term: OntologyTerm, query: string): number {
   const totalHits = nameHits + attrHits + descHits;
   if (totalHits === 0) return 0;
 
-  const weighted = (nameHits * 1.0 + attrHits * 0.7 + descHits * 0.45) / qTokens.length;
+  const weighted = (nameHits * 1.0 + attrHits * 0.7 + descHits * 0.45) / q.tokens.length;
   return Number(Math.min(0.82, weighted).toFixed(4));
 }
 
-function scoreMetricAgainstQuery(metric: OntologyMetric, query: string): number {
-  const trimmed = query.trim();
-  if (trimmed.length === 0) return 1.0;
-  const qLower = trimmed.toLowerCase();
-  const qNorm = normalizeTermKey(trimmed);
-  const nameNorm = normalizeTermKey(metric.name);
-  if (nameNorm === qNorm || metric.name.toLowerCase() === qLower) return 1.0;
-  if (metric.name.toLowerCase().includes(qLower)) return 0.85;
-  const qTokens = tokenize(trimmed);
-  if (qTokens.length === 0) return 0;
+function scoreMetricAgainstQuery(metric: OntologyMetric, q: ParsedQuery): number {
+  if (q.empty) return 1.0;
+  const nameLower = metric.name.toLowerCase();
+  if (normalizeTermKey(metric.name) === q.norm || nameLower === q.lower) return 1.0;
+  if (nameLower.includes(q.lower)) return 0.85;
+  if (q.tokens.length === 0) return 0;
   const mTokens = new Set(
     tokenize(`${metric.name.replace(/_/g, " ")} ${metric.description} ${metric.grain}`),
   );
   let hits = 0;
-  for (const tok of qTokens) {
+  for (const tok of q.tokens) {
     if (mTokens.has(tok)) hits += 1;
   }
-  return hits === 0 ? 0 : Number((0.75 * (hits / qTokens.length)).toFixed(4));
+  return hits === 0 ? 0 : Number((0.75 * (hits / q.tokens.length)).toFixed(4));
 }
 
 function renderFullTerm(
   term: OntologyTerm,
-  relations: readonly OntologyRelation[],
+  incident: readonly OntologyRelation[],
   termMap: ReadonlyMap<string, OntologyTerm>,
 ): string {
   const lines: string[] = [];
@@ -156,9 +167,6 @@ function renderFullTerm(
       .join(", ");
     lines.push(`Attributes: ${attrText}`);
   }
-  const incident = relations.filter(
-    (r) => r.sourceTermId === term.termId || r.targetTermId === term.termId,
-  );
   if (incident.length > 0) {
     const relText = incident
       .slice(0, 8)
@@ -221,16 +229,19 @@ export function retrieveOntology(
     allowedSubjects: opts.allowedSubjects,
   };
 
-  const visibleTerms = store.listTerms(scope);
-  const visibleRelations = store.listRelations(scope);
-  const visibleMetrics = store.listMetrics(scope);
+  const {
+    terms: visibleTerms,
+    relations: visibleRelations,
+    metrics: visibleMetrics,
+  } = store.listScopedSnapshot(scope);
+  const parsedQuery = parseQuery(query);
 
   const termMap = new Map<string, OntologyTerm>();
   for (const t of visibleTerms) termMap.set(t.termId, t);
 
   // Rank matched terms with certified strictly ahead of draft.
   const matchedTerms = visibleTerms
-    .map((term) => ({ term, score: scoreTermAgainstQuery(term, query) }))
+    .map((term) => ({ term, score: scoreTermAgainstQuery(term, parsedQuery) }))
     .filter((entry) => entry.score > 0)
     .sort((a, b) => {
       const certA = a.term.certification === "certified" ? 0 : 1;
@@ -253,11 +264,27 @@ export function retrieveOntology(
   const returnedTermIds = scoredTerms.map((s) => s.term.termId);
   const returnedTermIdSet = new Set(returnedTermIds);
 
-  const relevantRelations = visibleRelations.filter(
-    (rel) =>
-      returnedTermIdSet.has(rel.sourceTermId) ||
-      returnedTermIdSet.has(rel.targetTermId),
-  );
+  const relevantRelations: OntologyRelation[] = [];
+  const incidentByTerm = new Map<string, OntologyRelation[]>();
+  const addIncident = (termId: string, rel: OntologyRelation): void => {
+    let bucket = incidentByTerm.get(termId);
+    if (bucket === undefined) {
+      bucket = [];
+      incidentByTerm.set(termId, bucket);
+    }
+    bucket.push(rel);
+  };
+  for (const rel of visibleRelations) {
+    const hasSrc = returnedTermIdSet.has(rel.sourceTermId);
+    const hasDst = returnedTermIdSet.has(rel.targetTermId);
+    if (hasSrc || hasDst) {
+      relevantRelations.push(rel);
+      if (hasSrc) addIncident(rel.sourceTermId, rel);
+      if (hasDst && rel.targetTermId !== rel.sourceTermId) {
+        addIncident(rel.targetTermId, rel);
+      }
+    }
+  }
 
   const joinPaths = findConnectingPaths(visibleRelations, returnedTermIds, {
     sensitivityCeiling,
@@ -269,17 +296,13 @@ export function retrieveOntology(
   // Rank matched metrics with certified ahead of draft.
   const rankedMetrics = visibleMetrics
     .map((metric) => {
-      let score = scoreMetricAgainstQuery(metric, query);
+      let score = scoreMetricAgainstQuery(metric, parsedQuery);
       if (metric.termId !== null && returnedTermIdSet.has(metric.termId)) {
         score = Math.max(score, 0.75);
       }
       return { metric, score };
     })
-    .filter((entry) =>
-      purpose === "metrics" || query.trim().length === 0
-        ? entry.score > 0 || query.trim().length === 0
-        : entry.score > 0,
-    )
+    .filter((entry) => entry.score > 0 || parsedQuery.empty)
     .sort((a, b) => {
       const certA = a.metric.certification === "certified" ? 0 : 1;
       const certB = b.metric.certification === "certified" ? 0 : 1;
@@ -301,7 +324,13 @@ export function retrieveOntology(
     if (fullEntries.length > 0) {
       sections.push("## Full Terms");
       for (const entry of fullEntries) {
-        sections.push(renderFullTerm(entry.term, relevantRelations, termMap));
+        sections.push(
+          renderFullTerm(
+            entry.term,
+            incidentByTerm.get(entry.term.termId) ?? [],
+            termMap,
+          ),
+        );
       }
     }
     if (compactEntries.length > 0) {

@@ -352,26 +352,15 @@ export function validateLeaseTtl(
 export function normalizeMemTModel(raw: unknown): MemTModelFamily | null {
   if (typeof raw !== "string") return null;
   const lower = raw.trim().toLowerCase();
-  if (
-    lower === "memt-nano" ||
-    lower.includes("memt-1.0-nano") ||
-    lower.endsWith("/memt-nano")
-  ) {
-    return "memt-nano";
-  }
-  if (
-    lower === "memt-flash" ||
-    lower.includes("memt-1.0-flash") ||
-    lower.endsWith("/memt-flash")
-  ) {
-    return "memt-flash";
-  }
-  if (
-    lower === "memt-pro" ||
-    lower.includes("memt-1.0-pro") ||
-    lower.endsWith("/memt-pro")
-  ) {
-    return "memt-pro";
+  for (const family of MEMT_MODEL_FAMILIES) {
+    const suffix = family.slice("memt-".length);
+    if (
+      lower === family ||
+      lower.includes(`memt-1.0-${suffix}`) ||
+      lower.endsWith(`/${family}`)
+    ) {
+      return family;
+    }
   }
   return null;
 }

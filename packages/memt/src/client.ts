@@ -1075,16 +1075,16 @@ export class MemTSession {
     };
   }
 
-  async saveSnapshot(
-    target: string | MemTSnapshotTarget,
+  private async transferSnapshot(
+    action: "export" | "import",
+    ref: string | MemTSnapshotTarget,
   ): Promise<MemTSnapshotExportResult> {
-    this.assertOpen("export");
-    this.assertNoUncertainWrite("export");
+    this.assertOpen(action);
+    this.assertNoUncertainWrite(action);
     const lease = await this.ensureLease();
-    const spec: MemTSnapshotTarget =
-      typeof target === "string" ? { path: target } : target;
+    const spec: MemTSnapshotTarget = typeof ref === "string" ? { path: ref } : ref;
     const res = await this.client.control({
-      action: "export",
+      action,
       session: this._sessionId,
       lease,
       epoch: this._epoch,
@@ -1094,43 +1094,22 @@ export class MemTSession {
     return {
       session: this._sessionId,
       epoch: res.epoch ?? this._epoch,
-      ...(res.snapshot_path !== undefined
-        ? { snapshotPath: res.snapshot_path }
-        : {}),
-      ...(res.snapshot_name !== undefined
-        ? { snapshotName: res.snapshot_name }
-        : {}),
+      ...(res.snapshot_path !== undefined ? { snapshotPath: res.snapshot_path } : {}),
+      ...(res.snapshot_name !== undefined ? { snapshotName: res.snapshot_name } : {}),
       raw: res.raw,
     };
+  }
+
+  async saveSnapshot(
+    target: string | MemTSnapshotTarget,
+  ): Promise<MemTSnapshotExportResult> {
+    return this.transferSnapshot("export", target);
   }
 
   async loadSnapshot(
     source: string | MemTSnapshotTarget,
   ): Promise<MemTSnapshotImportResult> {
-    this.assertOpen("import");
-    this.assertNoUncertainWrite("import");
-    const lease = await this.ensureLease();
-    const spec: MemTSnapshotTarget =
-      typeof source === "string" ? { path: source } : source;
-    const res = await this.client.control({
-      action: "import",
-      session: this._sessionId,
-      lease,
-      epoch: this._epoch,
-      ...(spec.path !== undefined ? { path: spec.path } : {}),
-      ...(spec.name !== undefined ? { name: spec.name } : {}),
-    });
-    return {
-      session: this._sessionId,
-      epoch: res.epoch ?? this._epoch,
-      ...(res.snapshot_path !== undefined
-        ? { snapshotPath: res.snapshot_path }
-        : {}),
-      ...(res.snapshot_name !== undefined
-        ? { snapshotName: res.snapshot_name }
-        : {}),
-      raw: res.raw,
-    };
+    return this.transferSnapshot("import", source);
   }
 
   async status(): Promise<MemTSessionStatus> {

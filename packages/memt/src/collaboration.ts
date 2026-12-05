@@ -1,4 +1,4 @@
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import type { Database, SQLQueryBindings, Statement } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
   MEMT_SENSITIVITY_ORDER,
@@ -6,8 +6,10 @@ import {
   canonicalSourceRef,
   defaultMemtRegistryPath,
   isMemtSensitivity,
+  mergeUniqueStrings,
   normalizeSourceRefVariants,
   openMemtRegistryDb,
+  parseStringArrayJson,
   sha256Hex,
   withinSensitivityCeiling,
 } from "./db";
@@ -424,20 +426,35 @@ const AREA_SYNONYMS: Readonly<Record<CollaborationArea, readonly string[]>> = {
 
 const UNIVERSAL_SCOPES = new Set(["*", "all", "any", "general", "default"]);
 
+function requireNonEmpty(value: string, field: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) throw new Error(`${field} must be non-empty`);
+  return trimmed;
+}
+
+function requireSensitivity(value: unknown, field: string): MemtSensitivity {
+  if (!isMemtSensitivity(value)) throw new Error(`invalid ${field}: ${String(value)}`);
+  return value;
+}
+
+function isStringIn<T extends string>(value: unknown, list: readonly T[]): value is T {
+  return typeof value === "string" && (list as readonly string[]).includes(value);
+}
+
 export function isCollaborationArea(value: unknown): value is CollaborationArea {
-  return typeof value === "string" && (COLLABORATION_AREAS as readonly string[]).includes(value);
+  return isStringIn(value, COLLABORATION_AREAS);
 }
 
 export function isCollaborationRecordKind(value: unknown): value is CollaborationRecordKind {
-  return typeof value === "string" && (COLLABORATION_RECORD_KINDS as readonly string[]).includes(value);
+  return isStringIn(value, COLLABORATION_RECORD_KINDS);
 }
 
 export function isCollaborationAuthorityLevel(value: unknown): value is CollaborationAuthorityLevel {
-  return typeof value === "string" && (COLLABORATION_AUTHORITY_LEVELS as readonly string[]).includes(value);
+  return isStringIn(value, COLLABORATION_AUTHORITY_LEVELS);
 }
 
 export function isCollaborationHandoffKind(value: unknown): value is CollaborationHandoffKind {
-  return typeof value === "string" && (COLLABORATION_HANDOFF_KINDS as readonly string[]).includes(value);
+  return isStringIn(value, COLLABORATION_HANDOFF_KINDS);
 }
 
 function generateId(prefix: string): string {
@@ -506,19 +523,6 @@ function deriveSourceRoot(ref: string): string {
   return copyStripped.trim().toLowerCase();
 }
 
-function mergeUniqueStrings(existing: readonly string[], incoming: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of [...existing, ...incoming]) {
-    const trimmed = raw.trim();
-    if (trimmed.length > 0 && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      out.push(trimmed);
-    }
-  }
-  return out;
-}
-
 function normalizeExceptions(raw: readonly CollaborationException[] | undefined): CollaborationException[] {
   if (!Array.isArray(raw)) return [];
   const out: CollaborationException[] = [];
@@ -565,8 +569,7 @@ export function rubricRequirementLevelFor(
 
 function isValidRfc3339(value: string): boolean {
   if (value.length < 20 || value.length > 40) return false;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms);
+  return Number.isFinite(Date.parse(value));
 }
 
 function isTemporallyApplicable(
@@ -590,28 +593,34 @@ function estimateTokens(value: unknown): number {
   return Math.max(1, Math.ceil(bytes / 4));
 }
 
-function parseStringArrayJson(raw: string): string[] {
+function parseNonEmptyStringArrayJson(raw: string): string[] {
+  return parseStringArrayJson(raw, true);
+}
+
+function parseExceptionsJson(raw: string): CollaborationException[] {
+  if (raw === "[]" || raw.length === 0) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
-    }
+    if (Array.isArray(parsed)) return normalizeExceptions(parsed as CollaborationException[]);
   } catch {
     // ignore malformed
   }
   return [];
 }
 
-function parseExceptionsJson(raw: string): CollaborationException[] {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return normalizeExceptions(parsed as CollaborationException[]);
-    }
-  } catch {
-    // ignore malformed
-  }
-  return [];
+function isRecordAuthorizedFor(
+  row: RecordRow | null,
+  personId: string,
+  partitionKey: string,
+  ceiling: MemtSensitivity,
+): row is RecordRow {
+  return (
+    row !== null &&
+    row.person_id === personId &&
+    row.partition_key === partitionKey &&
+    isMemtSensitivity(row.sensitivity) &&
+    withinSensitivityCeiling(row.sensitivity, ceiling)
+  );
 }
 
 interface RecordRow {
@@ -694,9 +703,9 @@ function rowToRecord(row: RecordRow): CollaborationRecord | null {
   if (!isCollaborationRecordKind(row.kind)) return null;
   if (!isMemtSensitivity(row.sensitivity)) return null;
   if (!isCollaborationAuthorityLevel(row.authority_level)) return null;
-  const evidenceRefs = parseStringArrayJson(row.evidence_refs_json);
-  const scope = parseStringArrayJson(row.scope_json);
-  const sourceRoots = parseStringArrayJson(row.source_roots_json);
+  const evidenceRefs = parseNonEmptyStringArrayJson(row.evidence_refs_json);
+  const scope = parseNonEmptyStringArrayJson(row.scope_json);
+  const sourceRoots = parseNonEmptyStringArrayJson(row.source_roots_json);
   const exceptions = parseExceptionsJson(row.exceptions_json);
   const rec: CollaborationRecord = Object.freeze({
     id: row.id,
@@ -733,7 +742,7 @@ function rowToHandoff(row: HandoffRow): CollaborationHandoffRecord | null {
   if (!isCollaborationArea(row.area)) return null;
   if (!isCollaborationHandoffKind(row.kind)) return null;
   if (!isMemtSensitivity(row.sensitivity)) return null;
-  const evidenceRefs = parseStringArrayJson(row.evidence_refs_json);
+  const evidenceRefs = parseNonEmptyStringArrayJson(row.evidence_refs_json);
   if (evidenceRefs.length === 0) return null;
   const outcomeStatus = row.outcome_status as CollaborationOutcomeStatus;
   return Object.freeze({
@@ -937,6 +946,28 @@ function computeHandoffTaskRelevance(
 export class CollaborationSliceStore {
   private readonly db: Database;
   private readonly ownsDb: boolean;
+  private readonly stmtGetRecordById: Statement<RecordRow, [string]>;
+  private readonly stmtGetRecordByDedup: Statement<RecordRow, [string, string, string]>;
+  private readonly stmtGetProgress: Statement<{
+    stage: CollaborationConnectionStage;
+    historical_complete: number;
+    resume_cursor: string;
+    updated_at: string;
+  }, [string, string]>;
+  private readonly stmtGetHandoffById: Statement<HandoffRow, [string]>;
+  private readonly stmtGetHandoffByIdem: Statement<HandoffRow, [string, string, string]>;
+
+  private stmtInsertRecord: Statement<unknown, SQLQueryBindings[]> | null = null;
+  private stmtUpdateRecord: Statement<unknown, SQLQueryBindings[]> | null = null;
+  private stmtInsertRecordSource: Statement<unknown, [string, string]> | null = null;
+  private stmtAdvanceProgress: Statement<unknown, [string, string, string]> | null = null;
+  private stmtRetractRecord: Statement<unknown, [string, string]> | null = null;
+  private stmtSupersedeRecord: Statement<unknown, [string, string, string]> | null = null;
+  private stmtRestoreRecord: Statement<unknown, [string, string, string]> | null = null;
+  private stmtUpsertProgress: Statement<unknown, SQLQueryBindings[]> | null = null;
+  private stmtInsertHandoff: Statement<unknown, SQLQueryBindings[]> | null = null;
+  private stmtInsertHandoffSource: Statement<unknown, [string, string]> | null = null;
+  private stmtRevertHandoff: Statement<unknown, [string, string]> | null = null;
 
   constructor(options: CollaborationStoreOptions) {
     if (options.db !== undefined) {
@@ -951,29 +982,119 @@ export class CollaborationSliceStore {
       this.db = openMemtRegistryDb(dbPath);
       this.ownsDb = true;
     }
+    this.stmtGetRecordById = this.db.query<RecordRow, [string]>(
+      "SELECT * FROM collaboration_records WHERE id = ?",
+    );
+    this.stmtGetRecordByDedup = this.db.query<RecordRow, [string, string, string]>(
+      `SELECT * FROM collaboration_records
+       WHERE person_id = ? AND partition_key = ? AND dedup_key = ?
+         AND epistemic_status != 'retracted' AND superseded_by IS NULL
+       ORDER BY updated_at DESC LIMIT 1`,
+    );
+    this.stmtGetProgress = this.db.query(
+      `SELECT stage, historical_complete, resume_cursor, updated_at
+       FROM collaboration_progress
+       WHERE person_id = ? AND partition_key = ?`,
+    );
+    this.stmtGetHandoffById = this.db.query<HandoffRow, [string]>(
+      "SELECT * FROM collaboration_handoffs WHERE id = ?",
+    );
+    this.stmtGetHandoffByIdem = this.db.query<HandoffRow, [string, string, string]>(
+      `SELECT * FROM collaboration_handoffs
+       WHERE person_id = ? AND partition_key = ? AND idempotency_key = ?`,
+    );
+  }
+
+  private ensureWriteStatements(): void {
+    if (this.stmtInsertRecord !== null) return;
+    this.stmtInsertRecord = this.db.query(
+      `INSERT INTO collaboration_records (
+        id, person_id, partition_key, area, kind, condition, guidance, reason, verification,
+        scope_json, exceptions_json, evidence_refs_json, source_roots_json,
+        sensitivity, taint, authority_level, epistemic_status,
+        confidence, uncertainty, valid_from, valid_until, conflict_group,
+        superseded_by, dedup_key, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+    );
+    this.stmtUpdateRecord = this.db.query(
+      `UPDATE collaboration_records
+       SET reason = ?, verification = ?, scope_json = ?, exceptions_json = ?,
+           evidence_refs_json = ?, source_roots_json = ?, sensitivity = ?, taint = ?,
+           authority_level = ?, epistemic_status = ?, confidence = ?, uncertainty = ?,
+           valid_from = COALESCE(?, valid_from), valid_until = COALESCE(?, valid_until),
+           conflict_group = COALESCE(?, conflict_group), updated_at = ?
+       WHERE id = ?`,
+    );
+    this.stmtInsertRecordSource = this.db.query(
+      "INSERT OR IGNORE INTO collaboration_record_sources (record_id, source_ref) VALUES (?, ?)",
+    );
+    this.stmtAdvanceProgress = this.db.query(
+      `UPDATE collaboration_progress
+       SET stage = 'partial_backfill', updated_at = ?
+       WHERE person_id = ? AND partition_key = ? AND stage = 'connecting'`,
+    );
+    this.stmtRetractRecord = this.db.query(
+      `UPDATE collaboration_records
+       SET epistemic_status = 'retracted', updated_at = ?
+       WHERE id = ? AND epistemic_status != 'retracted'`,
+    );
+    this.stmtSupersedeRecord = this.db.query(
+      "UPDATE collaboration_records SET superseded_by = ?, updated_at = ? WHERE id = ?",
+    );
+    this.stmtRestoreRecord = this.db.query(
+      `UPDATE collaboration_records
+       SET superseded_by = NULL, updated_at = ?
+       WHERE id = ? AND superseded_by = ? AND epistemic_status != 'retracted'`,
+    );
+    this.stmtUpsertProgress = this.db.query(
+      `INSERT INTO collaboration_progress (person_id, partition_key, stage, historical_complete, resume_cursor, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(person_id, partition_key) DO UPDATE SET
+         stage = excluded.stage,
+         historical_complete = excluded.historical_complete,
+         resume_cursor = excluded.resume_cursor,
+         updated_at = excluded.updated_at`,
+    );
+    this.stmtInsertHandoff = this.db.query(
+      `INSERT INTO collaboration_handoffs (
+        id, idempotency_key, person_id, partition_key, agent_id, served_slice_hash,
+        task, area, kind, outcome_status, work_summary, artifact_ref, correction_text,
+        supersedes_record_id, created_record_id, evidence_refs_json, sensitivity,
+        reverted_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+    );
+    this.stmtInsertHandoffSource = this.db.query(
+      "INSERT OR IGNORE INTO collaboration_handoff_sources (handoff_id, source_ref) VALUES (?, ?)",
+    );
+    this.stmtRevertHandoff = this.db.query(
+      "UPDATE collaboration_handoffs SET reverted_at = ? WHERE id = ?",
+    );
+  }
+
+  private indexSources(stmt: Statement<unknown, [string, string]>, id: string, refs: readonly string[]): void {
+    for (const ref of refs) {
+      const canon = canonicalSourceRef(ref);
+      if (canon.length > 0) stmt.run(id, canon);
+    }
   }
 
   recordFacet(input: RecordCollaborationFacetInput): RecordCollaborationFacetResult {
-    const personId = input.person_id.trim();
-    const partitionKey = (input.partition_key ?? "default").trim();
-    const condition = input.condition.trim();
-    const guidance = input.guidance.trim();
+    const personId = requireNonEmpty(input.person_id, "person_id");
+    const partitionKey = requireNonEmpty(input.partition_key ?? "default", "partition_key");
+    const condition = requireNonEmpty(input.condition, "condition");
+    const guidance = requireNonEmpty(input.guidance, "guidance");
     const reason = (input.reason ?? "").trim();
     const verification = (input.verification ?? "").trim();
     const kind: CollaborationRecordKind = input.kind ?? "rule";
     const authorityLevel: CollaborationAuthorityLevel = input.authority_level ?? "observed_preference";
     const taint: "clean" | "quoted" = input.taint ?? "quoted";
 
-    if (personId.length === 0) throw new Error("person_id must be non-empty");
-    if (partitionKey.length === 0) throw new Error("partition_key must be non-empty");
     if (!isCollaborationArea(input.area)) throw new Error(`invalid collaboration area: ${String(input.area)}`);
     if (!isCollaborationRecordKind(kind)) throw new Error(`invalid collaboration kind: ${String(kind)}`);
-    if (!isMemtSensitivity(input.sensitivity)) throw new Error(`invalid sensitivity: ${String(input.sensitivity)}`);
+    requireSensitivity(input.sensitivity, "sensitivity");
     if (!isCollaborationAuthorityLevel(authorityLevel)) {
       throw new Error(`invalid authority_level: ${String(authorityLevel)}`);
     }
-    if (condition.length === 0) throw new Error("condition must be non-empty");
-    if (guidance.length === 0) throw new Error("guidance must be non-empty");
 
     const scope = mergeUniqueStrings([], input.scope.map((s) => s.trim()));
     if (scope.length === 0) throw new Error("scope must contain at least one task or domain tag");
@@ -983,37 +1104,20 @@ export class CollaborationSliceStore {
       throw new Error("evidence_refs must contain at least one provenance reference");
     }
 
-    const derivedRoots = mergeUniqueStrings(
-      [],
-      evidenceRefs.map(deriveSourceRoot).filter((r) => r.length > 0),
-    );
-    const explicitRoots = mergeUniqueStrings(
-      [],
-      (input.source_roots ?? []).map(deriveSourceRoot).filter((r) => r.length > 0),
-    );
+    const derivedRoots = mergeUniqueStrings([], evidenceRefs.map(deriveSourceRoot).filter((r) => r.length > 0));
+    const explicitRoots = mergeUniqueStrings([], (input.source_roots ?? []).map(deriveSourceRoot).filter((r) => r.length > 0));
     if (explicitRoots.length > derivedRoots.length) {
       throw new Error("source_roots cannot exceed distinct evidence roots");
     }
     const sourceRoots = explicitRoots.length > 0 ? explicitRoots : derivedRoots;
     const exceptions = normalizeExceptions(input.exceptions);
 
-    const validFrom = input.valid_from === undefined || input.valid_from === null || input.valid_from.trim() === ""
-      ? null
-      : input.valid_from.trim();
-    const validUntil = input.valid_until === undefined || input.valid_until === null || input.valid_until.trim() === ""
-      ? null
-      : input.valid_until.trim();
-    if (validFrom !== null && !isValidRfc3339(validFrom)) {
-      throw new Error("valid_from must be an RFC3339 timestamp");
-    }
-    if (validUntil !== null && !isValidRfc3339(validUntil)) {
-      throw new Error("valid_until must be an RFC3339 timestamp");
-    }
+    const validFrom = input.valid_from?.trim() || null;
+    const validUntil = input.valid_until?.trim() || null;
+    if (validFrom !== null && !isValidRfc3339(validFrom)) throw new Error("valid_from must be an RFC3339 timestamp");
+    if (validUntil !== null && !isValidRfc3339(validUntil)) throw new Error("valid_until must be an RFC3339 timestamp");
 
-    const conflictGroup =
-      input.conflict_group !== undefined && input.conflict_group !== null && input.conflict_group.trim().length > 0
-        ? input.conflict_group.trim()
-        : null;
+    const conflictGroup = input.conflict_group?.trim() || null;
     const now = input.now ?? new Date().toISOString();
     const confidence = clampUnit(
       input.confidence ?? (authorityLevel === "owner_instruction" ? 0.95 : sourceRoots.length >= 2 ? 0.8 : 0.55),
@@ -1022,14 +1126,7 @@ export class CollaborationSliceStore {
     const uncertainty = Number((1 - confidence).toFixed(4));
 
     const dedupKey = sha256Hex(
-      [
-        personId.toLowerCase(),
-        partitionKey.toLowerCase(),
-        input.area,
-        kind,
-        normalizeText(condition),
-        normalizeText(guidance),
-      ].join("\0"),
+      [personId.toLowerCase(), partitionKey.toLowerCase(), input.area, kind, normalizeText(condition), normalizeText(guidance)].join("\0"),
     );
 
     const dedupCeilingRank =
@@ -1037,43 +1134,31 @@ export class CollaborationSliceStore {
         ? MEMT_SENSITIVITY_ORDER[input.dedupSensitivityCeiling]
         : null;
 
-    const existing = this.db
-      .query<RecordRow, [string, string, string]>(
-        `SELECT * FROM collaboration_records
-         WHERE person_id = ? AND partition_key = ? AND dedup_key = ?
-           AND epistemic_status != 'retracted' AND superseded_by IS NULL
-         ORDER BY updated_at DESC LIMIT 1`,
-      )
-      .get(personId, partitionKey, dedupKey);
+    this.ensureWriteStatements();
+    const existing = this.stmtGetRecordByDedup.get(personId, partitionKey, dedupKey);
 
     if (
       existing !== null &&
       isMemtSensitivity(existing.sensitivity) &&
       (dedupCeilingRank === null || MEMT_SENSITIVITY_ORDER[existing.sensitivity] <= dedupCeilingRank)
     ) {
-      const existingEvidence = parseStringArrayJson(existing.evidence_refs_json);
-      const existingRoots = parseStringArrayJson(existing.source_roots_json);
-      const existingDerivedRoots = new Set(
-        existingEvidence.map(deriveSourceRoot).filter((r) => r.length > 0),
-      );
+      const existingEvidence = parseNonEmptyStringArrayJson(existing.evidence_refs_json);
+      const existingRoots = parseNonEmptyStringArrayJson(existing.source_roots_json);
+      const existingDerivedRoots = new Set(existingEvidence.map(deriveSourceRoot).filter((r) => r.length > 0));
       const newDerivedRoots = derivedRoots.filter((r) => !existingDerivedRoots.has(r));
       const mergedEvidence = mergeUniqueStrings(existingEvidence, evidenceRefs);
       let mergedRoots = existingRoots;
       if (newDerivedRoots.length > 0) {
         const candidateNewRoots = sourceRoots.filter((r) => !existingRoots.includes(r));
-        mergedRoots = mergeUniqueStrings(
-          existingRoots,
-          candidateNewRoots.slice(0, newDerivedRoots.length),
-        );
+        mergedRoots = mergeUniqueStrings(existingRoots, candidateNewRoots.slice(0, newDerivedRoots.length));
       }
       // Never let a lower-authority proposal widen scope, add exceptions, or
       // overwrite authoritative fields on an existing owner_instruction.
       const preserveOwnerInstruction =
-        existing.authority_level === "owner_instruction" &&
-        authorityLevel !== "owner_instruction";
+        existing.authority_level === "owner_instruction" && authorityLevel !== "owner_instruction";
       const mergedScope = preserveOwnerInstruction
-        ? parseStringArrayJson(existing.scope_json)
-        : mergeUniqueStrings(parseStringArrayJson(existing.scope_json), scope);
+        ? parseNonEmptyStringArrayJson(existing.scope_json)
+        : mergeUniqueStrings(parseNonEmptyStringArrayJson(existing.scope_json), scope);
       const mergedExceptions = preserveOwnerInstruction
         ? parseExceptionsJson(existing.exceptions_json)
         : normalizeExceptions([...parseExceptionsJson(existing.exceptions_json), ...exceptions]);
@@ -1105,179 +1190,156 @@ export class CollaborationSliceStore {
       );
       const mergedReason = preserveOwnerInstruction
         ? existing.reason
-        : reason.length > existing.reason.length
-          ? reason
-          : existing.reason;
+        : reason.length > existing.reason.length ? reason : existing.reason;
       const mergedVerification = preserveOwnerInstruction
         ? existing.verification
-        : verification.length > existing.verification.length
-          ? verification
-          : existing.verification;
+        : verification.length > existing.verification.length ? verification : existing.verification;
       const mergedValidFrom = preserveOwnerInstruction ? null : validFrom;
       const mergedValidUntil = preserveOwnerInstruction ? null : validUntil;
       const mergedConflictGroup = preserveOwnerInstruction ? null : conflictGroup;
 
-      const tx = this.db.transaction(() => {
-        this.db
-          .query(
-            `UPDATE collaboration_records
-             SET reason = ?, verification = ?, scope_json = ?, exceptions_json = ?,
-                 evidence_refs_json = ?, source_roots_json = ?, sensitivity = ?, taint = ?,
-                 authority_level = ?, epistemic_status = ?, confidence = ?, uncertainty = ?,
-                 valid_from = COALESCE(?, valid_from), valid_until = COALESCE(?, valid_until),
-                 conflict_group = COALESCE(?, conflict_group), updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            mergedReason,
-            mergedVerification,
-            JSON.stringify(mergedScope),
-            JSON.stringify(mergedExceptions),
-            JSON.stringify(mergedEvidence),
-            JSON.stringify(mergedRoots),
-            mergedSensitivity,
-            mergedTaint,
-            mergedAuthority,
-            mergedEpistemic,
-            mergedConfidence,
-            mergedUncertainty,
-            mergedValidFrom,
-            mergedValidUntil,
-            mergedConflictGroup,
-            now,
-            existing.id,
-          );
-        const insertSource = this.db.query(
-          "INSERT OR IGNORE INTO collaboration_record_sources (record_id, source_ref) VALUES (?, ?)",
+      this.db.transaction(() => {
+        this.stmtUpdateRecord!.run(
+          mergedReason, mergedVerification, JSON.stringify(mergedScope), JSON.stringify(mergedExceptions),
+          JSON.stringify(mergedEvidence), JSON.stringify(mergedRoots), mergedSensitivity, mergedTaint,
+          mergedAuthority, mergedEpistemic, mergedConfidence, mergedUncertainty,
+          mergedValidFrom, mergedValidUntil, mergedConflictGroup, now, existing.id,
         );
-        for (const ref of evidenceRefs) {
-          const canon = canonicalSourceRef(ref);
-          if (canon.length > 0) insertSource.run(existing.id, canon);
-        }
-      });
-      tx();
+        this.indexSources(this.stmtInsertRecordSource!, existing.id, evidenceRefs);
+      })();
 
-      const updatedRow = this.db
-        .query<RecordRow, [string]>("SELECT * FROM collaboration_records WHERE id = ?")
-        .get(existing.id)!;
-      return {
-        record: rowToRecord(updatedRow)!,
-        deduplicated: true,
-        mergedIntoId: existing.id,
-      };
+      const record: CollaborationRecord = Object.freeze({
+        id: existing.id,
+        person_id: existing.person_id,
+        partition_key: existing.partition_key,
+        area: existing.area as CollaborationArea,
+        kind: existing.kind as CollaborationRecordKind,
+        condition: existing.condition,
+        guidance: existing.guidance,
+        reason: mergedReason,
+        verification: mergedVerification,
+        scope: Object.freeze(mergedScope),
+        exceptions: Object.freeze(mergedExceptions),
+        evidence_refs: Object.freeze(mergedEvidence),
+        source_roots: Object.freeze(
+          mergedRoots.length > 0 ? mergedRoots : mergeUniqueStrings([], mergedEvidence.map(deriveSourceRoot)),
+        ),
+        sensitivity: mergedSensitivity,
+        taint: mergedTaint,
+        authority_level: mergedAuthority,
+        epistemic_status: mergedEpistemic,
+        confidence: mergedConfidence,
+        uncertainty: mergedUncertainty,
+        valid_from: mergedValidFrom ?? existing.valid_from,
+        valid_until: mergedValidUntil ?? existing.valid_until,
+        conflict_group: mergedConflictGroup ?? existing.conflict_group,
+        superseded_by: existing.superseded_by,
+        grants_authority: false,
+        created_at: existing.created_at,
+        updated_at: now,
+      });
+      return { record, deduplicated: true, mergedIntoId: existing.id };
     }
 
     const id = input.id?.trim() || generateId("cfr");
     const epistemicStatus = computeEpistemicStatus(authorityLevel, sourceRoots, false);
 
-    const tx = this.db.transaction(() => {
-      this.db
-        .query(
-          `INSERT INTO collaboration_records (
-            id, person_id, partition_key, area, kind, condition, guidance, reason, verification,
-            scope_json, exceptions_json, evidence_refs_json, source_roots_json,
-            sensitivity, taint, authority_level, epistemic_status,
-            confidence, uncertainty, valid_from, valid_until, conflict_group,
-            superseded_by, dedup_key, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
-        )
-        .run(
-          id,
-          personId,
-          partitionKey,
-          input.area,
-          kind,
-          condition,
-          guidance,
-          reason,
-          verification,
-          JSON.stringify(scope),
-          JSON.stringify(exceptions),
-          JSON.stringify(evidenceRefs),
-          JSON.stringify(sourceRoots),
-          input.sensitivity,
-          taint,
-          authorityLevel,
-          epistemicStatus,
-          confidence,
-          uncertainty,
-          validFrom,
-          validUntil,
-          conflictGroup,
-          dedupKey,
-          now,
-          now,
-        );
-      const insertSource = this.db.query(
-        "INSERT OR IGNORE INTO collaboration_record_sources (record_id, source_ref) VALUES (?, ?)",
+    this.db.transaction(() => {
+      this.stmtInsertRecord!.run(
+        id, personId, partitionKey, input.area, kind, condition, guidance, reason, verification,
+        JSON.stringify(scope), JSON.stringify(exceptions), JSON.stringify(evidenceRefs), JSON.stringify(sourceRoots),
+        input.sensitivity, taint, authorityLevel, epistemicStatus,
+        confidence, uncertainty, validFrom, validUntil, conflictGroup,
+        dedupKey, now, now,
       );
-      for (const ref of evidenceRefs) {
-        const canon = canonicalSourceRef(ref);
-        if (canon.length > 0) insertSource.run(id, canon);
-      }
+      this.indexSources(this.stmtInsertRecordSource!, id, evidenceRefs);
       // Advance ingestion-driven progress from connecting -> partial_backfill once records land.
-      this.db
-        .query(
-          `UPDATE collaboration_progress
-           SET stage = 'partial_backfill', updated_at = ?
-           WHERE person_id = ? AND partition_key = ? AND stage = 'connecting'`,
-        )
-        .run(now, personId, partitionKey);
-    });
-    tx();
+      this.stmtAdvanceProgress!.run(now, personId, partitionKey);
+    })();
 
-    const inserted = this.db
-      .query<RecordRow, [string]>("SELECT * FROM collaboration_records WHERE id = ?")
-      .get(id)!;
-    return {
-      record: rowToRecord(inserted)!,
-      deduplicated: false,
-    };
+    const record: CollaborationRecord = Object.freeze({
+      id,
+      person_id: personId,
+      partition_key: partitionKey,
+      area: input.area,
+      kind,
+      condition,
+      guidance,
+      reason,
+      verification,
+      scope: Object.freeze(scope),
+      exceptions: Object.freeze(exceptions),
+      evidence_refs: Object.freeze(evidenceRefs),
+      source_roots: Object.freeze(
+        sourceRoots.length > 0 ? sourceRoots : mergeUniqueStrings([], evidenceRefs.map(deriveSourceRoot)),
+      ),
+      sensitivity: input.sensitivity,
+      taint,
+      authority_level: authorityLevel,
+      epistemic_status: epistemicStatus,
+      confidence,
+      uncertainty,
+      valid_from: validFrom,
+      valid_until: validUntil,
+      conflict_group: conflictGroup,
+      superseded_by: null,
+      grants_authority: false,
+      created_at: now,
+      updated_at: now,
+    });
+    return { record, deduplicated: false };
   }
 
   getFacet(id: string): CollaborationRecord | null {
-    const row = this.db
-      .query<RecordRow, [string]>("SELECT * FROM collaboration_records WHERE id = ?")
-      .get(id);
+    const row = this.stmtGetRecordById.get(id);
     return row === null ? null : rowToRecord(row);
   }
 
   retractFacet(id: string, now: string = new Date().toISOString()): boolean {
-    const res = this.db
-      .query(
-        `UPDATE collaboration_records
-         SET epistemic_status = 'retracted', updated_at = ?
-         WHERE id = ? AND epistemic_status != 'retracted'`,
-      )
-      .run(now, id);
-    return res.changes > 0;
+    this.ensureWriteStatements();
+    return this.stmtRetractRecord!.run(now, id).changes > 0;
   }
 
   updateConnectionProgress(input: UpdateConnectionProgressInput): ConnectionProgressState {
-    const personId = input.person_id.trim();
-    const partitionKey = (input.partition_key ?? "default").trim();
-    if (personId.length === 0) throw new Error("person_id must be non-empty");
-    if (partitionKey.length === 0) throw new Error("partition_key must be non-empty");
-    const ceiling: MemtSensitivity = input.sensitivityCeiling ?? "public";
-    if (!isMemtSensitivity(ceiling)) {
-      throw new Error(`invalid sensitivityCeiling: ${String(ceiling)}`);
-    }
+    const personId = requireNonEmpty(input.person_id, "person_id");
+    const partitionKey = requireNonEmpty(input.partition_key ?? "default", "partition_key");
+    const ceiling = requireSensitivity(input.sensitivityCeiling ?? "public", "sensitivityCeiling");
     const now = input.now ?? new Date().toISOString();
     const cursor = (input.resume_cursor ?? "").trim();
 
-    this.db
-      .query(
-        `INSERT INTO collaboration_progress (person_id, partition_key, stage, historical_complete, resume_cursor, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(person_id, partition_key) DO UPDATE SET
-           stage = excluded.stage,
-           historical_complete = excluded.historical_complete,
-           resume_cursor = excluded.resume_cursor,
-           updated_at = excluded.updated_at`,
-      )
-      .run(personId, partitionKey, input.stage, input.historical_complete ? 1 : 0, cursor, now);
-
+    this.ensureWriteStatements();
+    this.stmtUpsertProgress!.run(
+      personId, partitionKey, input.stage, input.historical_complete ? 1 : 0, cursor, now,
+    );
     return this.getConnectionProgress(personId, partitionKey, ceiling);
+  }
+
+  private buildProgressState(
+    personId: string,
+    partitionKey: string,
+    highInfo: number,
+  ): ConnectionProgressState {
+    const row = this.stmtGetProgress.get(personId, partitionKey);
+    if (row === null) {
+      return {
+        person_id: personId,
+        partition_key: partitionKey,
+        stage: "complete",
+        historical_complete: true,
+        resume_cursor: "",
+        high_info_indexed: highInfo,
+        updated_at: "",
+      };
+    }
+    return {
+      person_id: personId,
+      partition_key: partitionKey,
+      stage: row.stage,
+      historical_complete: row.historical_complete === 1,
+      resume_cursor: row.resume_cursor,
+      high_info_indexed: highInfo,
+      updated_at: row.updated_at,
+    };
   }
 
   getConnectionProgress(
@@ -1286,19 +1348,6 @@ export class CollaborationSliceStore {
     sensitivityCeiling: MemtSensitivity,
     isEvidenceAuthorized?: (evidenceRefs: readonly string[]) => boolean,
   ): ConnectionProgressState {
-    const row = this.db
-      .query<{
-        stage: CollaborationConnectionStage;
-        historical_complete: number;
-        resume_cursor: string;
-        updated_at: string;
-      }, [string, string]>(
-        `SELECT stage, historical_complete, resume_cursor, updated_at
-         FROM collaboration_progress
-         WHERE person_id = ? AND partition_key = ?`,
-      )
-      .get(personId, partitionKey);
-
     const allowedSens = allowedSensitivitiesForCeiling(sensitivityCeiling);
     const placeholders = allowedSens.map(() => "?").join(", ");
     let highInfo = 0;
@@ -1323,62 +1372,30 @@ export class CollaborationSliceStore {
         )
         .all(personId, partitionKey, ...allowedSens);
       for (const recRow of candidateRows) {
-        const refs = parseStringArrayJson(recRow.evidence_refs_json);
-        if (refs.length > 0 && isEvidenceAuthorized(refs)) {
-          highInfo += 1;
-        }
+        const refs = parseNonEmptyStringArrayJson(recRow.evidence_refs_json);
+        if (refs.length > 0 && isEvidenceAuthorized(refs)) highInfo += 1;
       }
     }
-
-    if (row === null) {
-      return {
-        person_id: personId,
-        partition_key: partitionKey,
-        stage: "complete",
-        historical_complete: true,
-        resume_cursor: "",
-        high_info_indexed: highInfo,
-        updated_at: "",
-      };
-    }
-
-    return {
-      person_id: personId,
-      partition_key: partitionKey,
-      stage: row.stage,
-      historical_complete: row.historical_complete === 1,
-      resume_cursor: row.resume_cursor,
-      high_info_indexed: highInfo,
-      updated_at: row.updated_at,
-    };
+    return this.buildProgressState(personId, partitionKey, highInfo);
   }
 
   recordCrossAgentHandoff(input: RecordCrossAgentHandoffInput): RecordCrossAgentHandoffResult {
-    const idempotencyKey = input.idempotency_key.trim();
-    const personId = input.person_id.trim();
-    const partitionKey = (input.partition_key ?? "default").trim();
-    const agentId = input.agent_id.trim();
+    const idempotencyKey = requireNonEmpty(input.idempotency_key, "idempotency_key");
+    const personId = requireNonEmpty(input.person_id, "person_id");
+    const partitionKey = requireNonEmpty(input.partition_key ?? "default", "partition_key");
+    const agentId = requireNonEmpty(input.agent_id, "agent_id");
     const servedSliceHash = input.served_slice_hash.trim();
-    const task = input.task.trim();
-    const workSummary = input.work_summary.trim();
+    const task = requireNonEmpty(input.task, "task");
+    const workSummary = requireNonEmpty(input.work_summary, "work_summary");
 
-    if (idempotencyKey.length === 0) throw new Error("idempotency_key must be non-empty");
-    if (personId.length === 0) throw new Error("person_id must be non-empty");
-    if (partitionKey.length === 0) throw new Error("partition_key must be non-empty");
-    if (agentId.length === 0) throw new Error("agent_id must be non-empty");
     if (!/^[0-9a-f]{64}$/i.test(servedSliceHash)) {
       throw new Error("served_slice_hash must be a valid 64-character hex slice digest");
     }
-    if (task.length === 0) throw new Error("task must be non-empty");
-    if (workSummary.length === 0) throw new Error("work_summary must be non-empty");
     if (!isCollaborationArea(input.area)) throw new Error(`invalid area: ${String(input.area)}`);
     if (!isCollaborationHandoffKind(input.kind)) throw new Error(`invalid handoff kind: ${String(input.kind)}`);
-    if (!isMemtSensitivity(input.sensitivity)) throw new Error(`invalid sensitivity: ${String(input.sensitivity)}`);
+    requireSensitivity(input.sensitivity, "sensitivity");
 
-    const effectiveCeiling: MemtSensitivity = input.sensitivityCeiling ?? input.sensitivity;
-    if (!isMemtSensitivity(effectiveCeiling)) {
-      throw new Error(`invalid sensitivityCeiling: ${String(effectiveCeiling)}`);
-    }
+    const effectiveCeiling = requireSensitivity(input.sensitivityCeiling ?? input.sensitivity, "sensitivityCeiling");
     if (!withinSensitivityCeiling(input.sensitivity, effectiveCeiling)) {
       throw new Error("requested sensitivity exceeds caller ceiling");
     }
@@ -1400,12 +1417,7 @@ export class CollaborationSliceStore {
 
     // B6 idempotency: repeated delivery with the same idempotency key returns the original receipt
     // ONLY when authorized under the caller's live ceiling and identity.
-    const existing = this.db
-      .query<HandoffRow, [string, string, string]>(
-        `SELECT * FROM collaboration_handoffs
-         WHERE person_id = ? AND partition_key = ? AND idempotency_key = ?`,
-      )
-      .get(personId, partitionKey, idempotencyKey);
+    const existing = this.stmtGetHandoffByIdem.get(personId, partitionKey, idempotencyKey);
     if (existing !== null) {
       if (
         !isMemtSensitivity(existing.sensitivity) ||
@@ -1433,10 +1445,7 @@ export class CollaborationSliceStore {
     const handoffId = generateId("chf");
     const correctionText = (input.correction_text ?? "").trim();
     const artifactRef = (input.artifact_ref ?? "").trim();
-    const supersedesId =
-      input.supersedes_record_id !== undefined && input.supersedes_record_id.trim().length > 0
-        ? input.supersedes_record_id.trim()
-        : null;
+    const supersedesId = input.supersedes_record_id?.trim() || null;
 
     // B6: an agent's self-claim is NEVER an independently observed outcome or owner endorsement.
     const outcomeStatus: CollaborationOutcomeStatus =
@@ -1452,32 +1461,23 @@ export class CollaborationSliceStore {
     let ownedCreatedRecordId: string | null = null;
     let authorizedSupersedesId: string | null = null;
 
+    this.ensureWriteStatements();
     // Commit facet creation/supersession and handoff receipt in one atomic transaction.
-    const tx = this.db.transaction(() => {
+    this.db.transaction(() => {
       if (
         (input.kind === "owner_correction" || input.kind === "owner_edit") &&
         correctionText.length > 0
       ) {
-        const rawSuperseded =
-          supersedesId !== null
-            ? this.db
-                .query<RecordRow, [string]>("SELECT * FROM collaboration_records WHERE id = ?")
-                .get(supersedesId)
-            : null;
+        const rawSuperseded = supersedesId !== null ? this.stmtGetRecordById.get(supersedesId) : null;
         // Authorize predecessor BEFORE reading or inheriting any of its fields.
-        const authorizedSuperseded =
-          rawSuperseded !== null &&
-          rawSuperseded.person_id === personId &&
-          rawSuperseded.partition_key === partitionKey &&
-          isMemtSensitivity(rawSuperseded.sensitivity) &&
-          withinSensitivityCeiling(rawSuperseded.sensitivity, effectiveCeiling)
-            ? rawSuperseded
-            : null;
+        const authorizedSuperseded = isRecordAuthorizedFor(rawSuperseded, personId, partitionKey, effectiveCeiling)
+          ? rawSuperseded
+          : null;
         const scope =
           input.scope !== undefined && input.scope.length > 0
             ? input.scope
             : authorizedSuperseded !== null
-              ? parseStringArrayJson(authorizedSuperseded.scope_json)
+              ? parseNonEmptyStringArrayJson(authorizedSuperseded.scope_json)
               : [normalizeTag(task) || "all"];
         const condition =
           input.condition !== undefined && input.condition.trim().length > 0
@@ -1517,61 +1517,41 @@ export class CollaborationSliceStore {
 
         if (authorizedSuperseded !== null && authorizedSuperseded.id !== facetRes.record.id) {
           authorizedSupersedesId = authorizedSuperseded.id;
-          this.db
-            .query(
-              "UPDATE collaboration_records SET superseded_by = ?, updated_at = ? WHERE id = ?",
-            )
-            .run(facetRes.record.id, now, authorizedSuperseded.id);
+          this.stmtSupersedeRecord!.run(facetRes.record.id, now, authorizedSuperseded.id);
         }
       }
 
-      this.db
-        .query(
-          `INSERT INTO collaboration_handoffs (
-            id, idempotency_key, person_id, partition_key, agent_id, served_slice_hash,
-            task, area, kind, outcome_status, work_summary, artifact_ref, correction_text,
-            supersedes_record_id, created_record_id, evidence_refs_json, sensitivity,
-            reverted_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-        )
-        .run(
-          handoffId,
-          idempotencyKey,
-          personId,
-          partitionKey,
-          agentId,
-          servedSliceHash,
-          task,
-          input.area,
-          input.kind,
-          outcomeStatus,
-          workSummary,
-          artifactRef,
-          correctionText,
-          authorizedSupersedesId,
-          ownedCreatedRecordId,
-          JSON.stringify(evidenceRefs),
-          input.sensitivity,
-          now,
-        );
-      const insertSource = this.db.query(
-        "INSERT OR IGNORE INTO collaboration_handoff_sources (handoff_id, source_ref) VALUES (?, ?)",
+      this.stmtInsertHandoff!.run(
+        handoffId, idempotencyKey, personId, partitionKey, agentId, servedSliceHash,
+        task, input.area, input.kind, outcomeStatus, workSummary, artifactRef, correctionText,
+        authorizedSupersedesId, ownedCreatedRecordId, JSON.stringify(evidenceRefs), input.sensitivity, now,
       );
-      for (const ref of evidenceRefs) {
-        const canon = canonicalSourceRef(ref);
-        if (canon.length > 0) insertSource.run(handoffId, canon);
-      }
-    });
-    tx();
+      this.indexSources(this.stmtInsertHandoffSource!, handoffId, evidenceRefs);
+    })();
 
-    const row = this.db
-      .query<HandoffRow, [string]>("SELECT * FROM collaboration_handoffs WHERE id = ?")
-      .get(handoffId)!;
-    return {
-      handoff: rowToHandoff(row)!,
-      idempotentReplay: false,
-      createdRecord,
-    };
+    const handoff: CollaborationHandoffRecord = Object.freeze({
+      id: handoffId,
+      idempotency_key: idempotencyKey,
+      person_id: personId,
+      partition_key: partitionKey,
+      agent_id: agentId,
+      served_slice_hash: servedSliceHash,
+      task,
+      area: input.area,
+      kind: input.kind,
+      outcome_status: outcomeStatus,
+      endorsed_by_owner: input.kind === "owner_correction" || input.kind === "owner_edit",
+      work_summary: workSummary,
+      artifact_ref: artifactRef,
+      correction_text: correctionText,
+      supersedes_record_id: authorizedSupersedesId,
+      created_record_id: ownedCreatedRecordId,
+      evidence_refs: Object.freeze(evidenceRefs),
+      sensitivity: input.sensitivity,
+      reverted_at: null,
+      created_at: now,
+    });
+    return { handoff, idempotentReplay: false, createdRecord };
   }
 
   /**
@@ -1584,9 +1564,7 @@ export class CollaborationSliceStore {
     now: string = new Date().toISOString(),
     allowedSubjects?: readonly string[] | null,
   ): UndoHandoffResult {
-    const row = this.db
-      .query<HandoffRow, [string]>("SELECT * FROM collaboration_handoffs WHERE id = ?")
-      .get(handoffId);
+    const row = this.stmtGetHandoffById.get(handoffId);
     if (
       row === null ||
       !isMemtSensitivity(row.sensitivity) ||
@@ -1605,58 +1583,30 @@ export class CollaborationSliceStore {
 
     let retractedId: string | null = null;
     let restoredId: string | null = null;
+    this.ensureWriteStatements();
 
-    const tx = this.db.transaction(() => {
-      this.db
-        .query("UPDATE collaboration_handoffs SET reverted_at = ? WHERE id = ?")
-        .run(now, handoffId);
+    this.db.transaction(() => {
+      this.stmtRevertHandoff!.run(now, handoffId);
 
       if (row.created_record_id !== null) {
-        const createdRec = this.db
-          .query<RecordRow, [string]>("SELECT * FROM collaboration_records WHERE id = ?")
-          .get(row.created_record_id);
-        if (
-          createdRec !== null &&
-          createdRec.person_id === row.person_id &&
-          createdRec.partition_key === row.partition_key &&
-          isMemtSensitivity(createdRec.sensitivity) &&
-          withinSensitivityCeiling(createdRec.sensitivity, sensitivityCeiling)
-        ) {
-          const res = this.db
-            .query(
-              `UPDATE collaboration_records
-               SET epistemic_status = 'retracted', updated_at = ?
-               WHERE id = ? AND epistemic_status != 'retracted'`,
-            )
-            .run(now, row.created_record_id);
-          if (res.changes > 0) retractedId = row.created_record_id;
+        const createdRec = this.stmtGetRecordById.get(row.created_record_id);
+        if (isRecordAuthorizedFor(createdRec, row.person_id, row.partition_key, sensitivityCeiling)) {
+          if (this.stmtRetractRecord!.run(now, row.created_record_id).changes > 0) {
+            retractedId = row.created_record_id;
+          }
         }
       }
 
       // Restore superseded record ONLY if it still exists and is authorized under the caller's grant.
       if (row.supersedes_record_id !== null && row.created_record_id !== null) {
-        const supersededRec = this.db
-          .query<RecordRow, [string]>("SELECT * FROM collaboration_records WHERE id = ?")
-          .get(row.supersedes_record_id);
-        if (
-          supersededRec !== null &&
-          supersededRec.person_id === row.person_id &&
-          supersededRec.partition_key === row.partition_key &&
-          isMemtSensitivity(supersededRec.sensitivity) &&
-          withinSensitivityCeiling(supersededRec.sensitivity, sensitivityCeiling)
-        ) {
-          const res = this.db
-            .query(
-              `UPDATE collaboration_records
-               SET superseded_by = NULL, updated_at = ?
-               WHERE id = ? AND superseded_by = ? AND epistemic_status != 'retracted'`,
-            )
-            .run(now, row.supersedes_record_id, row.created_record_id);
-          if (res.changes > 0) restoredId = row.supersedes_record_id;
+        const supersededRec = this.stmtGetRecordById.get(row.supersedes_record_id);
+        if (isRecordAuthorizedFor(supersededRec, row.person_id, row.partition_key, sensitivityCeiling)) {
+          if (this.stmtRestoreRecord!.run(now, row.supersedes_record_id, row.created_record_id).changes > 0) {
+            restoredId = row.supersedes_record_id;
+          }
         }
       }
-    });
-    tx();
+    })();
 
     return {
       undone: true,
@@ -1732,9 +1682,10 @@ export class CollaborationSliceStore {
   }
 
   compileSlice(input: CompileCollaborationSliceInput): CollaborationSlice {
-    const personId = input.person_id.trim();
-    const partitionKey = (input.partition_key ?? "default").trim();
-    const task = input.task.trim();
+    const personId = requireNonEmpty(input.person_id, "person_id");
+    const partitionKey = requireNonEmpty(input.partition_key ?? "default", "partition_key");
+    const task = requireNonEmpty(input.task, "task");
+    requireSensitivity(input.sensitivityCeiling, "sensitivityCeiling");
     const taskKind =
       input.task_kind !== undefined && input.task_kind.trim().length > 0
         ? normalizeTag(input.task_kind)
@@ -1743,13 +1694,6 @@ export class CollaborationSliceStore {
     const maxRules = Math.max(1, Math.min(24, input.maxRules ?? 8));
     const maxExamples = Math.max(1, Math.min(12, input.maxExamplesPerPolarity ?? 4));
     const maxRubric = Math.max(1, Math.min(24, input.maxRubricItems ?? 8));
-
-    if (personId.length === 0) throw new Error("person_id must be non-empty");
-    if (partitionKey.length === 0) throw new Error("partition_key must be non-empty");
-    if (task.length === 0) throw new Error("task must be non-empty");
-    if (!isMemtSensitivity(input.sensitivityCeiling)) {
-      throw new Error(`invalid sensitivityCeiling: ${String(input.sensitivityCeiling)}`);
-    }
 
     const asOfMs =
       input.asOf !== undefined && isValidRfc3339(input.asOf)
@@ -1765,13 +1709,40 @@ export class CollaborationSliceStore {
     const allowedSens = allowedSensitivitiesForCeiling(input.sensitivityCeiling);
     const sensPlaceholders = allowedSens.map(() => "?").join(", ");
 
+    // Single scan of collaboration_records serves both permittedRecords and high_info_indexed!
+    const permittedRows = subjectAllowed
+      ? this.db
+          .query<RecordRow, SQLQueryBindings[]>(
+            `SELECT * FROM collaboration_records
+             WHERE person_id = ? AND partition_key = ?
+               AND sensitivity IN (${sensPlaceholders})
+               AND epistemic_status != 'retracted'
+               AND superseded_by IS NULL
+             ORDER BY updated_at DESC, id ASC`,
+          )
+          .all(personId, partitionKey, ...allowedSens)
+      : [];
+
+    let highInfoIndexed = 0;
+    const permittedRecords: CollaborationRecord[] = [];
+    for (const row of permittedRows) {
+      const rec = rowToRecord(row);
+      const isHighInfo =
+        row.epistemic_status === "owner_instruction" || row.epistemic_status === "corroborated";
+      let evidenceAuthorized = true;
+      if (input.isEvidenceAuthorized !== undefined) {
+        const refs = rec !== null ? rec.evidence_refs : parseNonEmptyStringArrayJson(row.evidence_refs_json);
+        evidenceAuthorized = refs.length > 0 && input.isEvidenceAuthorized(refs);
+      }
+      if (isHighInfo && evidenceAuthorized) highInfoIndexed += 1;
+      if (rec === null || !evidenceAuthorized) continue;
+      if (!withinSensitivityCeiling(rec.sensitivity, input.sensitivityCeiling)) continue;
+      if (!isTemporallyApplicable(rec.valid_from, rec.valid_until, asOfMs)) continue;
+      permittedRecords.push(rec);
+    }
+
     const storedProgress = subjectAllowed
-      ? this.getConnectionProgress(
-          personId,
-          partitionKey,
-          input.sensitivityCeiling,
-          input.isEvidenceAuthorized,
-        )
+      ? this.buildProgressState(personId, partitionKey, highInfoIndexed)
       : {
           person_id: personId,
           partition_key: partitionKey,
@@ -1792,31 +1763,6 @@ export class CollaborationSliceStore {
             resume_cursor: input.ingestionProgress.resume_cursor ?? storedProgress.resume_cursor,
           }
         : storedProgress;
-
-    const permittedRows = subjectAllowed
-      ? this.db
-          .query<RecordRow, SQLQueryBindings[]>(
-            `SELECT * FROM collaboration_records
-             WHERE person_id = ? AND partition_key = ?
-               AND sensitivity IN (${sensPlaceholders})
-               AND epistemic_status != 'retracted'
-               AND superseded_by IS NULL
-             ORDER BY updated_at DESC, id ASC`,
-          )
-          .all(personId, partitionKey, ...allowedSens)
-      : [];
-
-    const permittedRecords: CollaborationRecord[] = [];
-    for (const row of permittedRows) {
-      const rec = rowToRecord(row);
-      if (rec === null) continue;
-      if (!withinSensitivityCeiling(rec.sensitivity, input.sensitivityCeiling)) continue;
-      if (!isTemporallyApplicable(rec.valid_from, rec.valid_until, asOfMs)) continue;
-      if (input.isEvidenceAuthorized !== undefined && !input.isEvidenceAuthorized(rec.evidence_refs)) {
-        continue;
-      }
-      permittedRecords.push(rec);
-    }
 
     // B1: Build explicit coverage across all 6 collaboration areas using ONLY permitted records.
     const areaRecords = new Map<CollaborationArea, CollaborationRecord[]>();
@@ -1994,36 +1940,21 @@ export class CollaborationSliceStore {
             }),
           );
         }
-      } else if (rec.kind === "example_positive") {
-        if (candidatePositive.length < maxExamples) {
-          candidatePositive.push(
+      } else if (rec.kind === "example_positive" || rec.kind === "example_negative") {
+        const isPos = rec.kind === "example_positive";
+        const bucket = isPos ? candidatePositive : candidateNegative;
+        if (bucket.length < maxExamples) {
+          bucket.push(
             Object.freeze({
               id: rec.id,
-              polarity: "positive",
+              polarity: isPos ? "positive" : "negative",
               area: rec.area,
               condition: rec.condition,
               example: rec.guidance,
-              reason: rec.reason.length > 0 ? rec.reason : "Accepted example grounded in evidence",
-              scope: rec.scope,
-              evidence_refs: rec.evidence_refs,
-              epistemic_status: rec.epistemic_status,
-              authority_level: rec.authority_level,
-              uncertainty: rec.uncertainty,
-              taint: rec.taint,
-              grants_authority: false,
-            }),
-          );
-        }
-      } else if (rec.kind === "example_negative") {
-        if (candidateNegative.length < maxExamples) {
-          candidateNegative.push(
-            Object.freeze({
-              id: rec.id,
-              polarity: "negative",
-              area: rec.area,
-              condition: rec.condition,
-              example: rec.guidance,
-              reason: rec.reason.length > 0 ? rec.reason : "Rejected example grounded in evidence",
+              reason:
+                rec.reason.length > 0
+                  ? rec.reason
+                  : `${isPos ? "Accepted" : "Rejected"} example grounded in evidence`,
               scope: rec.scope,
               evidence_refs: rec.evidence_refs,
               epistemic_status: rec.epistemic_status,
@@ -2195,40 +2126,33 @@ export class CollaborationSliceStore {
     });
 
     const PLACEHOLDER_HASH = "0".repeat(64);
-    const measureCandidate = (
-      exs: readonly TriggeredExceptionItem[],
-      rules: readonly CompiledBriefRule[],
-      confs: readonly CollaborationConflictItem[],
-      pos: readonly GroundedExampleItem[],
-      neg: readonly GroundedExampleItem[],
-      rubric: readonly RubricCriterionItem[],
-      handoffs: readonly CollaborationSlice["recent_handoffs"][number][],
-      compactSummary = false,
-    ): number =>
-      estimateTokens(
+    const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
+    const emptyShapeBytes = (compact: boolean): number =>
+      jsonBytes(
         buildResponseShape({
           refreshStatus: "refreshed",
           sliceHash: PLACEHOLDER_HASH,
           estimatedTokens: budgetTokens,
           truncated: false,
-          summary: buildSummary(rules, exs, compactSummary),
-          exs,
-          rules,
-          confs,
-          pos,
-          neg,
-          rubric,
-          handoffs,
+          summary: buildSummary([], [], compact),
+          exs: [],
+          rules: [],
+          confs: [],
+          pos: [],
+          neg: [],
+          rubric: [],
+          handoffs: [],
         }),
       );
 
     let compactSummary = false;
-    let minimalTokens = measureCandidate([], [], [], [], [], [], [], false);
-    if (minimalTokens > budgetTokens) {
-      const compactMinimal = measureCandidate([], [], [], [], [], [], [], true);
+    let currentBytes = emptyShapeBytes(false);
+    if (Math.max(1, Math.ceil(currentBytes / 4)) > budgetTokens) {
+      const compactBytes = emptyShapeBytes(true);
+      const compactMinimal = Math.max(1, Math.ceil(compactBytes / 4));
       if (compactMinimal <= budgetTokens) {
         compactSummary = true;
-        minimalTokens = compactMinimal;
+        currentBytes = compactBytes;
       } else {
         throw new Error(
           `budget_tokens (${budgetTokens}) is below the minimum required for the mandatory slice envelope (${compactMinimal})`,
@@ -2236,29 +2160,36 @@ export class CollaborationSliceStore {
       }
     }
 
+    let currentSummaryBytes = jsonBytes(buildSummary([], [], compactSummary));
     let truncated = compactSummary;
-    const packCandidates = <T>(candidates: readonly T[], target: T[]): void => {
+    const packCandidates = <T>(candidates: readonly T[], target: T[], summaryCap = 0): void => {
       for (const item of candidates) {
-        target.push(item);
-        const tokens = measureCandidate(
-          packedExceptions,
-          activeRules,
-          packedConflicts,
-          positiveExamples,
-          negativeExamples,
-          rubricItems,
-          recentHandoffs,
-          compactSummary,
-        );
-        if (tokens > budgetTokens) {
-          target.pop();
-          truncated = true;
+        const itemBytes = jsonBytes(item) + (target.length > 0 ? 1 : 0);
+        if (summaryCap > 0 && target.length < summaryCap) {
+          target.push(item);
+          const nextSummaryBytes = jsonBytes(buildSummary(activeRules, packedExceptions, compactSummary));
+          const nextBytes = currentBytes + itemBytes + (nextSummaryBytes - currentSummaryBytes);
+          if (Math.max(1, Math.ceil(nextBytes / 4)) > budgetTokens) {
+            target.pop();
+            truncated = true;
+          } else {
+            currentBytes = nextBytes;
+            currentSummaryBytes = nextSummaryBytes;
+          }
+        } else {
+          const nextBytes = currentBytes + itemBytes;
+          if (Math.max(1, Math.ceil(nextBytes / 4)) > budgetTokens) {
+            truncated = true;
+          } else {
+            target.push(item);
+            currentBytes = nextBytes;
+          }
         }
       }
     };
 
-    packCandidates(candidateExceptions, packedExceptions);
-    packCandidates(candidateRules, activeRules);
+    packCandidates(candidateExceptions, packedExceptions, compactSummary ? 1 : 2);
+    packCandidates(candidateRules, activeRules, compactSummary ? 1 : 4);
     packCandidates(candidateRubric, rubricItems);
     packCandidates(candidateConflicts, packedConflicts);
     packCandidates(candidatePositive, positiveExamples);
@@ -2268,47 +2199,38 @@ export class CollaborationSliceStore {
     const summary = buildSummary(activeRules, packedExceptions, compactSummary);
 
     // Deterministic canonical slice hash from ONLY authorized content (strict noninterference!)
-    const hashPayload = {
-      schema: COLLABORATION_SLICE_SCHEMA,
-      person_id: personId,
-      partition_key: partitionKey,
-      task,
-      task_kind: taskKind,
-      sensitivity_ceiling: input.sensitivityCeiling,
-      progress: progressPayload,
-      areas: frozenAreas,
-      brief: {
-        summary,
-        active_rules: activeRules,
-        triggered_exceptions: packedExceptions,
-        conflicts: packedConflicts,
-        insufficient_areas: insufficientAreas,
-      },
-      examples: {
-        positive: positiveExamples,
-        negative: negativeExamples,
-      },
-      rubric: rubricItems,
-      recent_handoffs: recentHandoffs,
-    };
-    const sliceHash = sha256Hex(JSON.stringify(hashPayload));
+    const sliceHash = sha256Hex(
+      JSON.stringify({
+        schema: COLLABORATION_SLICE_SCHEMA,
+        person_id: personId,
+        partition_key: partitionKey,
+        task,
+        task_kind: taskKind,
+        sensitivity_ceiling: input.sensitivityCeiling,
+        progress: progressPayload,
+        areas: frozenAreas,
+        brief: {
+          summary,
+          active_rules: activeRules,
+          triggered_exceptions: packedExceptions,
+          conflicts: packedConflicts,
+          insufficient_areas: insufficientAreas,
+        },
+        examples: { positive: positiveExamples, negative: negativeExamples },
+        rubric: rubricItems,
+        recent_handoffs: recentHandoffs,
+      }),
+    );
 
-    const priorHash =
-      input.priorSliceHash !== undefined && input.priorSliceHash.trim().length > 0
-        ? input.priorSliceHash.trim()
-        : null;
+    const priorHash = input.priorSliceHash?.trim() || null;
     const refreshStatus: "current" | "refreshed" | "unchanged" =
-      priorHash === null
-        ? "current"
-        : priorHash === sliceHash
-          ? "unchanged"
-          : "refreshed";
+      priorHash === null ? "current" : priorHash === sliceHash ? "unchanged" : "refreshed";
 
-    let finalEstimatedTokens = estimateTokens(
+    const finalShapeForTokens = (est: number) =>
       buildResponseShape({
         refreshStatus,
         sliceHash,
-        estimatedTokens: budgetTokens,
+        estimatedTokens: est,
         truncated,
         summary,
         exs: packedExceptions,
@@ -2318,26 +2240,9 @@ export class CollaborationSliceStore {
         neg: negativeExamples,
         rubric: rubricItems,
         handoffs: recentHandoffs,
-      }),
-    );
-    // Converge exact serialized token count of the complete response (at most 1 digit shift).
-    const converged = estimateTokens(
-      buildResponseShape({
-        refreshStatus,
-        sliceHash,
-        estimatedTokens: finalEstimatedTokens,
-        truncated,
-        summary,
-        exs: packedExceptions,
-        rules: activeRules,
-        confs: packedConflicts,
-        pos: positiveExamples,
-        neg: negativeExamples,
-        rubric: rubricItems,
-        handoffs: recentHandoffs,
-      }),
-    );
-    finalEstimatedTokens = converged;
+      });
+    const firstEstimate = estimateTokens(finalShapeForTokens(budgetTokens));
+    const finalEstimatedTokens = estimateTokens(finalShapeForTokens(firstEstimate));
 
     return Object.freeze({
       schema: COLLABORATION_SLICE_SCHEMA,

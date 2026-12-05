@@ -115,16 +115,17 @@ export function exportOssieModel(
     allowedSubjects: opts.allowedSubjects,
   };
 
-  const terms = store
-    .listTerms(scope)
-    .sort((a, b) => a.normalizedKey.localeCompare(b.normalizedKey));
+  const snapshot = store.listScopedSnapshot(scope);
+  const terms = [...snapshot.terms].sort((a, b) =>
+    a.normalizedKey.localeCompare(b.normalizedKey),
+  );
   const termIds = new Set(terms.map((t) => t.termId));
-  const relations = store
-    .listRelations(scope)
-    .sort((a, b) => a.relationId.localeCompare(b.relationId));
-  const metrics = store
-    .listMetrics(scope)
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const relations = [...snapshot.relations].sort((a, b) =>
+    a.relationId.localeCompare(b.relationId),
+  );
+  const metrics = [...snapshot.metrics].sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
   const families = store
     .listTermFamilies()
     .map((fam) => {
@@ -346,220 +347,6 @@ export function exportOssieYaml(
   return `${lines.join("\n")}\n`;
 }
 
-interface ParsedLine {
-  readonly indent: number;
-  readonly content: string;
-  readonly lineNo: number;
-}
-
-function parseYamlScalar(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (trimmed === "null" || trimmed === "~" || trimmed === "") return null;
-  if (trimmed === "true") return true;
-  if (trimmed === "false") return false;
-  if (trimmed === "[]") return [];
-  if (trimmed === "{}") return {};
-  if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
-    return JSON.parse(trimmed);
-  }
-  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
-    return trimmed.slice(1, -1).replace(/''/g, "'");
-  }
-  if (/^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(trimmed)) {
-    const num = Number(trimmed);
-    if (Number.isFinite(num)) return num;
-  }
-  return trimmed;
-}
-
-function splitKeyValue(content: string): { key: string; valueRaw: string } | null {
-  let inDouble = false;
-  let inSingle = false;
-  for (let i = 0; i < content.length; i += 1) {
-    const ch = content[i];
-    if (ch === "\\" && inDouble) {
-      i += 1;
-      continue;
-    }
-    if (ch === "\"" && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (!inDouble && !inSingle && ch === ":") {
-      const next = content[i + 1];
-      if (next === undefined || next === " " || next === "\t") {
-        const rawKey = content.slice(0, i).trim();
-        const key =
-          rawKey.startsWith("\"") && rawKey.endsWith("\"")
-            ? String(JSON.parse(rawKey))
-            : rawKey.startsWith("'") && rawKey.endsWith("'")
-              ? rawKey.slice(1, -1).replace(/''/g, "'")
-              : rawKey;
-        const valueRaw = content.slice(i + 1).trim();
-        return { key, valueRaw };
-      }
-    }
-  }
-  return null;
-}
-
-function preprocessYamlLines(yaml: string): ParsedLine[] {
-  const rawLines = yaml.replace(/\r\n/g, "\n").split("\n");
-  const lines: ParsedLine[] = [];
-  for (let i = 0; i < rawLines.length; i += 1) {
-    const line = rawLines[i] ?? "";
-    const trimmed = line.trim();
-    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
-    let indent = 0;
-    while (indent < line.length && line[indent] === " ") {
-      indent += 1;
-    }
-    lines.push({ indent, content: trimmed, lineNo: i + 1 });
-  }
-  return lines;
-}
-
-function parseYamlBlock(
-  lines: readonly ParsedLine[],
-  startIdx: number,
-  expectedIndent: number,
-): { value: unknown; nextIdx: number } {
-  const first = lines[startIdx];
-  if (first === undefined) {
-    return { value: {}, nextIdx: startIdx };
-  }
-  if (first.content === "-" || first.content.startsWith("- ")) {
-    return parseYamlSequence(lines, startIdx, expectedIndent);
-  }
-  return parseYamlMapping(lines, startIdx, expectedIndent);
-}
-
-function parseYamlSequence(
-  lines: readonly ParsedLine[],
-  startIdx: number,
-  seqIndent: number,
-): { value: unknown[]; nextIdx: number } {
-  const items: unknown[] = [];
-  let idx = startIdx;
-
-  while (idx < lines.length) {
-    const line = lines[idx];
-    if (line === undefined || line.indent < seqIndent) break;
-    if (line.indent > seqIndent) {
-      throw new Error(`Unexpected indentation at YAML line ${line.lineNo}`);
-    }
-    if (line.content !== "-" && !line.content.startsWith("- ")) break;
-
-    const rest = line.content === "-" ? "" : line.content.slice(2).trim();
-    idx += 1;
-
-    if (rest.length === 0) {
-      const next = lines[idx];
-      if (next !== undefined && next.indent > seqIndent) {
-        const nested = parseYamlBlock(lines, idx, next.indent);
-        items.push(nested.value);
-        idx = nested.nextIdx;
-      } else {
-        items.push(null);
-      }
-      continue;
-    }
-
-    const kv = splitKeyValue(rest);
-    if (kv !== null) {
-      const obj: Record<string, unknown> = {};
-      const itemIndent = seqIndent + 2;
-      if (kv.valueRaw.length > 0) {
-        obj[kv.key] = parseYamlScalar(kv.valueRaw);
-      } else {
-        const next = lines[idx];
-        if (next !== undefined && next.indent > itemIndent) {
-          const nested = parseYamlBlock(lines, idx, next.indent);
-          obj[kv.key] = nested.value;
-          idx = nested.nextIdx;
-        } else {
-          obj[kv.key] = null;
-        }
-      }
-
-      // Consume remaining sibling keys at itemIndent
-      while (idx < lines.length) {
-        const next = lines[idx];
-        if (next === undefined || next.indent < itemIndent) break;
-        if (next.indent !== itemIndent) {
-          throw new Error(`Unexpected indentation at YAML line ${next.lineNo}`);
-        }
-        const nextKv = splitKeyValue(next.content);
-        if (nextKv === null) {
-          throw new Error(`Expected mapping entry at YAML line ${next.lineNo}`);
-        }
-        idx += 1;
-        if (nextKv.valueRaw.length > 0) {
-          obj[nextKv.key] = parseYamlScalar(nextKv.valueRaw);
-        } else {
-          const child = lines[idx];
-          if (child !== undefined && child.indent > itemIndent) {
-            const nested = parseYamlBlock(lines, idx, child.indent);
-            obj[nextKv.key] = nested.value;
-            idx = nested.nextIdx;
-          } else {
-            obj[nextKv.key] = null;
-          }
-        }
-      }
-      items.push(obj);
-      continue;
-    }
-
-    items.push(parseYamlScalar(rest));
-  }
-
-  return { value: items, nextIdx: idx };
-}
-
-function parseYamlMapping(
-  lines: readonly ParsedLine[],
-  startIdx: number,
-  mapIndent: number,
-): { value: Record<string, unknown>; nextIdx: number } {
-  const obj: Record<string, unknown> = {};
-  let idx = startIdx;
-
-  while (idx < lines.length) {
-    const line = lines[idx];
-    if (line === undefined || line.indent < mapIndent) break;
-    if (line.indent > mapIndent) {
-      throw new Error(`Unexpected indentation at YAML line ${line.lineNo}`);
-    }
-    if (line.content === "-" || line.content.startsWith("- ")) break;
-
-    const kv = splitKeyValue(line.content);
-    if (kv === null) {
-      throw new Error(`Expected key: value at YAML line ${line.lineNo}`);
-    }
-    idx += 1;
-
-    if (kv.valueRaw.length > 0) {
-      obj[kv.key] = parseYamlScalar(kv.valueRaw);
-    } else {
-      const next = lines[idx];
-      if (next !== undefined && next.indent > mapIndent) {
-        const nested = parseYamlBlock(lines, idx, next.indent);
-        obj[kv.key] = nested.value;
-        idx = nested.nextIdx;
-      } else {
-        obj[kv.key] = null;
-      }
-    }
-  }
-
-  return { value: obj, nextIdx: idx };
-}
-
 function validateOssieDocument(raw: unknown): OssieModelDocument {
   if (!isPlainRecord(raw)) {
     throw new Error("Invalid Ossie document: expected top-level mapping");
@@ -704,13 +491,16 @@ export function parseOssieYaml(yaml: string): OssieModelDocument {
   if (trimmed.startsWith("{")) {
     return validateOssieDocument(JSON.parse(trimmed));
   }
-  const lines = preprocessYamlLines(trimmed);
-  if (lines.length === 0) {
+  const hasContent = trimmed
+    .split(/\r?\n/)
+    .some((line) => {
+      const clean = line.trim();
+      return clean.length > 0 && !clean.startsWith("#");
+    });
+  if (!hasContent) {
     throw new Error("Empty Ossie YAML input");
   }
-  const firstIndent = lines[0]?.indent ?? 0;
-  const { value } = parseYamlBlock(lines, 0, firstIndent);
-  return validateOssieDocument(value);
+  return validateOssieDocument(Bun.YAML.parse(trimmed));
 }
 
 export function importOssieModel(

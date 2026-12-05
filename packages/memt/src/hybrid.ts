@@ -717,6 +717,18 @@ export class MemtEngine {
     });
   }
 
+  private collectHitCitations(hits: readonly ExperienceSearchHit[]): readonly string[] {
+    return Object.freeze([
+      ...new Set(
+        hits.flatMap((h) =>
+          h.experience.citations.length > 0
+            ? h.experience.citations
+            : [`experience:${h.experience.id}`],
+        ),
+      ),
+    ]);
+  }
+
   private distillLocalSynthesis(
     query: string,
     hits: readonly ExperienceSearchHit[],
@@ -734,20 +746,11 @@ export class MemtEngine {
       const e = h.experience;
       return `${i + 1}. [${e.domain}/${e.scope_key}] (${e.outcome}, conf=${e.confidence.toFixed(2)}) When: ${e.condition} -> Do: ${e.recommendation}`;
     });
-    const citations = [
-      ...new Set(
-        top.flatMap((h) =>
-          h.experience.citations.length > 0
-            ? h.experience.citations
-            : [`experience:${h.experience.id}`],
-        ),
-      ),
-    ];
 
     return {
       source: "local-experience-distill",
       text: `Procedural guidance for "${query}":\n${lines.join("\n")}`,
-      citations: Object.freeze(citations),
+      citations: this.collectHitCitations(top),
       trustTag: "verified_procedure_summary",
     };
   }
@@ -865,16 +868,6 @@ export class MemtEngine {
       { maxNewTokens: maxTokens },
     );
 
-    const citations = [
-      ...new Set(
-        expHits.flatMap((h) =>
-          h.experience.citations.length > 0
-            ? h.experience.citations
-            : [`experience:${h.experience.id}`],
-        ),
-      ),
-    ];
-
     return {
       source: "memt-native-gpu",
       text: res.text,
@@ -882,7 +875,7 @@ export class MemtEngine {
       ...(loadedSnapshotName !== undefined
         ? { snapshotName: loadedSnapshotName }
         : {}),
-      citations: Object.freeze(citations),
+      citations: this.collectHitCitations(expHits),
       trustTag: "latent_synthesis_unverified",
     };
   }

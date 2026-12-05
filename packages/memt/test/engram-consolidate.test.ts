@@ -771,4 +771,44 @@ describe("engine surface", () => {
       await engine.close();
     }
   });
+
+  test("hot-path experience and collaboration queries use covering SQLite indexes", () => {
+    const db = openMemtRegistryDb(":memory:");
+    try {
+      const planOf = (sql: string, ...params: string[]): string =>
+        db
+          .query<{ detail: string }, string[]>(`EXPLAIN QUERY PLAN ${sql}`)
+          .all(...params)
+          .map((r) => r.detail)
+          .join(" | ");
+
+      const domainScopePlan = planOf(
+        "SELECT id FROM experiences WHERE domain = ? AND scope_key = ? ORDER BY updated_at DESC LIMIT 10",
+        "general",
+        "scope:a",
+      );
+      expect(domainScopePlan).toContain("idx_experiences_domain_scope_updated");
+      expect(domainScopePlan).not.toContain("TEMP B-TREE");
+
+      const scopePlan = planOf(
+        "SELECT id FROM experiences WHERE scope_key = ?",
+        "scope:a",
+      );
+      expect(scopePlan).toContain("idx_experiences_scope_key");
+
+      const updatedPlan = planOf(
+        "SELECT id FROM experiences ORDER BY updated_at DESC LIMIT 10",
+      );
+      expect(updatedPlan).toContain("idx_experiences_updated");
+      expect(updatedPlan).not.toContain("TEMP B-TREE");
+
+      const supersededPlan = planOf(
+        "SELECT id FROM collaboration_records WHERE superseded_by = ?",
+        "cf_1",
+      );
+      expect(supersededPlan).toContain("idx_collab_records_superseded_by");
+    } finally {
+      db.close();
+    }
+  });
 });

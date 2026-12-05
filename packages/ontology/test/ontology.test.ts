@@ -1012,9 +1012,82 @@ describe("Ossie YAML/JSON interchange (deterministic export + lossless round-tri
       const jsonStr = exportOssieJson(targetStore, { exportedAt: fixedTime });
       const parsedFromJson = parseOssieYaml(jsonStr);
       expect(parsedFromJson.concepts.length).toBe(2);
+
+      // Empty and comment-only inputs fail cleanly
+      expect(() => parseOssieYaml("")).toThrow("Empty Ossie YAML input");
+      expect(() => parseOssieYaml("# comment only\n  # line 2\n")).toThrow(
+        "Empty Ossie YAML input",
+      );
     } finally {
       sourceStore.close();
       targetStore.close();
+    }
+  });
+
+  test("hot-path index, single-pass scoped snapshot, and high-degree attribute merge stay accurate", () => {
+    const store = OntologyStore.openInMemory();
+    const vaultDb = new Database(":memory:");
+    try {
+      // 1. Certification lookup by target_id uses the composite index (no table scan).
+      const certPlan = store.db
+        .query<{ detail: string }, [string]>(
+          "EXPLAIN QUERY PLAN SELECT * FROM ontology_certifications WHERE target_id = ? ORDER BY created_at DESC LIMIT 10",
+        )
+        .all("term:apollo")
+        .map((r) => r.detail)
+        .join(" | ");
+      expect(certPlan).toContain("idx_ontology_certifications_target_id");
+      expect(certPlan).not.toContain("TEMP B-TREE");
+
+      // 2. Compiler merges 120 repeated claim attributes deterministically and skips subject-less events.
+      vaultDb.exec(`
+        CREATE TABLE claims (claim_id TEXT, subject TEXT, predicate TEXT, object TEXT, status TEXT, sensitivity TEXT);
+        CREATE TABLE events (event_id TEXT, connector_id TEXT, subjects TEXT, text TEXT, sensitivity TEXT, deleted INTEGER);
+      `);
+      const insClaim = vaultDb.query(
+        "INSERT INTO claims VALUES (?, ?, ?, ?, 'live', 'public')",
+      );
+      for (let i = 0; i < 120; i += 1) {
+        insClaim.run(
+          `c_${i}`,
+          "project:apollo",
+          i % 2 === 0 ? "owner" : "milestone",
+          `val_${String(i % 7).padStart(2, "0")}`,
+        );
+      }
+      vaultDb.exec(`
+        INSERT INTO events VALUES ('ev_empty', 'mail', '[]', 'huge ignored body', 'public', 0);
+        INSERT INTO events VALUES ('ev_subj', 'mail', '["person:ada"]', 'body', 'public', 0);
+      `);
+
+      compileOntologyFromVault(vaultDb, store);
+      const apollo = store.getTerm("project:apollo");
+      expect(apollo).not.toBeNull();
+      expect(apollo?.evidenceCount).toBe(120);
+      expect(apollo?.attributes.map((a) => a.name)).toEqual(["milestone", "owner"]);
+      expect(apollo?.attributes.find((a) => a.name === "owner")?.values).toEqual([
+        "val_00",
+        "val_01",
+        "val_02",
+        "val_03",
+        "val_04",
+        "val_05",
+        "val_06",
+      ]);
+      expect(store.getTerm("person:ada")).not.toBeNull();
+
+      // 3. listScopedSnapshot matches individual listTerms/listRelations/listMetrics.
+      const scope = {
+        sensitivityCeiling: "public" as const,
+        allowedSubjects: ["project:apollo"],
+      };
+      const snap = store.listScopedSnapshot(scope);
+      expect(snap.terms).toEqual(store.listTerms(scope));
+      expect(snap.relations).toEqual(store.listRelations(scope));
+      expect(snap.metrics).toEqual(store.listMetrics(scope));
+    } finally {
+      vaultDb.close();
+      store.close();
     }
   });
 });

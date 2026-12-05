@@ -6,6 +6,7 @@ import {
   isPlainObject,
   normalizeSourceRefVariants,
   openMemtRegistryDb,
+  parseStringArrayJson,
   withinSensitivityCeiling,
 } from "./db";
 import type { MemtSensitivity } from "./db";
@@ -284,18 +285,14 @@ function validateParsedHeaderObject(
   };
 }
 
-export function validateMemTSnapshotBytes(
-  bytes: Uint8Array,
-  totalFileSize: number = bytes.byteLength,
-): MemTSnapshotValidationResult {
-  if (bytes.byteLength < 8 || totalFileSize < 8) {
-    return {
-      ok: false,
-      errors: ["safetensors file is smaller than 8-byte header length prefix"],
-    };
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, 8);
-  const headerLen = view.getBigUint64(0, true);
+function checkHeaderLengthPrefix(
+  lenBytes: Uint8Array,
+): { readonly ok: true; readonly headerLen: bigint; readonly headerBytes: number } | { readonly ok: false; readonly errors: readonly string[] } {
+  const headerLen = new DataView(
+    lenBytes.buffer,
+    lenBytes.byteOffset,
+    8,
+  ).getBigUint64(0, true);
   if (headerLen === 0n) {
     return { ok: false, errors: ["safetensors header length is 0"] };
   }
@@ -307,7 +304,42 @@ export function validateMemTSnapshotBytes(
       ],
     };
   }
-  const headerBytes = Number(headerLen);
+  return { ok: true, headerLen, headerBytes: Number(headerLen) };
+}
+
+function decodeAndValidateHeader(
+  headerBuf: Uint8Array,
+  headerBytes: number,
+  totalFileBytes: bigint,
+): MemTSnapshotValidationResult {
+  let headerText: string;
+  try {
+    headerText = UTF8_DECODER.decode(headerBuf);
+  } catch {
+    return { ok: false, errors: ["safetensors header is not valid UTF-8"] };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(headerText);
+  } catch {
+    return { ok: false, errors: ["safetensors header is not valid JSON"] };
+  }
+  return validateParsedHeaderObject(parsed, headerBytes, totalFileBytes);
+}
+
+export function validateMemTSnapshotBytes(
+  bytes: Uint8Array,
+  totalFileSize: number = bytes.byteLength,
+): MemTSnapshotValidationResult {
+  if (bytes.byteLength < 8 || totalFileSize < 8) {
+    return {
+      ok: false,
+      errors: ["safetensors file is smaller than 8-byte header length prefix"],
+    };
+  }
+  const lenCheck = checkHeaderLengthPrefix(bytes.subarray(0, 8));
+  if (!lenCheck.ok) return lenCheck;
+  const { headerLen, headerBytes } = lenCheck;
   if (
     8 + headerBytes > bytes.byteLength ||
     8n + headerLen > BigInt(totalFileSize)
@@ -319,28 +351,11 @@ export function validateMemTSnapshotBytes(
       ],
     };
   }
-
-  let headerText: string;
-  try {
-    headerText = UTF8_DECODER.decode(bytes.subarray(8, 8 + headerBytes));
-  } catch {
-    return {
-      ok: false,
-      errors: ["safetensors header is not valid UTF-8"],
-    };
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(headerText);
-  } catch {
-    return {
-      ok: false,
-      errors: ["safetensors header is not valid JSON"],
-    };
-  }
-
-  return validateParsedHeaderObject(parsed, headerBytes, BigInt(totalFileSize));
+  return decodeAndValidateHeader(
+    bytes.subarray(8, 8 + headerBytes),
+    headerBytes,
+    BigInt(totalFileSize),
+  );
 }
 
 export function validateMemTSnapshotFile(
@@ -369,30 +384,16 @@ export function validateMemTSnapshotFile(
     }
 
     const lenBuf = new Uint8Array(8);
-    const lenRead = readSync(fd, lenBuf, 0, 8, 0);
-    if (lenRead !== 8) {
+    if (readSync(fd, lenBuf, 0, 8, 0) !== 8) {
       return {
         ok: false,
         errors: ["failed to read 8-byte safetensors header length prefix"],
       };
     }
 
-    const headerLen = new DataView(
-      lenBuf.buffer,
-      lenBuf.byteOffset,
-      8,
-    ).getBigUint64(0, true);
-    if (headerLen === 0n) {
-      return { ok: false, errors: ["safetensors header length is 0"] };
-    }
-    if (headerLen > BigInt(MAX_SAFETENSORS_HEADER_BYTES)) {
-      return {
-        ok: false,
-        errors: [
-          `safetensors header length ${headerLen.toString()} exceeds safety limit of ${MAX_SAFETENSORS_HEADER_BYTES} bytes`,
-        ],
-      };
-    }
+    const lenCheck = checkHeaderLengthPrefix(lenBuf);
+    if (!lenCheck.ok) return lenCheck;
+    const { headerLen, headerBytes } = lenCheck;
     if (8n + headerLen > totalSize) {
       return {
         ok: false,
@@ -402,17 +403,10 @@ export function validateMemTSnapshotFile(
       };
     }
 
-    const headerBytes = Number(headerLen);
     const headerBuf = new Uint8Array(headerBytes);
     let offset = 0;
     while (offset < headerBytes) {
-      const n = readSync(
-        fd,
-        headerBuf,
-        offset,
-        headerBytes - offset,
-        8 + offset,
-      );
+      const n = readSync(fd, headerBuf, offset, headerBytes - offset, 8 + offset);
       if (n <= 0) {
         return {
           ok: false,
@@ -422,27 +416,7 @@ export function validateMemTSnapshotFile(
       offset += n;
     }
 
-    let headerText: string;
-    try {
-      headerText = UTF8_DECODER.decode(headerBuf);
-    } catch {
-      return {
-        ok: false,
-        errors: ["safetensors header is not valid UTF-8"],
-      };
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(headerText);
-    } catch {
-      return {
-        ok: false,
-        errors: ["safetensors header is not valid JSON"],
-      };
-    }
-
-    return validateParsedHeaderObject(parsed, headerBytes, totalSize);
+    return decodeAndValidateHeader(headerBuf, headerBytes, totalSize);
   } finally {
     closeSync(fd);
   }
@@ -511,21 +485,12 @@ interface SnapshotRow {
 }
 
 function rowToSnapshotRecord(row: SnapshotRow): MemtSnapshotRecord {
-  let parsedSources: string[] = [];
-  try {
-    const raw: unknown = JSON.parse(row.source_ids_json);
-    if (Array.isArray(raw)) {
-      parsedSources = raw.filter((v): v is string => typeof v === "string");
-    }
-  } catch {
-    parsedSources = [];
-  }
   return Object.freeze({
     partition_key: row.partition_key,
     sensitivity_ceiling: isMemtSensitivity(row.sensitivity_ceiling)
       ? row.sensitivity_ceiling
       : "private",
-    source_ids: Object.freeze(parsedSources),
+    source_ids: Object.freeze(parseStringArrayJson(row.source_ids_json)),
     snapshot_name: row.snapshot_name,
     identity_sha256: row.identity_sha256,
     event_watermark: row.event_watermark,

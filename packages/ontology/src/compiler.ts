@@ -6,7 +6,6 @@ import {
   dedupeStrings,
   isNamespacedSubjectId,
   maxOntologySensitivity,
-  normalizeAttributes,
   normalizeOntologySensitivity,
   normalizeTermKey,
 } from "./types";
@@ -121,6 +120,13 @@ export interface OntologyCompileReport {
   readonly sourceTables: string[];
 }
 
+interface AttributeAccumulator {
+  name: string;
+  kind?: string | undefined;
+  description?: string | undefined;
+  values: Set<string>;
+}
+
 interface TermAccumulator {
   termId: string;
   canonicalName: string;
@@ -130,10 +136,65 @@ interface TermAccumulator {
   description: string;
   synonyms: Set<string>;
   subjects: Set<string>;
-  attributes: OntologyAttribute[];
+  attributes: Map<string, AttributeAccumulator>;
   provenance: Set<string>;
   sensitivity: OntologySensitivity;
   evidenceCount: number;
+}
+
+function mergeAttributesInto(
+  target: Map<string, AttributeAccumulator>,
+  input: readonly (string | OntologyAttribute)[] | undefined,
+): void {
+  if (!input || input.length === 0) return;
+  for (const item of input) {
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (trimmed.length === 0) continue;
+      const key = trimmed.toLowerCase();
+      if (!target.has(key)) {
+        target.set(key, { name: trimmed, values: new Set() });
+      }
+      continue;
+    }
+    const trimmed = item.name.trim();
+    if (trimmed.length === 0) continue;
+    const key = trimmed.toLowerCase();
+    let acc = target.get(key);
+    if (acc === undefined) {
+      acc = { name: trimmed, values: new Set() };
+      target.set(key, acc);
+    }
+    const kind = item.kind ?? acc.kind;
+    acc.kind = kind !== undefined && kind.trim().length > 0 ? kind.trim() : undefined;
+    const description = item.description ?? acc.description;
+    acc.description =
+      description !== undefined && description.trim().length > 0
+        ? description.trim()
+        : undefined;
+    if (item.values !== undefined) {
+      for (const rawVal of item.values) {
+        const cleanVal = rawVal.trim();
+        if (cleanVal.length > 0) acc.values.add(cleanVal);
+      }
+    }
+  }
+}
+
+function finalizeAttributes(
+  map: ReadonlyMap<string, AttributeAccumulator>,
+): OntologyAttribute[] {
+  if (map.size === 0) return [];
+  const out: OntologyAttribute[] = [];
+  for (const acc of map.values()) {
+    const attr: OntologyAttribute = { name: acc.name };
+    if (acc.kind !== undefined) attr.kind = acc.kind;
+    if (acc.description !== undefined) attr.description = acc.description;
+    if (acc.values.size > 0) attr.values = [...acc.values].sort();
+    out.push(attr);
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  return out;
 }
 
 interface RelationAccumulator {
@@ -538,6 +599,17 @@ function asString(value: unknown): string | undefined {
     : undefined;
 }
 
+function firstString(
+  row: Record<string, unknown>,
+  ...keys: string[]
+): string | undefined {
+  for (const key of keys) {
+    const val = asString(row[key]);
+    if (val !== undefined) return val;
+  }
+  return undefined;
+}
+
 function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
@@ -559,19 +631,14 @@ function extractInputsFromVault(vaultDb: Database): CompilerInputs {
       .query<Record<string, unknown>, []>("SELECT * FROM entities")
       .all();
     for (const row of rows) {
-      const name =
-        asString(row.canonical_name) ??
-        asString(row.name) ??
-        asString(row.title) ??
-        asString(row.entity_id) ??
-        asString(row.id);
+      const name = firstString(row, "canonical_name", "name", "title", "entity_id", "id");
       if (name === undefined) continue;
       entities.push({
-        id: asString(row.entity_id) ?? asString(row.id),
+        id: firstString(row, "entity_id", "id"),
         name,
-        kind: asString(row.kind) ?? asString(row.type) ?? "entity",
+        kind: firstString(row, "kind", "type") ?? "entity",
         domain: asString(row.domain),
-        description: asString(row.description) ?? asString(row.summary),
+        description: firstString(row, "description", "summary"),
         synonyms: parseJsonStringArray(
           cols.has("synonyms")
             ? row.synonyms
@@ -604,20 +671,15 @@ function extractInputsFromVault(vaultDb: Database): CompilerInputs {
       .query<Record<string, unknown>, []>("SELECT * FROM canon_pages")
       .all();
     for (const row of rows) {
-      const title =
-        asString(row.title) ??
-        asString(row.name) ??
-        asString(row.subject_key) ??
-        asString(row.path) ??
-        asString(row.rel_path);
+      const title = firstString(row, "title", "name", "subject_key", "path", "rel_path");
       if (title === undefined) continue;
       pages.push({
-        id: asString(row.page_id) ?? asString(row.id),
+        id: firstString(row, "page_id", "id"),
         title,
-        path: asString(row.path) ?? asString(row.rel_path),
-        domain: asString(row.domain) ?? asString(row.page_type),
-        kind: asString(row.kind) ?? asString(row.page_type) ?? "page",
-        body: asString(row.body) ?? asString(row.summary) ?? asString(row.content),
+        path: firstString(row, "path", "rel_path"),
+        domain: firstString(row, "domain", "page_type"),
+        kind: firstString(row, "kind", "page_type") ?? "page",
+        body: firstString(row, "body", "summary", "content"),
         synonyms: parseJsonStringArray(row.aliases ?? row.synonyms),
         subjects: parseJsonStringArray(row.subjects),
         provenance: parseJsonStringArray(row.provenance),
@@ -634,8 +696,7 @@ function extractInputsFromVault(vaultDb: Database): CompilerInputs {
       )
       .all();
     for (const row of rows) {
-      const title =
-        asString(row.title) ?? asString(row.rel_path) ?? asString(row.page_id);
+      const title = firstString(row, "title", "rel_path", "page_id");
       if (title === undefined) continue;
       pages.push({
         id: asString(row.page_id),
@@ -656,7 +717,7 @@ function extractInputsFromVault(vaultDb: Database): CompilerInputs {
       : "SELECT * FROM search_documents";
     const rows = vaultDb.query<Record<string, unknown>, []>(sql).all();
     for (const row of rows) {
-      const title = asString(row.title) ?? asString(row.path) ?? asString(row.doc_id);
+      const title = firstString(row, "title", "path", "doc_id");
       if (title === undefined) continue;
       pages.push({
         id: asString(row.doc_id),
@@ -678,7 +739,7 @@ function extractInputsFromVault(vaultDb: Database): CompilerInputs {
       .query<Record<string, unknown>, []>("SELECT * FROM page_index")
       .all();
     for (const row of rows) {
-      const title = asString(row.subject_key) ?? asString(row.rel_path) ?? asString(row.page_id);
+      const title = firstString(row, "subject_key", "rel_path", "page_id");
       if (title === undefined) continue;
       pages.push({
         id: asString(row.page_id),
@@ -695,7 +756,7 @@ function extractInputsFromVault(vaultDb: Database): CompilerInputs {
       .query<Record<string, unknown>, []>("SELECT * FROM claims")
       .all();
     for (const row of rows) {
-      const claimId = asString(row.claim_id) ?? asString(row.id);
+      const claimId = firstString(row, "claim_id", "id");
       if (claimId === undefined) continue;
       claims.push({
         claimId,
@@ -718,23 +779,39 @@ function extractInputsFromVault(vaultDb: Database): CompilerInputs {
   if (tables.has("events")) {
     sourceTables.push("events");
     const cols = tableColumns(vaultDb, "events");
-    const sql = cols.has("deleted")
-      ? "SELECT * FROM events WHERE deleted = 0"
-      : "SELECT * FROM events";
-    const rows = vaultDb.query<Record<string, unknown>, []>(sql).all();
-    for (const row of rows) {
-      const eventId = asString(row.event_id) ?? asString(row.id);
-      if (eventId === undefined) continue;
-      events.push({
-        eventId,
-        connectorId: asString(row.connector_id),
-        kind: asString(row.kind),
-        text: asString(row.text),
-        subjects: parseJsonStringArray(row.subjects),
-        sensitivity:
-          asString(row.sensitivity) ?? asString(row.sensitivity_hint) ?? "private",
-        deleted: row.deleted === 1 || row.deleted === true,
-      });
+    // Compiler only consumes event subjects and metadata; skip reading bulky text/raw columns
+    // and rows with empty subjects directly in SQL.
+    const neededEventCols = [
+      "event_id",
+      "id",
+      "connector_id",
+      "kind",
+      "subjects",
+      "sensitivity",
+      "sensitivity_hint",
+      "deleted",
+    ].filter((c) => cols.has(c));
+    if (neededEventCols.length > 0 && cols.has("subjects")) {
+      const whereParts: string[] = [
+        "subjects IS NOT NULL",
+        "subjects != ''",
+        "subjects != '[]'",
+      ];
+      if (cols.has("deleted")) whereParts.push("deleted = 0");
+      const sql = `SELECT ${neededEventCols.map((c) => `"${c}"`).join(", ")} FROM events WHERE ${whereParts.join(" AND ")}`;
+      const rows = vaultDb.query<Record<string, unknown>, []>(sql).all();
+      for (const row of rows) {
+        const eventId = firstString(row, "event_id", "id");
+        if (eventId === undefined) continue;
+        events.push({
+          eventId,
+          connectorId: asString(row.connector_id),
+          kind: asString(row.kind),
+          subjects: parseJsonStringArray(row.subjects),
+          sensitivity: firstString(row, "sensitivity", "sensitivity_hint") ?? "private",
+          deleted: row.deleted === 1 || row.deleted === true,
+        });
+      }
     }
   }
 
@@ -744,22 +821,10 @@ function extractInputsFromVault(vaultDb: Database): CompilerInputs {
       .query<Record<string, unknown>, []>("SELECT * FROM claim_links")
       .all();
     for (const row of rows) {
-      const source =
-        asString(row.source_id) ??
-        asString(row.source_term) ??
-        asString(row.from_id) ??
-        asString(row.src);
-      const target =
-        asString(row.target_id) ??
-        asString(row.target_term) ??
-        asString(row.to_id) ??
-        asString(row.dst);
+      const source = firstString(row, "source_id", "source_term", "from_id", "src");
+      const target = firstString(row, "target_id", "target_term", "to_id", "dst");
       const relationKind =
-        asString(row.relation_kind) ??
-        asString(row.relation) ??
-        asString(row.predicate) ??
-        asString(row.kind) ??
-        "related_to";
+        firstString(row, "relation_kind", "relation", "predicate", "kind") ?? "related_to";
       if (source === undefined || target === undefined) continue;
       links.push({
         source,
@@ -998,6 +1063,8 @@ export function compileOntologyFromInputs(
       const termId =
         existingStored?.termId ??
         (seedId !== undefined ? seedId : `term:${normKey}`);
+      const attrMap = new Map<string, AttributeAccumulator>();
+      mergeAttributesInto(attrMap, seed.attributes);
       const acc: TermAccumulator = {
         termId,
         canonicalName: cleanName,
@@ -1007,7 +1074,7 @@ export function compileOntologyFromInputs(
         description: (seed.description ?? "").trim(),
         synonyms: new Set(dedupeStrings(seed.synonyms)),
         subjects: new Set(explicitSubjects),
-        attributes: normalizeAttributes(seed.attributes),
+        attributes: attrMap,
         provenance: new Set(dedupeStrings(seed.provenance)),
         sensitivity: sens,
         evidenceCount: Math.max(0, Math.floor(seed.evidenceDelta ?? 1)),
@@ -1062,12 +1129,7 @@ export function compileOntologyFromInputs(
         aliasToKey.set(lowerSubj, existing.normalizedKey);
       }
     }
-    if (seed.attributes !== undefined && seed.attributes.length > 0) {
-      existing.attributes = normalizeAttributes([
-        ...existing.attributes,
-        ...seed.attributes,
-      ]);
-    }
+    mergeAttributesInto(existing.attributes, seed.attributes);
     if (seed.provenance !== undefined) {
       for (const ref of dedupeStrings(seed.provenance)) {
         existing.provenance.add(ref);
@@ -1080,6 +1142,44 @@ export function compileOntologyFromInputs(
     existing.sensitivity = maxOntologySensitivity(existing.sensitivity, sens);
     existing.evidenceCount += Math.max(0, Math.floor(seed.evidenceDelta ?? 1));
     return existing;
+  };
+
+  const ensureSubjectTerm = (
+    rawSubj: string,
+    fallbackDomain: string,
+    provenance: readonly string[],
+    sensitivity: OntologySensitivity | string | undefined,
+    opts?: {
+      readonly includeRawSubject?: boolean;
+      readonly registerRawAlias?: boolean;
+      readonly skipIfSameKey?: string;
+    },
+  ): TermAccumulator | null => {
+    const cleanSubj = humanizeSubjectName(rawSubj);
+    if (cleanSubj.length === 0) return null;
+    if (opts?.skipIfSameKey !== undefined) {
+      const same =
+        aliasToKey.get(rawSubj.toLowerCase()) === opts.skipIfSameKey ||
+        normalizeTermKey(cleanSubj) === opts.skipIfSameKey;
+      if (same) return null;
+    }
+    const isNs = isNamespacedSubjectId(rawSubj);
+    const term = ensureTerm({
+      id: isNs ? rawSubj : undefined,
+      name: cleanSubj,
+      kind: "entity",
+      domain: inferDomainFromSubject(rawSubj, fallbackDomain),
+      synonyms: rawSubj !== cleanSubj ? [rawSubj] : [],
+      subjects:
+        opts?.includeRawSubject === false ? (isNs ? [rawSubj] : []) : [rawSubj],
+      provenance,
+      sensitivity,
+      evidenceDelta: 1,
+    });
+    if (term !== null && opts?.registerRawAlias !== false) {
+      registerAlias(rawSubj, term.normalizedKey, false);
+    }
+    return term;
   };
 
   // 1. Entities
@@ -1125,23 +1225,10 @@ export function compileOntologyFromInputs(
     }
     if (term !== null && page.subjects !== undefined) {
       for (const subj of page.subjects) {
-        const cleanSubj = humanizeSubjectName(subj);
-        const alreadySameTerm =
-          aliasToKey.get(subj.toLowerCase()) === term.normalizedKey ||
-          normalizeTermKey(cleanSubj) === term.normalizedKey;
-        if (!alreadySameTerm && cleanSubj.length > 0) {
-          ensureTerm({
-            id: isNamespacedSubjectId(subj) ? subj : undefined,
-            name: cleanSubj,
-            kind: "entity",
-            domain: inferDomainFromSubject(subj, domain),
-            synonyms: subj !== cleanSubj ? [subj] : [],
-            subjects: [subj],
-            provenance: prov,
-            sensitivity: page.sensitivity,
-            evidenceDelta: 1,
-          });
-        }
+        ensureSubjectTerm(subj, domain, prov, page.sensitivity, {
+          registerRawAlias: false,
+          skipIfSameKey: term.normalizedKey,
+        });
       }
     }
   }
@@ -1246,25 +1333,15 @@ export function compileOntologyFromInputs(
         const objRaw = claim.object.trim();
         const objName = humanizeSubjectName(objRaw);
         const objKey = normalizeTermKey(objName);
-        const objIsNamespaced = isNamespacedSubjectId(objRaw);
         const existingObj =
           termsByKey.has(objKey) ||
           aliasToKey.has(objRaw.toLowerCase()) ||
           objRaw.includes(":");
         if (existingObj || /^[A-Z][A-Za-z0-9 _-]+$/.test(objName)) {
-          const objTerm = ensureTerm({
-            id: objIsNamespaced ? objRaw : undefined,
-            name: objName,
-            kind: "entity",
-            domain: inferDomainFromSubject(objRaw, subjDomain),
-            synonyms: objRaw !== objName ? [objRaw] : [],
-            subjects: objIsNamespaced ? [objRaw] : [],
-            provenance: prov,
-            sensitivity: sens,
-            evidenceDelta: 1,
+          const objTerm = ensureSubjectTerm(objRaw, subjDomain, prov, sens, {
+            includeRawSubject: false,
           });
           if (objTerm !== null && subjTerm !== null) {
-            registerAlias(objRaw, objTerm.normalizedKey, false);
             rawLinks.push({
               source: subjTerm.termId,
               target: objTerm.termId,
@@ -1280,20 +1357,7 @@ export function compileOntologyFromInputs(
     }
 
     for (const subj of claim.subjects ?? []) {
-      const cleanSubj = humanizeSubjectName(subj);
-      if (cleanSubj.length === 0) continue;
-      const t = ensureTerm({
-        id: isNamespacedSubjectId(subj) ? subj : undefined,
-        name: cleanSubj,
-        kind: "entity",
-        domain: inferDomainFromSubject(subj, defaultDomain),
-        synonyms: subj !== cleanSubj ? [subj] : [],
-        subjects: [subj],
-        provenance: prov,
-        sensitivity: sens,
-        evidenceDelta: 1,
-      });
-      if (t !== null) registerAlias(subj, t.normalizedKey, false);
+      ensureSubjectTerm(subj, defaultDomain, prov, sens);
     }
   }
 
@@ -1309,20 +1373,7 @@ export function compileOntologyFromInputs(
     const sens = normalizeOntologySensitivity(ev.sensitivity, "private");
     const prov = [`event:${ev.eventId}`];
     for (const subj of ev.subjects ?? []) {
-      const cleanSubj = humanizeSubjectName(subj);
-      if (cleanSubj.length === 0) continue;
-      const t = ensureTerm({
-        id: isNamespacedSubjectId(subj) ? subj : undefined,
-        name: cleanSubj,
-        kind: "entity",
-        domain: inferDomainFromSubject(subj, ev.connectorId ?? defaultDomain),
-        synonyms: subj !== cleanSubj ? [subj] : [],
-        subjects: [subj],
-        provenance: prov,
-        sensitivity: sens,
-        evidenceDelta: 1,
-      });
-      if (t !== null) registerAlias(subj, t.normalizedKey, false);
+      ensureSubjectTerm(subj, ev.connectorId ?? defaultDomain, prov, sens);
     }
   }
 
@@ -1449,7 +1500,10 @@ export function compileOntologyFromInputs(
   let metricsCompiled = 0;
 
   const existingRelationIds = new Set(
-    store.listRelations().map((rel) => rel.relationId),
+    store.db
+      .query<{ relation_id: string }, []>("SELECT relation_id FROM ontology_relations")
+      .all()
+      .map((row) => row.relation_id),
   );
 
   store.transaction(() => {
@@ -1480,71 +1534,74 @@ export function compileOntologyFromInputs(
 
     const supportedTermIds = new Set<string>();
     const termIdRemap = new Map<string, string>();
+    const savedTerms: OntologyTerm[] = [];
 
     for (const acc of termsByKey.values()) {
       const prior = priorByAcc.get(acc);
-
-      if (prior !== undefined && prior.certification === "certified") {
-        // Sticky Certification Invariant: preserve owner's certified name,
-        // description, synonyms, and certification fields while replacing
-        // evidence count, attributes, subjects, and provenance strictly from
-        // live current support so purged references never linger.
-        const saved = store.upsertTerm({
-          termId: prior.termId,
-          canonicalName: prior.canonicalName,
-          normalizedKey: prior.normalizedKey,
-          kind: prior.kind,
-          domain: prior.domain,
-          description: prior.description,
-          synonyms: prior.synonyms,
-          subjects: [...acc.subjects],
-          attributes: acc.attributes,
-          provenance: [...acc.provenance],
-          sensitivity: maxOntologySensitivity(prior.sensitivity, acc.sensitivity),
-          evidenceCount: acc.evidenceCount,
-          certification: "certified",
-          certifiedBy: prior.certifiedBy,
-          certifiedAt: prior.certifiedAt,
-          familyId: prior.familyId,
-          updatedAt: compiledAt,
-        });
-        supportedTermIds.add(saved.termId);
-        termIdRemap.set(acc.termId, saved.termId);
+      const isCertified = prior !== undefined && prior.certification === "certified";
+      const liveAttributes = finalizeAttributes(acc.attributes);
+      // Sticky Certification Invariant: preserve owner's certified name,
+      // description, synonyms, and certification fields while replacing
+      // evidence count, attributes, subjects, and provenance strictly from
+      // live current support so purged references never linger.
+      const saved = store.upsertTerm(
+        isCertified
+          ? {
+              termId: prior.termId,
+              canonicalName: prior.canonicalName,
+              normalizedKey: prior.normalizedKey,
+              kind: prior.kind,
+              domain: prior.domain,
+              description: prior.description,
+              synonyms: prior.synonyms,
+              subjects: [...acc.subjects],
+              attributes: liveAttributes,
+              provenance: [...acc.provenance],
+              sensitivity: maxOntologySensitivity(prior.sensitivity, acc.sensitivity),
+              evidenceCount: acc.evidenceCount,
+              certification: "certified",
+              certifiedBy: prior.certifiedBy,
+              certifiedAt: prior.certifiedAt,
+              familyId: prior.familyId,
+              updatedAt: compiledAt,
+            }
+          : {
+              termId: acc.termId,
+              canonicalName: acc.canonicalName,
+              normalizedKey: acc.normalizedKey,
+              kind: acc.kind,
+              domain: acc.domain,
+              description: acc.description,
+              synonyms: [...acc.synonyms],
+              subjects: [...acc.subjects],
+              attributes: liveAttributes,
+              provenance: [...acc.provenance],
+              sensitivity: acc.sensitivity,
+              evidenceCount: acc.evidenceCount,
+              certification: "draft",
+              certifiedBy: null,
+              certifiedAt: null,
+              familyId: null,
+              updatedAt: compiledAt,
+            },
+      );
+      savedTerms.push(saved);
+      supportedTermIds.add(saved.termId);
+      termIdRemap.set(acc.termId, saved.termId);
+      if (isCertified) {
         preservedCertified += 1;
         termsUpdated += 1;
+      } else if (prior === undefined) {
+        termsCreated += 1;
       } else {
-        const saved = store.upsertTerm({
-          termId: acc.termId,
-          canonicalName: acc.canonicalName,
-          normalizedKey: acc.normalizedKey,
-          kind: acc.kind,
-          domain: acc.domain,
-          description: acc.description,
-          synonyms: [...acc.synonyms],
-          subjects: [...acc.subjects],
-          attributes: acc.attributes,
-          provenance: [...acc.provenance],
-          sensitivity: acc.sensitivity,
-          evidenceCount: acc.evidenceCount,
-          certification: "draft",
-          certifiedBy: null,
-          certifiedAt: null,
-          familyId: null,
-          updatedAt: compiledAt,
-        });
-        supportedTermIds.add(saved.termId);
-        termIdRemap.set(acc.termId, saved.termId);
-        if (prior === undefined) {
-          termsCreated += 1;
-        } else {
-          termsUpdated += 1;
-        }
+        termsUpdated += 1;
       }
     }
 
     // Replace relations atomically with strictly live supported relations.
     store.db.exec("DELETE FROM ontology_relations");
     const supportedRelationIds = new Set<string>();
+    const savedRelations: OntologyRelation[] = [];
     for (const [relKey, rel] of relationsByKey.entries()) {
       const srcId = termIdRemap.get(rel.sourceTermId) ?? rel.sourceTermId;
       const dstId = termIdRemap.get(rel.targetTermId) ?? rel.targetTermId;
@@ -1565,6 +1622,7 @@ export function compileOntologyFromInputs(
         sensitivity: rel.sensitivity,
         updatedAt: compiledAt,
       });
+      savedRelations.push(saved);
       supportedRelationIds.add(saved.relationId);
       relationsCompiled += 1;
       if (isDefaultJoin) defaultJoinsSelected += 1;
@@ -1589,11 +1647,9 @@ export function compileOntologyFromInputs(
     }
 
     // Detect and persist term families across all current store terms + relations.
-    const allTerms = store.listTerms();
-    const allRelations = store.listRelations();
     const detectedFamilies = detectTermFamiliesFromOntology(
-      allTerms,
-      allRelations,
+      savedTerms,
+      savedRelations,
       opts.minFamilyPairEvidence !== undefined
         ? { minPairEvidence: opts.minFamilyPairEvidence }
         : {},
@@ -1629,12 +1685,13 @@ export function compileOntologyFromInputs(
 
     // Generate built-in vault metrics (respecting Sticky Certification).
     if (includeBuiltInMetrics) {
-      const currentTerms = store.listTerms();
-      const totalTerms = currentTerms.length;
-      const certifiedCount = currentTerms.filter(
-        (t) => t.certification === "certified",
-      ).length;
-      const distinctDomains = new Set(currentTerms.map((t) => t.domain));
+      const totalTerms = savedTerms.length;
+      let certifiedCount = 0;
+      const distinctDomains = new Set<string>();
+      for (const t of savedTerms) {
+        if (t.certification === "certified") certifiedCount += 1;
+        distinctDomains.add(t.domain);
+      }
       const certifiedPct =
         totalTerms > 0 ? ((certifiedCount / totalTerms) * 100).toFixed(1) : "0.0";
 
@@ -1713,7 +1770,10 @@ export function compileOntologyFromInputs(
     // Remove certification receipts targeting removed terms or metrics so
     // purged/unsupported snapshots cannot survive in ontology_certifications.
     const survivingMetricIds = new Set(
-      store.listMetrics().map((metric) => metric.metricId),
+      store.db
+        .query<{ metric_id: string }, []>("SELECT metric_id FROM ontology_metrics")
+        .all()
+        .map((row) => row.metric_id),
     );
     const certRows = store.db
       .query<{ receipt_id: string; target_kind: string; target_id: string }, []>(

@@ -105,6 +105,39 @@ export function sha256Hex(input: string | Uint8Array): string {
   return new Bun.CryptoHasher("sha256").update(input).digest("hex");
 }
 
+export function mergeUniqueStrings(
+  existing: readonly string[],
+  incoming: readonly string[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of [existing, incoming]) {
+    for (const raw of list) {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+
+export function parseStringArrayJson(raw: string, requireNonEmpty = false): string[] {
+  if (raw === "[]" || raw.length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (v): v is string => typeof v === "string" && (!requireNonEmpty || v.trim().length > 0),
+      );
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return [];
+}
+
 const REGISTRY_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS memt_snapshots (
   partition_key TEXT PRIMARY KEY,
@@ -161,6 +194,15 @@ CREATE TABLE IF NOT EXISTS experiences (
 
 CREATE INDEX IF NOT EXISTS idx_experiences_domain_scope
   ON experiences(domain, scope_key);
+
+CREATE INDEX IF NOT EXISTS idx_experiences_domain_scope_updated
+  ON experiences(domain, scope_key, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_experiences_scope_key
+  ON experiences(scope_key);
+
+CREATE INDEX IF NOT EXISTS idx_experiences_updated
+  ON experiences(updated_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_experiences_dedup
   ON experiences(dedup_key);
@@ -326,6 +368,9 @@ CREATE INDEX IF NOT EXISTS idx_collab_records_lookup
 
 CREATE INDEX IF NOT EXISTS idx_collab_records_dedup
   ON collaboration_records(person_id, partition_key, dedup_key);
+
+CREATE INDEX IF NOT EXISTS idx_collab_records_superseded_by
+  ON collaboration_records(superseded_by) WHERE superseded_by IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS collaboration_record_sources (
   record_id TEXT NOT NULL REFERENCES collaboration_records(id) ON DELETE CASCADE,
