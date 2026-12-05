@@ -41,7 +41,7 @@ that a provider application or account does not exist.
 | `kizuki.google-calendar` | native account sign-in (browser) | [Google Calendar](#google-calendar) |
 | `kizuki.x` | native account sign-in (browser) | [X own-post API](#x-own-post-api) |
 
-WHOOP remains a component without CLI enrollment. See
+WHOOP is not enrollable from this CLI. See
 [not enrollable](#not-enrollable-from-this-cli).
 
 ## What a message connector contributes
@@ -568,14 +568,12 @@ deletion from a shorter later export.
 
 ## Not enrollable from this CLI
 
-- **WHOOP.** `@kizuki/connector-whoop` is a synthetic-tested provider
-  component. It is not registered in the CLI, and `kizuki connect` prints it in
-  this section rather than leaving it out of the catalog. Native enrollment,
-  live-account qualification, and provider OAuth compatibility are unrun:
-  WHOOP's documented eight-character OAuth state and registered redirect are
-  unqualified against Core's PKCE and dynamic loopback callback, and local
+- **WHOOP.** Not registered or shipped in this repository; `kizuki connect`
+  prints it in this section rather than leaving it out of the catalog. Native
+  enrollment, live-account qualification, and provider OAuth compatibility are
+  unrun: WHOOP's documented eight-character OAuth state and registered redirect
+  are unqualified against Core's PKCE and dynamic loopback callback, and local
   desktop custody of the server-side Client Secret WHOOP documents is not
   sanctioned here. Public docs that mention an eight-character OAuth state or
-  omit PKCE do not prove that WHOOP rejects Core's flow. See
-  [WHOOP](whoop.md).
+  omit PKCE do not prove that WHOOP rejects Core's flow.
 - Composio and WhatsApp Business API remain explicitly deferred.

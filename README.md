@@ -10,7 +10,7 @@ Every fresh agent starts cold. Kizuki turns the sources you choose into a local,
 
 Local-first · Source-linked · Reversible · Harness-neutral
 
-[What's new](#whats-new) · [How it works](#how-kizuki-works) · [Quick start](#quick-start) · [Frontends](#optional-frontends) · [Agents](#bring-your-agents) · [Architecture](#architecture) · [Vision](#the-vision) · [Status](#status)
+[What's new](#whats-new) · [How it works](#how-kizuki-works) · [Quick start](#quick-start) · [Agents](#bring-your-agents) · [Architecture](#architecture) · [Vision](#the-vision) · [Status](#status)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563eb)](LICENSE)
 [![Release: 1.0.2](https://img.shields.io/badge/release-1.0.2-64748b)](#status)
@@ -23,8 +23,6 @@ Local-first · Source-linked · Reversible · Harness-neutral
 ## What's new
 
 - **Engram living memory (`@kizuki/memt`):** Stored memories are now **engrams** with a per-scope lived clock, two-timescale traces (fast recall lift separated from slow retention strength), competitor interference demotion, associative links with 2-hop spreading activation, pull-based lessons and fact checks for fading engrams, deterministic `kizuki memt dream` consolidation with fail-closed purge catch-up, and read-only continuity briefings wired into `context_packet` (`purpose=session`) and `kizuki hook session-start`. All new verbs run on the existing `memt_experience` MCP tool under existing grants and sensitivity ceilings; `kizuki memt engram` is the canonical CLI command with `experience` retained as a backward-compatible alias.
-- **Downloadable Mac app for Mind OS Rune:** The native Rust GPU desktop client in [`apps/mind-rune`](apps/mind-rune/README.md) is now packaged as an Apple Silicon macOS app (`Kizuki Mind OS`, `.dmg` and `.zip` on GitHub Releases). It launches immediately on a built-in snapshot with no server required and connects to a local Mind Explorer at `http://127.0.0.1:8797` when running. Builds are ad-hoc signed and not notarized yet (see [first-launch steps](apps/mind-rune/README.md#first-launch)); Intel builds are not published yet.
-- **Mind Explorer Wave 10 & living Engram view:** [`apps/mind-explorer`](apps/mind-explorer/README.md) ships the quiet single-plane shell, Wave 10 component kit, Auto-Ontology Studio (`Alt+O`), and the Engrams workspace (dual-timescale Strength and Recall Lift trace gauges, read-only open questions deck with inline lesson distillation and fact verdicts, session continuity briefing drawer, and explicit Dream / Pin / Mark-used actions).
 - **Compiled semantic ontology (`@kizuki/ontology`):** Zero-model local ontology compilation (`<vault>/.kizuki/ontology.sqlite`) with pre-flight answerability grading, multi-hop join paths, sticky owner certifications, Apache Ossie YAML export, and four derived-grant MCP tools (bringing the stdio MCP surface to 18 tools total).
 
 ## The reset problem
@@ -148,40 +146,8 @@ Importing does **not** write canon. Without a configured model, expect `canon wr
 - **Local CPU semantic search (opt-in, off by default):** Run the bundled loopback-only CPU embedding service in [`deploy/local-embed`](deploy/local-embed/README.md) (`BAAI/bge-small-en-v1.5`, 384d, OpenAI and Ollama wire contracts) and configure `kizuki.retrieval.embedded-pg` with `kizuki.embedding.local-http` in `<vault>/.kizuki/serve.toml`. See [semantic retrieval setup and limits](docs/cli.md#semantic-retrieval-embedding-port).
 - **Living engram memory (`@kizuki/memt`):** Use `kizuki memt status`, `kizuki memt engram add`, `kizuki memt engram used`, `kizuki memt dream`, `kizuki memt brief`, and `kizuki memt recall` to store, reinforce, consolidate, and retrieve engrams under sensitivity ceilings and purge-custody tracking (`experience` stays an alias of `engram`). Without a GPU backend, MemT runs automatically in `local-hybrid` mode; when an optional MemT-1.0 SGLang GPU server is online, `kizuki memt sync` internalizes engrams into verified `.safetensors` KV snapshots. See [`kizuki memt`](docs/cli.md#memt).
 - **Compiled semantic ontology (`@kizuki/ontology`):** Zero-model, local-first semantic layer (`<vault>/.kizuki/ontology.sqlite`) with incremental compilation, prefix/twin term-family detection, data-confirmed semantic join paths, pre-flight answerability and coverage grading (`kizuki ontology check` / MCP `ontology_check_answerable`), sticky owner certifications with undoable receipts, and Apache Ossie YAML/JSON import and export (`kizuki ontology export --format ossie-yaml`).
-- **Optional rich frontends (`apps/mind-explorer` and `apps/mind-rune`):** Standalone web and native Rust GPU workspaces for browsing a local Kizuki vault. See [Optional frontends](#optional-frontends) below.
 
 [Full CLI reference](docs/cli.md)
-
-## Optional frontends
-
-`kizuki app` remains the built-in guided local app inside the core package. For users who want a standalone multi-view web workspace or a native GPU desktop client over a local vault, this repository also ships two optional frontends under `apps/`:
-
-| Frontend | Path | Stack | What it provides |
-| --- | --- | --- | --- |
-| **Mind Explorer (Web)** | [`apps/mind-explorer`](apps/mind-explorer/README.md) | Bun HTTP server + zero-dependency browser UI | Local-only multi-view workspace (Today, Flow Deck, Board, People, Taste, Codex, Engrams, AI Live), sub-millisecond cached reads, live SSE delta stream, `Cmd+K` command palette, living Engrams view (dual-timescale trace gauges, fading question deck, continuity briefing, Dream pass), `Alt+O` Auto-Ontology Studio, `Alt+I` local AI process observatory, `Alt+U` tactile UI studio drawer, and WCAG-audited dark/light themes. |
-| **Mind OS Rune (Native GPU)** | [`apps/mind-rune`](apps/mind-rune/README.md) | Rust (`#![forbid(unsafe_code)]`) + Anomaly Rune GPU | Downloadable Apple Silicon macOS app (`.dmg` / `.zip`) and build-from-source desktop client with unified macOS titlebar, anodized graphite dark and warm-neutral porcelain light palettes, Flow Deck Sankey ribbons, 3-pane Board workspace, Today 24h Day Dial, Mind 8-axis Taste Radar + log-time People Cadence ribbon, AI Live conduit manifold, and automated headless restraint checks. |
-
-### Run Mind Explorer (Web)
-
-Point `KIZUKI_VAULT` at your local vault directory (defaults to `~/Kizuki`) and start the loopback server on `127.0.0.1:8797`:
-
-```bash
-cd apps/mind-explorer
-KIZUKI_VAULT=/path/to/your/vault bun run start
-```
-
-### Download or run Mind OS Rune (Native GPU desktop)
-
-**Download for macOS (Apple Silicon):** Kizuki Mind OS is packaged as a standalone Mac app (`kizuki-mind-os-<version>-<commit>-macos-arm64.dmg` and matching `.zip` + `.SHA256SUMS`) on [GitHub Releases](https://github.com/Illuminfti/kizuki/releases). Drag **Kizuki Mind OS.app** to Applications and open it: it launches immediately on a built-in synthetic snapshot with no server required and connects to a local Mind Explorer at `http://127.0.0.1:8797` whenever one is running. Because the app is ad-hoc signed and not notarized yet, allow the first launch once in **System Settings > Privacy & Security** ([first-launch steps](apps/mind-rune/README.md#first-launch)). There is no Intel macOS download yet.
-
-**Run from source (macOS or Linux):** Build with Cargo and connect to a running `apps/mind-explorer` instance (or pass `--offline` to preview with the bundled synthetic snapshot):
-
-```bash
-cd apps/mind-rune
-cargo run --release -- --api http://127.0.0.1:8797
-```
-
-Both frontends stay strictly local-first: `apps/mind-explorer` binds to `127.0.0.1` by default, reads only local vault/workspace state you point it at, and sends zero telemetry. They are optional workspace apps outside the core `packages/*` release archive.
 
 ## Bring your agents
 
@@ -435,7 +401,7 @@ Run `kizuki connect` to inspect the registered source catalog and `kizuki connec
 - **Telegram, Gmail, and Google Calendar** require operator-supplied app configuration. A release package built with Telegram app credentials compiles them in; a source checkout reads them from the environment.
 - **X own-post API** requires a public Native App client ID, an exact registered fixed loopback callback, explicit fields and history start, and eligible API access with usage credits.
 - **Qualification status:** None of the account sign-in paths (Telegram, Gmail, Google Calendar, IMAP, X, or Beeper) are live-account qualified on this revision.
-- **Not enrollable via CLI:** WHOOP remains a component without CLI enrollment.
+- **Not enrollable via CLI:** WHOOP is not shipped or enrollable from this CLI.
 
 [Connection setup and coverage limits](docs/connect.md)
 
@@ -647,7 +613,7 @@ A capability is not finished if one surface is excellent and the other two are a
 | **Engram living memory (`@kizuki/memt`)** | Shipped | `kizuki memt` (`engram`, `questions`, `answer`, `dream`, `brief`, `recall`, `status`, `sync`, `snapshot`) and 4 MCP tools with per-scope lived clock, two-timescale traces, interference, spreading activation, pull-based lessons, sensitivity ceilings, purge-custody tracking, automatic `local-hybrid` fallback without a GPU, and optional `native-gpu` KV snapshots. |
 | **Compiled ontology (`@kizuki/ontology`)** | Shipped | Zero-model local SQLite ontology compiler, pre-flight answerability checker, join-path tracer, sticky owner certifications, Ossie YAML export, and 4 derived-grant MCP tools. |
 | **Operations** | Shipped | Loopback `serve` daemon, `doctor` diagnostics, live backups/exports/restores, and rebuildable retrieval indexes. |
-| **Packaging** | Shipped (unsigned) | Source execution (`Bun 1.3.14`), unsigned Linux x64 baseline CLI release archive, and ad-hoc signed Apple Silicon macOS `.dmg`/`.zip` for Mind OS Rune (`apps/mind-rune`). No npm package and no notarized installer. |
+| **Packaging** | Shipped (unsigned) | Source execution (`Bun 1.3.14`) and unsigned Linux x64 baseline CLI release archive. No npm package and no notarized installer. |
 | **Adaptive collaboration** | Roadmap (v2) | Deeper domain world models and task-aware collaboration through World Slices remain [v2 requirements](docs/v2-adaptive-collaboration.md). |
 
 ## What Kizuki is not

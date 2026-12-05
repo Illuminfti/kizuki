@@ -149,7 +149,7 @@ qualification remains unrun. Its v2 protected state saves the public native app
 configuration for background use. Unknown refresh outcomes survive restart and
 require `connect recover-x-api --source KEY` with the existing fields and history
 start to obtain a new browser grant; capture consent remains unchanged. WHOOP
-remains an unregistered component. After
+is not shipped or enrollable from this CLI. After
 `import`, claims are live and `tell --claim` can name them. Canon writing
 still requires a configured model; without one the sync rail leaves live
 claims unwritten and doctor says so. Optional TypeSafe Jev admission sits
@@ -161,9 +161,7 @@ deterministic release prerequisite, not a human stranger proof.
 
 Owner-only promote, `kizuki review` as the 1.0 daily surface, and
 "nothing writes canon except an owner-invoked promote".
-`docs/wave1/specs/llm-producer.md`, `docs/wave1/specs/serve-daemon.md`,
-`docs/wave1/specs/stranger-proof.md`, and
-`docs/wave1/specs/security-docs.md` are VOID as written.
+Retired wave1 lane specifications have been removed from the repository.
 
 ## Known limits
 

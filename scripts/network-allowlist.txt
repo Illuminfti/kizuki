@@ -143,4 +143,7 @@ packages/core/test/serve/http.test.ts:(toplevel).fetch#11:authenticated syntheti
 packages/core/test/serve/http.test.ts:(toplevel).fetch#12:authenticated synthetic loopback read against the standing serve endpoint
 packages/core/test/serve/http.test.ts:(toplevel).fetch#13:authenticated synthetic loopback read against the standing serve endpoint
 packages/core/test/serve/http.test.ts:(toplevel).fetch#14:authenticated synthetic loopback read against the standing serve endpoint
+packages/core/test/serve/http.test.ts:(toplevel).fetch#15:authenticated synthetic concurrent loopback health read during write pass
+packages/core/test/serve/http.test.ts:(toplevel).fetch#16:authenticated synthetic concurrent loopback search read during write pass
+packages/core/test/serve/http.test.ts:(toplevel).fetch#17:authenticated synthetic loopback get_page read verifying WAL visibility after write pass
 packages/memt/test/memt.test.ts:constructor.Bun.serve#1:synthetic loopback fake MemT server bound to 127.0.0.1 for engine tests

@@ -99,7 +99,7 @@ qualify every canon-writing workflow in a copied executable.
 The binaries do not automatically load `.env` or `bunfig.toml`. They do not
 contact a network endpoint by themselves. Network access remains limited to
 explicitly configured connectors and model endpoints. Local GGUF model files
-are not packaged. The embedded PostgreSQL/pgvector retrieval implementation
+are not packaged. The embedded native SQLite hybrid retrieval implementation
 and tokenizer are bundled; their presence does not configure a model or fetch
 model weights.
 

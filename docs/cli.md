@@ -1756,3 +1756,22 @@ rebuildable SQLite layer at `<vault>/.kizuki/ontology.sqlite`:
   compiled ontology in Apache Ossie-compatible YAML or JSON.
 - `ontology import --file FILE [--json]`: imports an Ossie YAML or JSON
   semantic model into the local ontology store.
+
+## history
+
+```text
+usage: kizuki history [log] [--limit N] [--branch NAME] [--since TIME] [--until TIME] [--json] | history snapshot [--name NAME] [--message TEXT] [--branch NAME] [--json] | history diff <from> <to> [--json] | history revert <ref-or-receipt-ids...> [--dry-run] [--apply] [--json]
+```
+
+Versioned memory history over vault canon receipts and snapshots:
+
+- `history [log] [--limit N] [--branch NAME] [--since TIME] [--until TIME] [--json]`:
+  lists recorded snapshots and canon receipts in reverse chronological order.
+- `history snapshot [--name NAME] [--message TEXT] [--branch NAME] [--json]`:
+  records an immutable point-in-time memory snapshot.
+- `history diff <from> <to> [--json]`: compares added, modified, and reverted
+  canon pages plus added and superseded claims between two snapshots, names,
+  timestamps, or receipt IDs.
+- `history revert <ref-or-receipt-ids...> [--dry-run] [--apply] [--json]`:
+  previews by default (`--dry-run`) or applies (`--apply`) an atomic batch
+  revert through Kizuki's receipt reverser.
