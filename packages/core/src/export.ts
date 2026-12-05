@@ -13,8 +13,9 @@ export type { PortableLocalAdapter } from "./portable-local";
 import { assertVaultMutationScope, withVaultMutationSync, type VaultMutationScope, type VaultMutationTarget } from "./vault/mutation-scope";
 import { canonReadGeneration, inspectCanonRecovery } from "./canon/write-intent";
 import { isRfc3339 } from "./util/time";
-import { sourcePolicyEpoch, inspectSourceGrant, sourceEventsAllowed, rebuildEventClasses, type SourceGrant } from "./ledger/source-grants";
+import { sourcePolicyEpoch, inspectSourceGrant, type SourceGrant } from "./ledger/source-grants";
 import { Database, constants as SQLITE_CONSTANTS } from "bun:sqlite";
+import { dlopen, FFIType } from "bun:ffi";
 import { openOwnedDirectory, OwnedDirectoryPublicationError, type OwnedDirectory, type OwnedDirectoryIdentity } from "./util/owned-directory";
 import {
   type Stats,
@@ -22,6 +23,7 @@ import {
   closeSync,
   constants,
   existsSync,
+  fdatasyncSync,
   fstatSync,
   fsyncSync,
   lstatSync,
@@ -86,7 +88,9 @@ import {
   restoreSourceSurvivorLineageRow,
   sourceSurvivorLineageExportRows,
 } from "./ledger/canon-source-survivor-lineage";
-import { eventFromRow, parseEventRecord, type LegacyEventRecord } from "./ledger/event-record";
+import { rebuildEventClasses } from "./ledger/source-grants";
+import { computeOriginBinding } from "./ledger/event-origin-binding";
+import { EventRecordError, eventFromRow, parseEventRecord, type LegacyEventRecord } from "./ledger/event-record";
 import { bindLegacyEventOrigins, installEventIdentityGuards } from "./ledger/event-identity-schema";
 import { readSchemaVersion } from "./ledger/integrity";
 import { bindStoredEventPurgeProofs, findMismatchedEventPurgeProof, PURGE_SCHEMA_VERSION } from "./ledger/purge-schema";
@@ -540,6 +544,72 @@ function sqliteSchemaCookie(db: Database): number {
   return row.schema_version;
 }
 
+const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const SYNC_FILE_RANGE_WRITE = 2;
+const SYNC_FILE_RANGE_WAIT_AFTER = 4;
+const linuxSyncFileRange = (() => {
+  if (process.platform !== "linux") return null;
+  try {
+    const lib = dlopen("libc.so.6", {
+      sync_file_range: { args: [FFIType.i32, FFIType.i64, FFIType.i64, FFIType.u32], returns: FFIType.i32 },
+    });
+    return lib.symbols.sync_file_range;
+  } catch {
+    return null;
+  }
+})();
+
+/** Coalesces staging writeback and directory syncs without blocking on unrelated filesystem writes. */
+class StagingSyncBatch {
+  private readonly dirs = new Set<string>();
+  private readonly nonEmptyFiles: string[] = [];
+
+  constructor(rootDir?: string) {
+    if (rootDir !== undefined) this.dirs.add(rootDir);
+  }
+
+  trackDir(dir: string): void {
+    this.dirs.add(dir);
+  }
+
+  trackFile(fd: number, path: string, size: number): void {
+    this.dirs.add(dirname(path));
+    if (size > 0) {
+      if (linuxSyncFileRange !== null) {
+        linuxSyncFileRange(fd, 0n, 0n, SYNC_FILE_RANGE_WRITE);
+      }
+      this.nonEmptyFiles.push(path);
+    }
+  }
+
+  flush(): void {
+    if (linuxSyncFileRange !== null) {
+      for (const path of this.nonEmptyFiles) {
+        const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+        try {
+          linuxSyncFileRange(fd, 0n, 0n, SYNC_FILE_RANGE_WAIT_AFTER);
+        } finally {
+          closeSync(fd);
+        }
+      }
+    }
+    for (const dir of this.dirs) {
+      fsyncDirectory(dir);
+    }
+    for (const path of this.nonEmptyFiles) {
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        if (linuxSyncFileRange !== null) fdatasyncSync(fd);
+        else fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    }
+    this.dirs.clear();
+    this.nonEmptyFiles.length = 0;
+  }
+}
+
 function writeAll(fd: number, bytes: Uint8Array): void {
   let offset = 0;
   while (offset < bytes.byteLength) {
@@ -558,7 +628,7 @@ function fsyncDirectory(directory: string): void {
   }
 }
 
-function mkdirPrivate(path: string): void {
+function mkdirPrivate(path: string, syncBatch?: StagingSyncBatch): void {
   if (existsSync(path)) {
     if (!statSync(path).isDirectory()) {
       throw new Error(`backup path is not a directory: ${path}`);
@@ -566,17 +636,19 @@ function mkdirPrivate(path: string): void {
     return;
   }
   const parent = dirname(path);
-  if (parent !== path && !existsSync(parent)) mkdirPrivate(parent);
+  if (parent !== path && !existsSync(parent)) mkdirPrivate(parent, syncBatch);
   mkdirSync(path, { mode: DIR_MODE });
   chmodSync(path, DIR_MODE);
+  syncBatch?.trackDir(path);
 }
 
-function writePrivateFile(path: string, bytes: Uint8Array): void {
-  mkdirPrivate(dirname(path));
+function writePrivateFile(path: string, bytes: Uint8Array, syncBatch?: StagingSyncBatch): void {
+  mkdirPrivate(dirname(path), syncBatch);
   const fd = openSync(path, "wx", FILE_MODE);
   try {
     writeAll(fd, bytes);
-    fsyncSync(fd);
+    if (syncBatch !== undefined) syncBatch.trackFile(fd, path, bytes.byteLength);
+    else fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
@@ -587,11 +659,14 @@ function copyHashed(
   source: string,
   destination: string,
   expected?: { sha256: string; size: number },
+  syncTarget?: StagingSyncBatch | false,
+  sharedBuf?: Buffer,
 ): { sha256: string; size: number } {
   if (expected !== undefined && (!Number.isSafeInteger(expected.size) || expected.size < 0)) {
     throw new Error(INVENTORY_CHANGED);
   }
-  mkdirPrivate(dirname(destination));
+  const batch = syncTarget instanceof StagingSyncBatch ? syncTarget : undefined;
+  mkdirPrivate(dirname(destination), batch);
   const hasher = new Bun.CryptoHasher("sha256");
   const input = openSync(source, constants.O_RDONLY | constants.O_NOFOLLOW);
   let output: number | undefined;
@@ -599,7 +674,7 @@ function copyHashed(
   try {
     requireSingleLinkRegularFile(input);
     output = openSync(destination, "wx", FILE_MODE);
-    const buf = Buffer.alloc(CHUNK);
+    const buf = sharedBuf ?? Buffer.alloc(CHUNK);
     let read = readSync(input, buf);
     while (read > 0) {
       const slice = buf.subarray(0, read);
@@ -612,7 +687,8 @@ function copyHashed(
       read = readSync(input, buf);
     }
     requireSingleLinkRegularFile(input);
-    fsyncSync(output);
+    if (batch !== undefined) batch.trackFile(output, destination, size);
+    else if (syncTarget !== false) fsyncSync(output);
   } finally {
     closeSync(input);
     if (output !== undefined) closeSync(output);
@@ -631,12 +707,12 @@ function requireSingleLinkRegularFile(fd: number): Stats {
   return info;
 }
 
-function hashFile(path: string): { sha256: string; size: number } {
+function hashFile(path: string, sharedBuf?: Buffer): { sha256: string; size: number } {
   const hasher = new Bun.CryptoHasher("sha256");
   const fd = openSync(path, "r");
   let size = 0;
   try {
-    const buf = Buffer.alloc(CHUNK);
+    const buf = sharedBuf ?? Buffer.alloc(CHUNK);
     let read = readSync(fd, buf);
     while (read > 0) {
       hasher.update(buf.subarray(0, read));
@@ -940,34 +1016,6 @@ function supportedSchemaVersions(ledgerVersion = LEDGER_SCHEMA_VERSION): BackupS
   };
 }
 
-function eventRecord(row: EventRow): Record<string, unknown> {
-  return {
-    schema: "kizuki.event/v1",
-    event_id: row.event_id,
-    connector_id: row.connector_id,
-    source_record_id: row.source_record_id,
-    kind: row.kind,
-    occurred_at: row.occurred_at,
-    observed_at: row.observed_at,
-    text: row.text,
-    subjects: JSON.parse(row.subjects) as unknown,
-    ...(row.sensitivity_hint === null
-      ? {}
-      : { sensitivity_hint: row.sensitivity_hint }),
-    deleted: row.deleted === 1,
-    attachments: JSON.parse(row.attachments) as unknown,
-    metadata: JSON.parse(row.metadata) as unknown,
-    content_hash: row.content_hash,
-    content_hash_version: row.content_hash_version,
-    text_hash: row.text_hash,
-    origin: row.origin,
-    origin_binding_version: row.origin_binding_version,
-    origin_binding_kind: row.origin_binding_kind,
-    origin_binding: row.origin_binding,
-    accepted_at: row.accepted_at,
-  };
-}
-
 function backupEventRecord(
   raw: Record<string, unknown>,
   format: "legacy" | "current",
@@ -1015,239 +1063,86 @@ function claimRecord(row: ClaimRow): Record<string, unknown> {
   };
 }
 
-function* pageEvents(
+function validatedEventRecord(event: CaptureEvent, acceptedAt: string): Record<string, unknown> {
+  return {
+    schema: "kizuki.event/v1",
+    event_id: event.event_id,
+    connector_id: event.connector_id,
+    source_record_id: event.source_record_id,
+    kind: event.kind,
+    occurred_at: event.occurred_at,
+    observed_at: event.observed_at,
+    text: event.text,
+    subjects: event.subjects,
+    ...(event.sensitivity_hint === undefined ? {} : { sensitivity_hint: event.sensitivity_hint }),
+    deleted: event.deleted,
+    attachments: event.attachments,
+    metadata: event.metadata,
+    content_hash: event.content_hash,
+    content_hash_version: event.content_hash_version,
+    text_hash: event.text_hash,
+    origin: event.origin,
+    origin_binding_version: event.origin_binding_version,
+    origin_binding_kind: event.origin_binding_kind,
+    origin_binding: event.origin_binding,
+    accepted_at: acceptedAt,
+  };
+}
+
+function* pageValidatedEvents(
   db: Database,
   snapshot: BackupSnapshot,
 ): Generator<Record<string, unknown>> {
-  if (snapshot.last_event_id === null || snapshot.last_accepted_at === null) {
-    return;
-  }
-  const capAt = snapshot.last_accepted_at;
-  const capId = snapshot.last_event_id;
-  let cursor: { accepted_at: string; event_id: string } | null = null;
-  while (true) {
-    let rows: EventRow[];
-    if (cursor === null) {
-      rows = db
-        .query<EventRow, [string, string, string, number]>(
-          `SELECT ${EVENT_COLUMNS} FROM events
-           WHERE accepted_at < ?
-              OR (accepted_at = ? AND event_id <= ?)
-           ORDER BY accepted_at, event_id LIMIT ?`,
-        )
-        .all(capAt, capAt, capId, PAGE);
-    } else {
-      rows = db
-        .query<EventRow, [string, string, string, string, string, string, number]>(
-          `SELECT ${EVENT_COLUMNS} FROM events
-           WHERE (accepted_at > ?
-              OR (accepted_at = ? AND event_id > ?))
-             AND (accepted_at < ?
-              OR (accepted_at = ? AND event_id <= ?))
-           ORDER BY accepted_at, event_id LIMIT ?`,
-        )
-        .all(
-          cursor.accepted_at,
-          cursor.accepted_at,
-          cursor.event_id,
-          capAt,
-          capAt,
-          capId,
-          PAGE,
-        );
-    }
-    if (rows.length === 0) break;
-    for (const row of rows) yield eventRecord(row);
-    const last: EventRow | undefined = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    cursor = { accepted_at: last.accepted_at, event_id: last.event_id };
+  if (snapshot.last_event_id === null || snapshot.last_accepted_at === null) return;
+  const rows = db.query<EventRow, [string, string]>(
+    `SELECT ${EVENT_COLUMNS} FROM events
+     WHERE (accepted_at, event_id) <= (?, ?)
+     ORDER BY accepted_at, event_id`,
+  ).iterate(snapshot.last_accepted_at, snapshot.last_event_id);
+  for (const row of rows) {
+    const validated = eventFromRow(row, db);
+    yield validatedEventRecord(validated, row.accepted_at);
   }
 }
 
 function* pageMachineByteIntents(db: Database): Generator<MachineByteIntentRow> {
-  let after = "";
-  while (true) {
-    const rows = db
-      .query<MachineByteIntentRow, [string, number]>(
-        `SELECT receipt_id, before_hash, after_hash
-         FROM canon_machine_byte_intents
-         WHERE receipt_id > ?
-         ORDER BY receipt_id
-         LIMIT ?`,
-      )
-      .all(after, PAGE);
-    if (rows.length === 0) return;
-    yield* rows;
-    if (rows.length < PAGE) return;
-    after = rows.at(-1)!.receipt_id;
-  }
-}
-
-function validateExportEventOrigins(db: Database, snapshot: BackupSnapshot): void {
-  if (snapshot.last_event_id === null || snapshot.last_accepted_at === null) return;
-  const capAt = snapshot.last_accepted_at;
-  const capId = snapshot.last_event_id;
-  let cursor: { accepted_at: string; event_id: string } | null = null;
-  while (true) {
-    const rows: EventRow[] = cursor === null
-      ? db.query<EventRow, [string, string, string, number]>(
-          `SELECT ${EVENT_COLUMNS} FROM events
-           WHERE accepted_at < ? OR (accepted_at = ? AND event_id <= ?)
-           ORDER BY accepted_at, event_id LIMIT ?`,
-        ).all(capAt, capAt, capId, PAGE)
-      : db.query<EventRow, [string, string, string, string, string, string, number]>(
-          `SELECT ${EVENT_COLUMNS} FROM events
-           WHERE (accepted_at > ? OR (accepted_at = ? AND event_id > ?))
-             AND (accepted_at < ? OR (accepted_at = ? AND event_id <= ?))
-           ORDER BY accepted_at, event_id LIMIT ?`,
-        ).all(cursor.accepted_at, cursor.accepted_at, cursor.event_id, capAt, capAt, capId, PAGE);
-    if (rows.length === 0) return;
-    for (const row of rows) {
-      eventFromRow(row, db);
-    }
-    if (rows.length < PAGE) return;
-    const last: EventRow = rows.at(-1)!;
-    cursor = { accepted_at: last.accepted_at, event_id: last.event_id };
-  }
+  yield* db.query<MachineByteIntentRow, []>(
+    "SELECT receipt_id, before_hash, after_hash FROM canon_machine_byte_intents ORDER BY receipt_id",
+  ).iterate();
 }
 
 function* pagePurges(db: Database): Generator<PurgeRow> {
-  let cursor: { purged_at: string; receipt_id: string } | null = null;
-  while (true) {
-    let rows: PurgeRow[];
-    if (cursor === null) {
-      rows = db
-        .query<PurgeRow, [number]>(
-          `SELECT receipt_id, event_id, connector_id, reason, purged_at, proof_digest
-           FROM event_purges ORDER BY purged_at, receipt_id LIMIT ?`,
-        )
-        .all(PAGE);
-    } else {
-      rows = db
-        .query<PurgeRow, [string, string, string, number]>(
-          `SELECT receipt_id, event_id, connector_id, reason, purged_at, proof_digest
-           FROM event_purges
-           WHERE purged_at > ?
-              OR (purged_at = ? AND receipt_id > ?)
-           ORDER BY purged_at, receipt_id LIMIT ?`,
-        )
-        .all(cursor.purged_at, cursor.purged_at, cursor.receipt_id, PAGE);
-    }
-    if (rows.length === 0) break;
-    yield* rows;
-    const last: PurgeRow | undefined = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    cursor = { purged_at: last.purged_at, receipt_id: last.receipt_id };
-  }
+  yield* db.query<PurgeRow, []>(
+    "SELECT receipt_id, event_id, connector_id, reason, purged_at, proof_digest FROM event_purges ORDER BY purged_at, receipt_id",
+  ).iterate();
 }
 
 function* pagePurgeProofs(db: Database): Generator<PurgeProofRow> {
   if (!tableExists(db, "event_purge_proofs")) return;
-  let after = "";
-  while (true) {
-    const rows = db
-      .query<PurgeProofRow, [string, number]>(
-        `SELECT receipt_id, content_hash, source_record_id, selector_kind FROM event_purge_proofs
-         WHERE receipt_id > ? ORDER BY receipt_id LIMIT ?`,
-      )
-      .all(after, PAGE);
-    if (rows.length === 0) break;
-    yield* rows;
-    const last = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    after = last.receipt_id;
-  }
+  yield* db.query<PurgeProofRow, []>(
+    "SELECT receipt_id, content_hash, source_record_id, selector_kind FROM event_purge_proofs ORDER BY receipt_id",
+  ).iterate();
 }
 
 function* pageClaims(db: Database): Generator<Record<string, unknown>> {
   if (!tableExists(db, "claims")) return;
-  let cursor: { created_at: string; claim_id: string } | null = null;
-  while (true) {
-    let rows: ClaimRow[];
-    if (cursor === null) {
-      rows = db
-        .query<ClaimRow, [number]>(
-          "SELECT * FROM claims ORDER BY created_at, claim_id LIMIT ?",
-        )
-        .all(PAGE);
-    } else {
-      rows = db
-        .query<ClaimRow, [string, string, string, number]>(
-          `SELECT * FROM claims
-           WHERE created_at > ?
-              OR (created_at = ? AND claim_id > ?)
-           ORDER BY created_at, claim_id LIMIT ?`,
-        )
-        .all(cursor.created_at, cursor.created_at, cursor.claim_id, PAGE);
-    }
-    if (rows.length === 0) break;
-    for (const row of rows) yield {...claimRecord(row),is_world_typed:(row as ClaimRow & {is_world_typed?:number}).is_world_typed??0};
-    const last: ClaimRow | undefined = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    cursor = { created_at: last.created_at, claim_id: last.claim_id };
+  for (const row of db.query<ClaimRow & { is_world_typed?: number }, []>("SELECT * FROM claims ORDER BY created_at, claim_id").iterate()) {
+    yield { ...claimRecord(row), is_world_typed: row.is_world_typed ?? 0 };
   }
 }
 
 function* pageSupersessions(db: Database): Generator<SupersessionRow> {
   if (!tableExists(db, "claim_supersessions")) return;
-  let cursor: { winner: string; loser: string } | null = null;
-  while (true) {
-    let rows: SupersessionRow[];
-    if (cursor === null) {
-      rows = db
-        .query<SupersessionRow, [number]>(
-          `SELECT winner, loser, rule, prior_valid_to, receipt_id, at
-           FROM claim_supersessions ORDER BY winner, loser LIMIT ?`,
-        )
-        .all(PAGE);
-    } else {
-      rows = db
-        .query<SupersessionRow, [string, string, string, number]>(
-          `SELECT winner, loser, rule, prior_valid_to, receipt_id, at
-           FROM claim_supersessions
-           WHERE winner > ?
-              OR (winner = ? AND loser > ?)
-           ORDER BY winner, loser LIMIT ?`,
-        )
-        .all(cursor.winner, cursor.winner, cursor.loser, PAGE);
-    }
-    if (rows.length === 0) break;
-    yield* rows;
-    const last: SupersessionRow | undefined = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    cursor = { winner: last.winner, loser: last.loser };
-  }
+  yield* db.query<SupersessionRow, []>(
+    "SELECT winner, loser, rule, prior_valid_to, receipt_id, at FROM claim_supersessions ORDER BY winner, loser",
+  ).iterate();
 }
 
 function* pageBindings(db: Database): Generator<BindingRow> {
   if (!tableExists(db, "claim_bindings")) return;
-  let cursor: { claim_key: string; page_id: string } | null = null;
-  while (true) {
-    let rows: BindingRow[];
-    if (cursor === null) {
-      rows = db
-        .query<BindingRow, [number]>(
-          `SELECT claim_key, page_id, bound_at
-           FROM claim_bindings ORDER BY claim_key, page_id LIMIT ?`,
-        )
-        .all(PAGE);
-    } else {
-      rows = db
-        .query<BindingRow, [string, string, string, number]>(
-          `SELECT claim_key, page_id, bound_at
-           FROM claim_bindings
-           WHERE claim_key > ?
-              OR (claim_key = ? AND page_id > ?)
-           ORDER BY claim_key, page_id LIMIT ?`,
-        )
-        .all(cursor.claim_key, cursor.claim_key, cursor.page_id, PAGE);
-    }
-    if (rows.length === 0) break;
-    yield* rows;
-    const last: BindingRow | undefined = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    cursor = { claim_key: last.claim_key, page_id: last.page_id };
-  }
+  yield* db.query<BindingRow, []>(
+    "SELECT claim_key, page_id, bound_at FROM claim_bindings ORDER BY claim_key, page_id",
+  ).iterate();
 }
 
 /**
@@ -1259,60 +1154,19 @@ function* pageBindings(db: Database): Generator<BindingRow> {
  */
 function* pageClaimV2Semantics(db: Database): Generator<ClaimV2SemanticRow> {
   if (!tableExists(db, "claim_v2_semantics")) return;
-  let cursor: string | null = null;
-  while (true) {
-    const rows: ClaimV2SemanticRow[] = cursor === null
-      ? db.query<ClaimV2SemanticRow, [number]>(
-          "SELECT * FROM claim_v2_semantics ORDER BY claim_id LIMIT ?",
-        ).all(PAGE)
-      : db.query<ClaimV2SemanticRow, [string, number]>(
-          "SELECT * FROM claim_v2_semantics WHERE claim_id > ? ORDER BY claim_id LIMIT ?",
-        ).all(cursor, PAGE);
-    if (rows.length === 0) break;
-    yield* rows;
-    if (rows.length < PAGE) break;
-    cursor = rows.at(-1)!.claim_id;
-  }
+  yield* db.query<ClaimV2SemanticRow, []>("SELECT * FROM claim_v2_semantics ORDER BY claim_id").iterate();
 }
 
 function* pageClaimV2Support(db: Database): Generator<ClaimV2SupportRow> {
   if (!tableExists(db, "claim_v2_support")) return;
-  let cursor: string | null = null;
-  while (true) {
-    const rows: ClaimV2SupportRow[] = cursor === null
-      ? db.query<ClaimV2SupportRow, [number]>(
-          "SELECT * FROM claim_v2_support ORDER BY support_key LIMIT ?",
-        ).all(PAGE)
-      : db.query<ClaimV2SupportRow, [string, number]>(
-          "SELECT * FROM claim_v2_support WHERE support_key > ? ORDER BY support_key LIMIT ?",
-        ).all(cursor, PAGE);
-    if (rows.length === 0) break;
-    yield* rows;
-    if (rows.length < PAGE) break;
-    cursor = rows.at(-1)!.support_key;
-  }
+  yield* db.query<ClaimV2SupportRow, []>("SELECT * FROM claim_v2_support ORDER BY support_key").iterate();
 }
 
 function* pageClaimV2SupportEvents(db: Database): Generator<ClaimV2SupportEventRow> {
   if (!tableExists(db, "claim_v2_support_events")) return;
-  let cursor: { support_key: string; event_id: string } | null = null;
-  while (true) {
-    const rows: ClaimV2SupportEventRow[] = cursor === null
-      ? db.query<ClaimV2SupportEventRow, [number]>(
-          `SELECT support_key, event_id, event_content_hash FROM claim_v2_support_events
-           ORDER BY support_key, event_id LIMIT ?`,
-        ).all(PAGE)
-      : db.query<ClaimV2SupportEventRow, [string, string, string, number]>(
-          `SELECT support_key, event_id, event_content_hash FROM claim_v2_support_events
-           WHERE support_key > ? OR (support_key = ? AND event_id > ?)
-           ORDER BY support_key, event_id LIMIT ?`,
-        ).all(cursor.support_key, cursor.support_key, cursor.event_id, PAGE);
-    if (rows.length === 0) break;
-    yield* rows;
-    if (rows.length < PAGE) break;
-    const last = rows.at(-1)!;
-    cursor = { support_key: last.support_key, event_id: last.event_id };
-  }
+  yield* db.query<ClaimV2SupportEventRow, []>(
+    "SELECT support_key, event_id, event_content_hash FROM claim_v2_support_events ORDER BY support_key, event_id",
+  ).iterate();
 }
 
 function* pageIdentityLinks(db: Database): Generator<Record<string, unknown>> {
@@ -1327,33 +1181,9 @@ function* pageIdentityLinks(db: Database): Generator<Record<string, unknown>> {
 
 function* pageConnectorSensitivity(db: Database): Generator<SensitivityRow> {
   if (!tableExists(db, "connector_sensitivity")) return;
-  let after: { connector_id: string; source_key: string } | null = null;
-  while (true) {
-    let rows: SensitivityRow[];
-    if (after === null) {
-      rows = db
-        .query<SensitivityRow, [number]>(
-          `SELECT connector_id, source_key, default_sensitivity, floor, set_by, at
-           FROM connector_sensitivity ORDER BY connector_id, source_key LIMIT ?`,
-        )
-        .all(PAGE);
-    } else {
-      rows = db
-        .query<SensitivityRow, [string, string, string, number]>(
-          `SELECT connector_id, source_key, default_sensitivity, floor, set_by, at
-           FROM connector_sensitivity
-           WHERE connector_id > ?
-              OR (connector_id = ? AND source_key > ?)
-           ORDER BY connector_id, source_key LIMIT ?`,
-        )
-        .all(after.connector_id, after.connector_id, after.source_key, PAGE);
-    }
-    if (rows.length === 0) break;
-    yield* rows;
-    const last: SensitivityRow | undefined = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    after = { connector_id: last.connector_id, source_key: last.source_key };
-  }
+  yield* db.query<SensitivityRow, []>(
+    "SELECT connector_id, source_key, default_sensitivity, floor, set_by, at FROM connector_sensitivity ORDER BY connector_id, source_key",
+  ).iterate();
 }
 
 function receiptRecord(row: CanonReceiptRow): Record<string, unknown> {
@@ -1365,30 +1195,8 @@ function receiptRecord(row: CanonReceiptRow): Record<string, unknown> {
 
 function* pageReceipts(db: Database): Generator<Record<string, unknown>> {
   if (!tableExists(db, "canon_receipts")) return;
-  let cursor: { at: string; receipt_id: string } | null = null;
-  while (true) {
-    let rows: CanonReceiptRow[];
-    if (cursor === null) {
-      rows = db
-        .query<CanonReceiptRow, [number]>(
-          "SELECT * FROM canon_receipts ORDER BY COALESCE(at,erased_at), receipt_id LIMIT ?",
-        )
-        .all(PAGE);
-    } else {
-      rows = db
-        .query<CanonReceiptRow, [string, string, string, number]>(
-          `SELECT * FROM canon_receipts
-           WHERE COALESCE(at,erased_at) > ?
-              OR (COALESCE(at,erased_at) = ? AND receipt_id > ?)
-           ORDER BY COALESCE(at,erased_at), receipt_id LIMIT ?`,
-        )
-        .all(cursor.at, cursor.at, cursor.receipt_id, PAGE);
-    }
-    if (rows.length === 0) break;
-    for (const row of rows) yield receiptRecord(row);
-    const last: CanonReceiptRow | undefined = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    cursor = { at: last.at ?? last.erased_at!, receipt_id: last.receipt_id };
+  for (const row of db.query<CanonReceiptRow, []>("SELECT * FROM canon_receipts ORDER BY COALESCE(at,erased_at), receipt_id").iterate()) {
+    yield receiptRecord(row);
   }
 }
 
@@ -1396,148 +1204,61 @@ const CONNECTION_RECOVERY_WARNING = "restored connection history is disconnected
 
 function* pageConnections(db: Database, portableKeys: ReadonlySet<string> = new Set()): Generator<Record<string, unknown>> {
   const disconnectedAt = new Date().toISOString();
-  let after: { connector_id: string; source_key: string } | null = null;
-  while (true) {
-    let rows: ConnectionRow[];
-    if (after === null) {
-      rows = db
-        .query<ConnectionRow, [number]>(
-          `SELECT connector_id, source_key, connected_at, disconnected_at,
-                  implementation_version, consent_required
-           FROM connections
-           ORDER BY connector_id, source_key LIMIT ?`,
-        )
-        .all(PAGE);
-    } else {
-      rows = db
-        .query<ConnectionRow, [string, string, string, number]>(
-          `SELECT connector_id, source_key, connected_at, disconnected_at,
-                  implementation_version, consent_required
-           FROM connections
-           WHERE connector_id > ?
-              OR (connector_id = ? AND source_key > ?)
-           ORDER BY connector_id, source_key LIMIT ?`,
-        )
-        .all(after.connector_id, after.connector_id, after.source_key, PAGE);
-    }
-    if (rows.length === 0) break;
-    for (const row of rows) {
-      yield {
-        connector_id: row.connector_id,
-        source_key: row.source_key,
-        config: JSON.parse(NULL_CONNECTION_CONFIG) as unknown,
-        secret_refs: [],
-        connected_at: row.connected_at,
-        disconnected_at: portableKeys.has(row.source_key) ? row.disconnected_at : row.disconnected_at ?? disconnectedAt,
-        implementation_version: row.implementation_version,
-        consent_required: row.consent_required,
-      };
-    }
-    const last: ConnectionRow | undefined = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    after = { connector_id: last.connector_id, source_key: last.source_key };
+  const nullConfig = JSON.parse(NULL_CONNECTION_CONFIG) as unknown;
+  for (const row of db.query<ConnectionRow, []>(
+    "SELECT connector_id, source_key, connected_at, disconnected_at, implementation_version, consent_required FROM connections ORDER BY connector_id, source_key",
+  ).iterate()) {
+    yield {
+      connector_id: row.connector_id,
+      source_key: row.source_key,
+      config: nullConfig,
+      secret_refs: [],
+      connected_at: row.connected_at,
+      disconnected_at: portableKeys.has(row.source_key) ? row.disconnected_at : row.disconnected_at ?? disconnectedAt,
+      implementation_version: row.implementation_version,
+      consent_required: row.consent_required,
+    };
   }
 }
 
 function* pageCheckpoints(db: Database): Generator<Record<string, unknown>> {
-  let after: { connector_id: string; source_key: string } | null = null;
-  while (true) {
-    let rows: CheckpointRow[];
-    if (after === null) {
-      rows = db
-        .query<CheckpointRow, [number]>(
-          `SELECT * FROM checkpoints
-           ORDER BY connector_id, source_key LIMIT ?`,
-        )
-        .all(PAGE);
-    } else {
-      rows = db
-        .query<CheckpointRow, [string, string, string, number]>(
-          `SELECT * FROM checkpoints
-           WHERE connector_id > ?
-              OR (connector_id = ? AND source_key > ?)
-           ORDER BY connector_id, source_key LIMIT ?`,
-        )
-        .all(after.connector_id, after.connector_id, after.source_key, PAGE);
-    }
-    if (rows.length === 0) break;
-    for (const row of rows) {
-      yield {
-        connector_id: row.connector_id,
-        source_key: row.source_key,
-        cursor: row.cursor,
-        mode: row.mode,
-        updated_at: row.updated_at,
-        last_run_at: row.last_run_at,
-        last_result: JSON.parse(row.last_result) as unknown,
-        backfill_complete: row.backfill_complete === 1 ? 1 : 0,
-        backfill_cursor: row.backfill_cursor,
-        sync_cursor: row.sync_cursor,
-      };
-    }
-    const last: CheckpointRow | undefined = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    after = { connector_id: last.connector_id, source_key: last.source_key };
+  for (const row of db.query<CheckpointRow, []>("SELECT * FROM checkpoints ORDER BY connector_id, source_key").iterate()) {
+    yield {
+      connector_id: row.connector_id,
+      source_key: row.source_key,
+      cursor: row.cursor,
+      mode: row.mode,
+      updated_at: row.updated_at,
+      last_run_at: row.last_run_at,
+      last_result: JSON.parse(row.last_result) as unknown,
+      backfill_complete: row.backfill_complete === 1 ? 1 : 0,
+      backfill_cursor: row.backfill_cursor,
+      sync_cursor: row.sync_cursor,
+    };
   }
 }
 
 function* pageRailCursors(db: Database): Generator<RailCursorRow> {
-  let after: { rail: string; source_key: string } | null = null;
-  while (true) {
-    let rows: RailCursorRow[];
-    if (after === null) {
-      rows = db
-        .query<RailCursorRow, [number]>(
-          `SELECT rail, source_key, cursor, updated_at FROM rail_cursors
-           ORDER BY rail, source_key LIMIT ?`,
-        )
-        .all(PAGE);
-    } else {
-      rows = db
-        .query<RailCursorRow, [string, string, string, number]>(
-          `SELECT rail, source_key, cursor, updated_at FROM rail_cursors
-           WHERE rail > ?
-              OR (rail = ? AND source_key > ?)
-           ORDER BY rail, source_key LIMIT ?`,
-        )
-        .all(after.rail, after.rail, after.source_key, PAGE);
-    }
-    if (rows.length === 0) break;
-    yield* rows;
-    const last: RailCursorRow | undefined = rows.at(-1);
-    if (last === undefined || rows.length < PAGE) break;
-    after = { rail: last.rail, source_key: last.source_key };
-  }
+  yield* db.query<RailCursorRow, []>(
+    "SELECT rail, source_key, cursor, updated_at FROM rail_cursors ORDER BY rail, source_key",
+  ).iterate();
 }
 
 function* pageDeferredInputs(db: Database): Generator<DeferredInputRow> {
   if (!tableExists(db, "extract_deferred_inputs")) return;
-  let after = "";
-  while (true) {
-    const rows = db.query<DeferredInputRow, [string, number]>(
-      `SELECT event_id,source_key,checked_revision,checked_binding_digest
-         FROM extract_deferred_inputs WHERE event_id>? ORDER BY event_id LIMIT ?`,
-    ).all(after, PAGE);
-    if (rows.length === 0) return;
-    yield* rows;
-    if (rows.length < PAGE) return;
-    after = rows.at(-1)!.event_id;
-  }
+  yield* db.query<DeferredInputRow, []>(
+    "SELECT event_id,source_key,checked_revision,checked_binding_digest FROM extract_deferred_inputs ORDER BY event_id",
+  ).iterate();
 }
 
 function* pageOversizedRecords(db: Database): Generator<OversizedRecordRow> {
   if (!tableExists(db, "extract_oversized_records")) return;
-  let after = "";
-  while (true) {
-    const rows = db.query<OversizedRecordRow, [string, number]>(
-      `SELECT event_id,status,chars,done_utf16,pending_end_utf16,updated_at${readSchemaVersion(db) >= 48 ? ",replay_operation_id" : ""}
-         FROM extract_oversized_records WHERE event_id>? ORDER BY event_id LIMIT ?`,
-    ).all(after, PAGE);
-    if (rows.length === 0) return;
-    yield* rows;
-    if (rows.length < PAGE) return;
-    after = rows.at(-1)!.event_id;
-  }
+  const cols = readSchemaVersion(db) >= 48
+    ? "event_id,status,chars,done_utf16,pending_end_utf16,updated_at,replay_operation_id"
+    : "event_id,status,chars,done_utf16,pending_end_utf16,updated_at";
+  yield* db.query<OversizedRecordRow, []>(
+    `SELECT ${cols} FROM extract_oversized_records ORDER BY event_id`,
+  ).iterate();
 }
 
 function* pendingExtractBatch(db: Database): Generator<ExtractBatchRow> {
@@ -1555,36 +1276,118 @@ function writeJsonl(
   path: string,
   rows: Iterable<unknown>,
   signal?: AbortSignal,
-): number {
-  mkdirPrivate(dirname(path));
+  syncBatch?: StagingSyncBatch,
+): { count: number; sha256: string; size: number } {
+  mkdirPrivate(dirname(path), syncBatch);
   const fd = openSync(path, "wx", FILE_MODE);
+  const hasher = new Bun.CryptoHasher("sha256");
   let count = 0;
+  let size = 0;
+  const pending: string[] = [];
+  let pendingChars = 0;
+  const flushBuffer = (): void => {
+    if (pending.length === 0) return;
+    const chunk = Buffer.from(pending.join(""));
+    pending.length = 0;
+    pendingChars = 0;
+    hasher.update(chunk);
+    writeAll(fd, chunk);
+    size += chunk.byteLength;
+  };
   try {
     for (const row of rows) {
       throwIfAborted(signal);
       refuseSecrets(row, path);
-      writeAll(fd, Buffer.from(`${JSON.stringify(row)}\n`));
+      const line = `${JSON.stringify(row)}\n`;
+      pending.push(line);
+      pendingChars += line.length;
       count += 1;
+      if (pendingChars >= CHUNK) flushBuffer();
     }
-    fsyncSync(fd);
+    flushBuffer();
+    if (syncBatch !== undefined) syncBatch.trackFile(fd, path, size);
+    else fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
   chmodSync(path, FILE_MODE);
-  return count;
+  return { count, sha256: hasher.digest("hex"), size };
 }
 
 function refuseSecrets(value: unknown, path: string): void {
   if (typeof value !== "object" || value === null) return;
   if (Array.isArray(value)) {
-    for (const item of value) refuseSecrets(item, path);
+    for (let i = 0; i < value.length; i++) refuseSecrets(value[i], path);
     return;
   }
-  for (const [key, nested] of Object.entries(value)) {
+  const obj = value as Record<string, unknown>;
+  for (const key in obj) {
+    if (!Object.hasOwn(obj, key)) continue;
     if (FORBIDDEN_KEYS.has(key)) {
       throw new Error(`backup refused a credential field in ${path}`);
     }
-    refuseSecrets(nested, path);
+    const nested = obj[key];
+    if (typeof nested === "object" && nested !== null) refuseSecrets(nested, path);
+  }
+}
+
+function verifyEmptyStream(path: string, expected: { sha256: string; size: number }): void {
+  const input = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = requireSingleLinkRegularFile(input);
+    const probe = Buffer.alloc(1);
+    const read = readSync(input, probe);
+    requireSingleLinkRegularFile(input);
+    if (info.size !== 0 || read !== 0 || expected.sha256 !== EMPTY_SHA256) {
+      throw new Error(INVENTORY_CHANGED);
+    }
+  } finally {
+    closeSync(input);
+  }
+}
+
+const INLINE_JSONL_MAX_BYTES = 131_072;
+
+function readVerifiedSmallStream(
+  path: string,
+  expected: { sha256: string; size: number },
+): Buffer {
+  const input = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const hasher = new Bun.CryptoHasher("sha256");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    requireSingleLinkRegularFile(input);
+    const buf = Buffer.alloc(CHUNK);
+    let read = readSync(input, buf);
+    while (read > 0) {
+      if (size + read > expected.size) throw new Error(INVENTORY_CHANGED);
+      const copy = Buffer.from(buf.subarray(0, read));
+      hasher.update(copy);
+      chunks.push(copy);
+      size += read;
+      read = readSync(input, buf);
+    }
+    requireSingleLinkRegularFile(input);
+  } finally {
+    closeSync(input);
+  }
+  if (size !== expected.size || hasher.digest("hex") !== expected.sha256) {
+    throw new Error(INVENTORY_CHANGED);
+  }
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
+}
+
+function* yieldBoundLinesFromBuffer(data: Buffer, maxRowBytes: number): Generator<unknown> {
+  let offset = 0;
+  while (offset < data.byteLength) {
+    const newline = data.indexOf(0x0a, offset);
+    const end = newline === -1 ? data.byteLength : newline;
+    const line = data.subarray(offset, end);
+    if (line.byteLength > maxRowBytes) throw new Error("backup record exceeds its byte bound");
+    if (line.byteLength > 0) yield JSON.parse(FATAL_UTF8.decode(line));
+    if (newline === -1) break;
+    offset = newline + 1;
   }
 }
 
@@ -1593,12 +1396,22 @@ function* readJsonl(
   maxRowBytes: number,
   expected: { sha256: string; size: number },
 ): Generator<unknown> {
-  // Digest-bind the original onto an owner-only spool, then parse only that snapshot.
+  if (expected.size === 0) {
+    verifyEmptyStream(path, expected);
+    return;
+  }
+  if (expected.size <= INLINE_JSONL_MAX_BYTES) {
+    // Small streams are digest-verified directly into immutable RAM chunks, avoiding temp spool I/O and TOCTOU.
+    const verified = readVerifiedSmallStream(path, expected);
+    yield* yieldBoundLinesFromBuffer(verified, maxRowBytes);
+    return;
+  }
+  // Digest-bind larger streams onto a private owner-only scratch spool, then parse only that snapshot.
   const spoolDir = mkdtempSync(join(tmpdir(), "kizuki-restore-jsonl-"));
   try {
     chmodSync(spoolDir, DIR_MODE);
     const spool = join(spoolDir, "snapshot.jsonl");
-    copyHashed(path, spool, expected);
+    copyHashed(path, spool, expected, false);
     yield* readBoundLines(spool, maxRowBytes);
   } finally {
     rmSync(spoolDir, { recursive: true, force: true });
@@ -1641,10 +1454,6 @@ function* readBoundLines(path: string, maxRowBytes: number): Generator<unknown> 
   } finally {
     closeSync(input);
   }
-}
-
-function fileMode(path: string): number {
-  return statSync(path).mode & 0o777;
 }
 
 function trackFile(
@@ -1719,16 +1528,24 @@ function snapshotOf(db: Database): BackupSnapshot {
   };
 }
 
+function hashBuffer(bytes: Uint8Array): { sha256: string; size: number } {
+  return {
+    sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+    size: bytes.byteLength,
+  };
+}
+
 function writeStream(
   outDir: string,
   relativePath: string,
   rows: Iterable<unknown>,
   files: Record<string, ExportManifestEntry>,
   signal?: AbortSignal,
+  syncBatch?: StagingSyncBatch,
 ): void {
   const path = join(outDir, relativePath);
-  const count = writeJsonl(path, rows, signal);
-  trackFile(files, relativePath, count, hashFile(path));
+  const written = writeJsonl(path, rows, signal, syncBatch);
+  trackFile(files, relativePath, written.count, written);
 }
 
 export function exportVault(
@@ -1813,7 +1630,8 @@ function exportVaultOwned(
     const destinationIdentity = directory.childIdentity(destinationName);
     stagingIdentity = directory.createStaging(stagingName);
     staged = openOwnedDirectory(staging);
-    writePrivateFile(join(staging, INCOMPLETE), Buffer.from("incomplete\n"));
+    const syncBatch = new StagingSyncBatch(staging);
+    writePrivateFile(join(staging, INCOMPLETE), Buffer.from("incomplete\n"), syncBatch);
     const marker = staged.inspect([INCOMPLETE]);
     if (marker === null || !Number.isSafeInteger(marker.dev) || !Number.isSafeInteger(marker.ino)) throw new Error("export staging identity unavailable");
     const markerIdentity = { dev: BigInt(marker.dev), ino: BigInt(marker.ino) };
@@ -1836,7 +1654,7 @@ function exportVaultOwned(
         source.assertCurrent(); assertSourceExport(db, sourceGrants); assertNoPendingPurgeExport(db);
         return { bytes: Buffer.from(`${JSON.stringify(vaultInventory(db, vaultPath), null, 2)}\n`), epoch: sourcePolicyEpoch(db) };
       }).immediate();
-      writePrivateFile(join(staging, EXPORT_INVENTORY), preview.bytes);
+      writePrivateFile(join(staging, EXPORT_INVENTORY), preview.bytes, syncBatch);
       notify("inventory");
     }
 
@@ -1856,95 +1674,56 @@ function exportVaultOwned(
       if (preview !== undefined && !preview.bytes.equals(inventoryBytes)) throw new Error("export inventory file changed before capture");
       const files: Record<string, ExportManifestEntry> = {};
       const canonLimits = loadCanonLimits(vaultPath);
-      writePrivateFile(join(staging, CANON_LIMITS_BACKUP), Buffer.from(`${JSON.stringify(canonLimits)}\n`));
-      trackFile(files, CANON_LIMITS_BACKUP, 1, hashFile(join(staging, CANON_LIMITS_BACKUP)));
-      if (preview === undefined) writePrivateFile(join(staging, EXPORT_INVENTORY), inventoryBytes);
-      trackFile(files, EXPORT_INVENTORY, 1, hashFile(join(staging, EXPORT_INVENTORY)));
+      const canonLimitsBytes = Buffer.from(`${JSON.stringify(canonLimits)}\n`);
+      writePrivateFile(join(staging, CANON_LIMITS_BACKUP), canonLimitsBytes, syncBatch);
+      trackFile(files, CANON_LIMITS_BACKUP, 1, hashBuffer(canonLimitsBytes));
+      if (preview === undefined) writePrivateFile(join(staging, EXPORT_INVENTORY), inventoryBytes, syncBatch);
+      trackFile(files, EXPORT_INVENTORY, 1, preview === undefined ? hashBuffer(inventoryBytes) : hashFile(join(staging, EXPORT_INVENTORY)));
+      const copyBuf = Buffer.alloc(CHUNK);
       for (const entry of inventory.files) {
         throwIfAborted(options.signal);
         const destFile = join(staging, "vault", entry.path);
-        trackFile(files, `vault/${entry.path}`, 1, copyHashed(join(vaultPath, entry.path), destFile, entry));
+        trackFile(files, `vault/${entry.path}`, 1, copyHashed(join(vaultPath, entry.path), destFile, entry, syncBatch, copyBuf));
       }
       const snapshot = snapshotOf(db);
-      validateExportEventOrigins(db, snapshot);
       assertMachineBodyBindings(db);
-      writeStream(
-        staging,
-        "ledger/events.jsonl",
-        pageEvents(db, snapshot),
-        files,
-        options.signal,
-      );
-      writeStream(staging, "ledger/event_purges.jsonl", pagePurges(db), files, options.signal);
-      writeStream(staging, "ledger/event_purge_proofs.jsonl", pagePurgeProofs(db), files, options.signal);
-      for (const table of SOURCE_BACKUP_TABLES) writeStream(staging, `ledger/${table}.jsonl`, sourcePolicyRows(db, table), files, options.signal);
-      for (const table of PURGE_HISTORY_TABLES) writeStream(staging, `ledger/${table}.jsonl`, purgeHistoryRows(db, table), files, options.signal);
-      writeStream(staging, "claims/claims.jsonl", pageClaims(db), files, options.signal);
-      writeStream(
-        staging,
-        "claims/supersessions.jsonl",
-        pageSupersessions(db),
-        files,
-        options.signal,
-      );
-      writeStream(staging, "claims/bindings.jsonl", pageBindings(db), files, options.signal);
+      const emit = (relativePath: string, rows: Iterable<unknown>): void =>
+        writeStream(staging, relativePath, rows, files, options.signal, syncBatch);
+      emit("ledger/events.jsonl", pageValidatedEvents(db, snapshot));
+      emit("ledger/event_purges.jsonl", pagePurges(db));
+      emit("ledger/event_purge_proofs.jsonl", pagePurgeProofs(db));
+      for (const table of SOURCE_BACKUP_TABLES) emit(`ledger/${table}.jsonl`, sourcePolicyRows(db, table));
+      for (const table of PURGE_HISTORY_TABLES) emit(`ledger/${table}.jsonl`, purgeHistoryRows(db, table));
+      emit("claims/claims.jsonl", pageClaims(db));
+      emit("claims/supersessions.jsonl", pageSupersessions(db));
+      emit("claims/bindings.jsonl", pageBindings(db));
       assertWorldState(db);
       for (const table of exportedWorldTables(schema.ledger)) {
         if (!tableExists(db, table.name)) throw new Error("world storage migration required");
-        writeStream(staging, worldStream(table.name), db.query(`SELECT * FROM ${table.name} ORDER BY ${table.columns.join(",")}`).iterate(), files, options.signal);
+        emit(worldStream(table.name), db.query(`SELECT * FROM ${table.name} ORDER BY ${table.columns.join(",")}`).iterate());
       }
-      writeStream(staging, CLAIM_V2_SEMANTICS_BACKUP, pageClaimV2Semantics(db), files, options.signal);
-      writeStream(staging, CLAIM_V2_SUPPORT_BACKUP, pageClaimV2Support(db), files, options.signal);
-      writeStream(staging, CLAIM_V2_SUPPORT_EVENTS_BACKUP, pageClaimV2SupportEvents(db), files, options.signal);
-      writeStream(
-        staging,
-        "claims/identity_links.jsonl",
-        pageIdentityLinks(db),
-        files,
-        options.signal,
-      );
-      writeStream(
-        staging,
-        "ledger/connector_sensitivity.jsonl",
-        pageConnectorSensitivity(db),
-        files,
-        options.signal,
-      );
+      emit(CLAIM_V2_SEMANTICS_BACKUP, pageClaimV2Semantics(db));
+      emit(CLAIM_V2_SUPPORT_BACKUP, pageClaimV2Support(db));
+      emit(CLAIM_V2_SUPPORT_EVENTS_BACKUP, pageClaimV2SupportEvents(db));
+      emit("claims/identity_links.jsonl", pageIdentityLinks(db));
+      emit("ledger/connector_sensitivity.jsonl", pageConnectorSensitivity(db));
       assertTypedCanonReceipts(db, join(staging, "vault"), canonLimits);
-      writeStream(staging, "canon/receipts.jsonl", pageReceipts(db), files, options.signal);
+      emit("canon/receipts.jsonl", pageReceipts(db));
       if (schema.ledger >= 20) {
-        writeStream(staging, SOURCE_SURVIVOR_LINEAGE_BACKUP, sourceSurvivorLineageExportRows(db), files, options.signal);
+        emit(SOURCE_SURVIVOR_LINEAGE_BACKUP, sourceSurvivorLineageExportRows(db));
       }
-      writeStream(
-        staging,
-        MACHINE_BYTE_INTENTS_BACKUP,
-        pageMachineByteIntents(db),
-        files,
-        options.signal,
-      );
-      writeStream(
-        staging,
-        "connections.jsonl",
-        pageConnections(db, new Set(portable?.records.map(row => row.source_key))),
-        files,
-        options.signal,
-      );
-      if (portable !== undefined) writeStream(staging, PORTABLE_LOCAL_STREAM, portable.records, files, options.signal);
-      writeStream(
-        staging,
-        "checkpoints.jsonl",
-        pageCheckpoints(db),
-        files,
-        options.signal,
-      );
-      writeStream(staging, RAIL_CURSORS_BACKUP, pageRailCursors(db), files, options.signal);
-      writeStream(staging, "serve/extract-deferred-inputs.jsonl", pageDeferredInputs(db), files, options.signal);
-      writeStream(staging, EXTRACT_BATCH_BACKUP, pendingExtractBatch(db), files, options.signal);
+      emit(MACHINE_BYTE_INTENTS_BACKUP, pageMachineByteIntents(db));
+      emit("connections.jsonl", pageConnections(db, new Set(portable?.records.map(row => row.source_key))));
+      if (portable !== undefined) emit(PORTABLE_LOCAL_STREAM, portable.records);
+      emit("checkpoints.jsonl", pageCheckpoints(db));
+      emit(RAIL_CURSORS_BACKUP, pageRailCursors(db));
+      emit("serve/extract-deferred-inputs.jsonl", pageDeferredInputs(db));
+      emit(EXTRACT_BATCH_BACKUP, pendingExtractBatch(db));
       validateExtractReplayLineage(db);
       validateSourceBackfillBackup(db);
-      for (const spec of EXTRACT_REPLAY_BACKUPS) writeStream(staging, spec.path, extractReplayBackupRows(db, spec), files, options.signal);
-      for (const spec of SOURCE_BACKFILL_BACKUPS) writeStream(staging, spec.path, sourceBackfillBackupRows(db, spec), files, options.signal);
-      writeStream(staging, OVERSIZED_RECORDS_BACKUP, pageOversizedRecords(db), files, options.signal);
+      for (const spec of EXTRACT_REPLAY_BACKUPS) emit(spec.path, extractReplayBackupRows(db, spec));
+      for (const spec of SOURCE_BACKFILL_BACKUPS) emit(spec.path, sourceBackfillBackupRows(db, spec));
+      emit(OVERSIZED_RECORDS_BACKUP, pageOversizedRecords(db));
 
       if ((files["ledger/events.jsonl"]?.count ?? 0) !== snapshot.event_count) {
         throw new Error("export event stream drifted from the snapshot");
@@ -1961,7 +1740,8 @@ function exportVaultOwned(
     }).immediate();
     const manifest = capture.manifest;
     const manifestContent = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
-    writePrivateFile(join(staging, "manifest.json"), manifestContent);
+    writePrivateFile(join(staging, "manifest.json"), manifestContent, syncBatch);
+    syncBatch.flush();
     // Recheck per-file admission around callbacks when a listener exists.
     // Phase and publication checks still revalidate the sealed capture below.
     if (options.onProgress !== undefined) {
@@ -2105,6 +1885,7 @@ function verifyFiles(root: string, manifest: ExportManifest): void {
   if (manifest.schema === BACKUP_SCHEMA && manifest.schema_versions.ledger < 20 && lineage !== undefined) {
     throw new Error("backup source-survivor lineage stream is incompatible with this ledger version");
   }
+  const sharedHashBuf = Buffer.alloc(CHUNK);
   for (const key of Object.keys(manifest.files).sort(compareCodeUnits)) {
     const entry = manifest.files[key];
     if (entry === undefined) continue;
@@ -2119,13 +1900,14 @@ function verifyFiles(root: string, manifest: ExportManifest): void {
       throw new Error(`backup must not include the control directory: ${key}`);
     }
     const path = pathUnder(root, parts);
-    if (!existsSync(path) || lstatSync(path).isSymbolicLink()) {
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (info === undefined || info.isSymbolicLink()) {
       throw new Error(`backup file is missing: ${key}`);
     }
-    if (fileMode(path) !== FILE_MODE) {
+    if ((info.mode & 0o777) !== FILE_MODE) {
       throw new Error(`backup file is not owner-only: ${key}`);
     }
-    const hashed = hashFile(path);
+    const hashed = hashFile(path, sharedHashBuf);
     if (hashed.sha256 !== entry.sha256 || hashed.size !== entry.size) {
       throw new Error(`backup file hash mismatch: ${key}`);
     }
@@ -2243,20 +2025,32 @@ function asNumber(value: unknown, field: string): number {
   return value;
 }
 
-function insertEvent(
-  db: Database,
-  raw: Record<string, unknown>,
-  format: "legacy" | "current",
-): void {
-  const { event, accepted_at } = backupEventRecord(raw, format);
-  db.query(
-    `INSERT INTO events (
+const INSERT_EVENT_SQL = `INSERT INTO events (
        event_id, connector_id, source_record_id, kind, occurred_at, observed_at,
        text, subjects, sensitivity_hint, deleted, attachments, metadata,
        content_hash, content_hash_version, text_hash, origin, accepted_at,
        origin_binding_version, origin_binding_kind, origin_binding
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+function insertEvent(
+  stmt: ReturnType<Database["prepare"]>,
+  raw: Record<string, unknown>,
+  format: "legacy" | "current",
+  deferredOrigins?: string[],
+): void {
+  const { event, accepted_at } = backupEventRecord(raw, format);
+  if (format === "current" && "origin_binding_kind" in event) {
+    if (event.origin_binding_kind === "capture") {
+      if (event.origin_binding !== computeOriginBinding(event, accepted_at, "capture", null)) {
+        throw new EventRecordError();
+      }
+    } else if (event.origin_binding_kind === "native") {
+      deferredOrigins?.push(event.event_id);
+    } else if (event.origin_binding !== computeOriginBinding(event, accepted_at, event.origin_binding_kind, null)) {
+      deferredOrigins?.push(event.event_id);
+    }
+  }
+  stmt.run(
     event.event_id,
     event.connector_id,
     event.source_record_id,
@@ -2360,17 +2154,17 @@ function restoreClaimContentHash(raw: Record<string, unknown>): string {
   });
 }
 
-function insertClaimRow(db: Database, raw: Record<string, unknown>): void {
-  db.query(
-    `INSERT INTO claims
+const INSERT_CLAIM_SQL = `INSERT INTO claims
        (claim_id, kind, target, body, frontmatter, provenance, subjects,
         producer, confidence, status, created_at, body_hash,
         subject, predicate, object, polarity, claim_key, authority,
         sensitivity, taint, model_ref, valid_from, valid_to, asserted_at,
         retracted_at, superseded_by, receipt_id, corroboration, last_confirmed_at,
         content_hash, is_world_typed)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+function insertClaimRow(stmt: ReturnType<Database["prepare"]>, raw: Record<string, unknown>): void {
+  stmt.run(
     asString(raw.claim_id, "claim_id"),
     asString(raw.kind, "kind"),
     asStringOrNull(raw.target, "target"),
@@ -2646,13 +2440,25 @@ function insertMachineByteIntent(db: Database, raw: Record<string, unknown>): vo
 }
 
 function validateRestoredEventOrigins(db: Database): void {
-  let after = "";
-  for (;;) {
-    const rows = db.query<EventRow, [string, number]>(`SELECT ${EVENT_COLUMNS} FROM events
-      WHERE event_id>? ORDER BY event_id LIMIT ?`).all(after, PAGE);
-    if (rows.length === 0) return;
-    for (const row of rows) eventFromRow(row, db);
-    after = rows.at(-1)!.event_id;
+  for (const row of db.query<EventRow, []>(`SELECT ${EVENT_COLUMNS} FROM events ORDER BY event_id`).iterate()) {
+    eventFromRow(row, db);
+  }
+}
+
+function validateDeferredAndNativeEventOrigins(db: Database, deferredIds: readonly string[]): void {
+  const checked = new Set<string>();
+  const selectEvent = db.prepare<EventRow, [string]>(`SELECT ${EVENT_COLUMNS} FROM events WHERE event_id=?`);
+  const checkId = (eventId: string): void => {
+    if (checked.has(eventId)) return;
+    checked.add(eventId);
+    const row = selectEvent.get(eventId);
+    if (row !== null) eventFromRow(row, db);
+  };
+  for (const eventId of deferredIds) checkId(eventId);
+  if (tableExists(db, "native_owner_evidence")) {
+    for (const row of db.query<{ event_id: string }, []>("SELECT event_id FROM native_owner_evidence").iterate()) {
+      checkId(row.event_id);
+    }
   }
 }
 
@@ -2845,6 +2651,7 @@ function restoreWorldTables(db: Database, backup: string, manifest: ExportManife
   createWorldTables(db, LEDGER_SCHEMA_VERSION);
   prepareClaimHistoryImport(db, manifest.schema_versions.ledger);
   for (const { name, columns } of tables) {
+    const insert = db.prepare(`INSERT INTO ${name}(${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`);
     for (const row of streamRows(backup, manifest, worldStream(name), true)) {
       if (Object.keys(row).length !== columns.length || !columns.every((key) => Object.hasOwn(row, key))) throw new Error("world backup row has unexpected fields");
       const values = columns.map((key) => {
@@ -2852,7 +2659,7 @@ function restoreWorldTables(db: Database, backup: string, manifest: ExportManife
         if (value !== null && typeof value !== "string" && typeof value !== "number") throw new Error("world backup value invalid");
         return value;
       });
-      db.query(`INSERT INTO ${name}(${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`).run(...values);
+      insert.run(...values);
     }
   }
   resetWorldTables(db, LEDGER_SCHEMA_VERSION);
@@ -2897,8 +2704,10 @@ export function restoreVault(
     const destinationIdentity = parentDirectory.childIdentity(basenameSafe(destination));
     stagingIdentity = parentDirectory.createStaging(basenameSafe(staging));
     staged = openOwnedDirectory(staging);
-    writePrivateFile(join(staging, INCOMPLETE), Buffer.from("incomplete\n"));
+    const syncBatch = new StagingSyncBatch(staging);
+    writePrivateFile(join(staging, INCOMPLETE), Buffer.from("incomplete\n"), syncBatch);
     options.onProgress?.("staging");
+    const copyBuf = Buffer.alloc(CHUNK);
     for (const key of Object.keys(manifest.files).sort(compareCodeUnits)) {
       if (!key.startsWith("vault/")) continue;
       throwIfAborted(options.signal);
@@ -2911,6 +2720,8 @@ export function restoreVault(
         pathUnder(source, parts),
         pathUnder(staging, parts.slice(1)),
         { sha256: entry.sha256, size: entry.size },
+        syncBatch,
+        copyBuf,
       );
     }
     initVault(staging);
@@ -2925,12 +2736,12 @@ export function restoreVault(
       catch { throw new Error("backup canon limits are invalid"); }
       const limits = validateCanonLimits(limitValue);
       writePrivateFile(join(staging, CONTROL_DIR, "serve.toml"), Buffer.from(
-        `[canon]\nmax_live_pages = ${limits.live_pages}\nmax_scan_files = ${limits.walk_files}\nmax_scan_bytes = ${limits.walk_bytes}\n`));
+        `[canon]\nmax_live_pages = ${limits.live_pages}\nmax_scan_files = ${limits.walk_files}\nmax_scan_bytes = ${limits.walk_bytes}\n`), syncBatch);
     }
     if (manifest.vault_id !== null) {
       const idPath = vaultIdPath(staging);
       if (!existsSync(idPath)) {
-        writePrivateFile(idPath, Buffer.from(`${manifest.vault_id}\n`));
+        writePrivateFile(idPath, Buffer.from(`${manifest.vault_id}\n`), syncBatch);
       }
     }
     // Restore is the explicit adoption boundary. Keep the manifest identity and
@@ -2939,7 +2750,10 @@ export function restoreVault(
 
     const db = openLedger(join(staging, CONTROL_DIR, "kizuki.db"));
     try {
+      // Unpublished staging holds INCOMPLETE; defer full sync until pre-publication checkpoint.
+      db.exec("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384;");
       options.onProgress?.("ledger");
+      const deferredOrigins: string[] = [];
       db.transaction(() => {
         beginClaimHistoryRestore(db);
         beginForecastRestore(db);
@@ -2949,9 +2763,10 @@ export function restoreVault(
           db.exec(`DROP TRIGGER events_identity_insert; DROP TRIGGER events_identity_update;
             DROP TRIGGER native_owner_hash_insert; DROP TRIGGER native_owner_hash_update;`);
         }
+        const eventInsert = db.prepare(INSERT_EVENT_SQL);
         for (const row of streamRows(source, manifest, "ledger/events.jsonl", true)) {
           throwIfAborted(options.signal);
-          insertEvent(db, row, eventFormat);
+          insertEvent(eventInsert, row, eventFormat, deferredOrigins);
         }
         for (const row of streamRows(source, manifest, "ledger/event_purges.jsonl", true)) {
           insertPurge(db, row);
@@ -2963,8 +2778,9 @@ export function restoreVault(
         if (findMismatchedEventPurgeProof(db, PAGE) !== null) {
           throw new Error("event purge proof does not match receipt proof_digest");
         }
+        const claimInsert = db.prepare(INSERT_CLAIM_SQL);
         for (const row of streamRows(source, manifest, "claims/claims.jsonl", false)) {
-          insertClaimRow(db, row);
+          insertClaimRow(claimInsert, row);
         }
         syncCompatProposals(db);
         for (const row of streamRows(source, manifest, "claims/supersessions.jsonl", false)) {
@@ -3089,8 +2905,10 @@ export function restoreVault(
         if (eventFormat === "legacy") {
           bindLegacyEventOrigins(db);
           installEventIdentityGuards(db);
+          validateRestoredEventOrigins(db);
+        } else {
+          validateDeferredAndNativeEventOrigins(db, deferredOrigins);
         }
-        validateRestoredEventOrigins(db);
         // Older ledgers could retain an observation after a legitimate history
         // coverage reset. Migrations ran before import, so reconcile that legacy
         // dependency here; current archives must satisfy integrity unchanged.
@@ -3159,7 +2977,10 @@ export function restoreVault(
             : []),
         ],
       };
+      db.exec("PRAGMA synchronous = FULL");
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       db.close();
+      syncBatch.flush();
       unlinkSync(join(staging, INCOMPLETE));
       fsyncDirectory(staging);
       portable?.check(); restoredState?.check(); staged.assertCurrent(); parentDirectory.assertCurrent();
@@ -3505,14 +3326,51 @@ function assertSourceExport(db: Database, cache: SourceGrantCache = { epoch: 0, 
   // reauthorizing its now-missing source event. Every other claim must still
   // have its source events; whether each event may be exported is decided once,
   // in the event pass below.
-  for (const row of db.query<SourceExportClaimRow, []>("SELECT claim_id,provenance,body,frontmatter,subjects,producer,claim_key,object,target,subject,predicate,model_ref FROM claims").iterate()) {
-    const ids = JSON.parse(row.provenance) as string[];
-    const managed = ids.filter(id => db.query("SELECT 1 FROM source_event_bindings WHERE event_id=?").get(id) !== null);
-    if (sourceErasedClaimRow(db, row, managed)) continue;
-    if (managed.some(id => db.query("SELECT 1 FROM events WHERE event_id=?").get(id) === null)) throw new Error("source_export_denied");
+  const orphanedBindings = db
+    .query<{ event_id: string }, []>(
+      "SELECT DISTINCT b.event_id FROM source_event_bindings b LEFT JOIN events e ON e.event_id = b.event_id WHERE e.event_id IS NULL",
+    )
+    .all();
+  if (orphanedBindings.length > 0) {
+    const orphanSet = new Set(orphanedBindings.map((row) => row.event_id));
+    const hasBinding = db.prepare("SELECT 1 FROM source_event_bindings WHERE event_id=?");
+    for (const row of db.query<SourceExportClaimRow, []>("SELECT claim_id,provenance,body,frontmatter,subjects,producer,claim_key,object,target,subject,predicate,model_ref FROM claims").iterate()) {
+      const ids = JSON.parse(row.provenance) as string[];
+      if (!ids.some((id) => orphanSet.has(id))) continue;
+      const managed = ids.filter((id) => hasBinding.get(id) !== null);
+      if (sourceErasedClaimRow(db, row, managed)) continue;
+      throw new Error("source_export_denied");
+    }
   }
-  for (const row of db.query<{ event_id: string }, []>("SELECT event_id FROM source_event_bindings WHERE event_id IN (SELECT event_id FROM events)").iterate()) {
-    if (!sourceEventsAllowed(db, [row.event_id], { owner: true, purpose: "export", grantOf })) throw new Error("source_export_denied");
+  const boundSources = db
+    .query<{ source_key: string }, []>(
+      "SELECT DISTINCT b.source_key FROM source_event_bindings b JOIN events e ON e.event_id = b.event_id",
+    )
+    .all();
+  for (const { source_key } of boundSources) {
+    const grant = grantOf(source_key);
+    if (grant === null || grant.status !== "active" || !grant.policy.purposes.includes("export")) {
+      throw new Error("source_export_denied");
+    }
+    const allowed = grant.policy.allowed_fields;
+    if (!allowed.includes("text")) {
+      const hasText = db
+        .query("SELECT 1 FROM source_event_bindings b JOIN events e ON e.event_id = b.event_id WHERE b.source_key = ? AND length(e.text) > 0 LIMIT 1")
+        .get(source_key);
+      if (hasText !== null) throw new Error("source_export_denied");
+    }
+    for (const field of ["subjects", "attachments", "metadata"] as const) {
+      if (allowed.includes(field)) continue;
+      for (const row of db
+        .query<{ raw: string }, [string]>(
+          `SELECT e.${field} AS raw FROM source_event_bindings b JOIN events e ON e.event_id = b.event_id WHERE b.source_key = ? AND e.${field} NOT IN ('[]', '{}')`,
+        )
+        .iterate(source_key)) {
+        if (Object.keys(JSON.parse(row.raw) as object).length > 0) {
+          throw new Error("source_export_denied");
+        }
+      }
+    }
   }
 }
 function restoreSourcePolicy(db: Database, backup: string, manifest: ExportManifest, capturedGrants?: readonly Record<string, unknown>[]): void {
@@ -3520,6 +3378,9 @@ function restoreSourcePolicy(db: Database, backup: string, manifest: ExportManif
     const required = manifest.schema_versions.ledger >= (table === "native_owner_evidence" ? 12 : table === "source_store_inventory" ? 14 : table === "source_retrieval_stores" ? 13 : 11);
     const path = `ledger/${table}.jsonl`;
     if (required && manifest.files[path] === undefined) throw new Error("backup source policy stream missing");
+    const columns = SOURCE_COLUMNS[table];
+    const expectedKeys = [...columns].sort().join();
+    const insert = db.prepare(`INSERT INTO ${table} (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`);
     for (const row of table === "source_grants" && capturedGrants !== undefined ? capturedGrants : streamRows(backup, manifest, path, required)) {
       if (table === "native_owner_evidence" && manifest.schema === LEGACY_BACKUP_SCHEMA) {
         if (Object.hasOwn(row, "event_content_hash")) throw new Error("legacy native owner proof contains a current field");
@@ -3529,14 +3390,13 @@ function restoreSourcePolicy(db: Database, backup: string, manifest: ExportManif
       if(table==="source_grant_receipts" && manifest.schema_versions.ledger<15 && row["receipt_digest"]===undefined) row["receipt_digest"]=null;
       if(table==="source_store_inventory" && manifest.schema_versions.ledger<14 && row["erasure_report"]===undefined) row["erasure_report"]=null;
       if (table === "source_store_inventory") row["erasure_report"] = reconcileIdentityErasureReport(row["erasure_report"], manifest.schema);
-      const columns = SOURCE_COLUMNS[table];
-      if (Object.keys(row).sort().join() !== [...columns].sort().join()) throw new Error("invalid source policy backup row");
+      if (Object.keys(row).sort().join() !== expectedKeys) throw new Error("invalid source policy backup row");
       const values = columns.map(column => {
         const value = row[column];
         if (value !== null && typeof value !== "string" && !(typeof value === "number" && Number.isSafeInteger(value))) throw new Error("invalid source policy backup value");
         return value as string | number | null;
       });
-      db.query(`INSERT INTO ${table} (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`).run(...values);
+      insert.run(...values);
     }
   }
   assertSourceInventoryIdentityErasure(db);
@@ -3544,8 +3404,10 @@ function restoreSourcePolicy(db: Database, backup: string, manifest: ExportManif
   for (const row of db.query<{ event_id:string; origin:string; request_digest:string; recorded_at:string; filing_state:string }, []>("SELECT * FROM native_owner_evidence").iterate()) {
     if (row.origin !== "correction" || !/^[a-f0-9]{64}$/.test(row.request_digest) || !isRfc3339(row.recorded_at) || !["recorded","filed","failed"].includes(row.filing_state) || db.query("SELECT 1 FROM source_event_bindings WHERE event_id=?").get(row.event_id) !== null || db.query("SELECT 1 FROM events WHERE event_id=?").get(row.event_id) === null) throw new Error("invalid native owner evidence backup");
   }
+  const grantsByKey = new Map<string, SourceGrant | null>();
   for (const row of db.query<{ source_key: string }, []>("SELECT source_key FROM source_grants").iterate()) {
     const grant = inspectSourceGrant(db, row.source_key)!;
+    grantsByKey.set(row.source_key, grant);
     const connection = db.query<{ connector_id: string }, [string]>("SELECT connector_id FROM connections WHERE source_key=?").get(grant.source_key);
     if (connection?.connector_id !== grant.connector_id) throw new Error("backup source enrollment mismatch");
     const latest = db.query<{ receipt: string }, [string]>("SELECT receipt FROM source_grant_receipts WHERE json_extract(receipt,'$.source_key')=? ORDER BY sequence DESC LIMIT 1").get(grant.source_key);
@@ -3554,7 +3416,11 @@ function restoreSourcePolicy(db: Database, backup: string, manifest: ExportManif
     if (receipt.revision !== grant.revision || receipt.status !== grant.status || receipt.policy_digest !== grant.policy_digest) throw new Error("backup source receipt mismatch");
   }
   for (const row of db.query<{ event_id: string; connector_id: string; source_key: string; grant_revision: number }, []>("SELECT b.*,e.connector_id FROM source_event_bindings b LEFT JOIN events e ON e.event_id=b.event_id").iterate()) {
-    const grant = inspectSourceGrant(db, row.source_key);
+    let grant = grantsByKey.get(row.source_key);
+    if (grant === undefined) {
+      grant = inspectSourceGrant(db, row.source_key);
+      grantsByKey.set(row.source_key, grant);
+    }
     if (grant === null || row.grant_revision < 1 || row.grant_revision > grant.revision || (row.connector_id !== null && row.connector_id !== grant.connector_id)) throw new Error("backup source binding mismatch");
   }
 }

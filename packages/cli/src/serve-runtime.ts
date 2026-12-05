@@ -37,7 +37,7 @@ import {
 } from "@kizuki/core";
 import { chatCompletionsUrl, parseOpenAiCompatibleConfig, parseSystemOneJevConfig, registerLlmPorts, registerSystemOnePorts, endpointHost, modelRef } from "@kizuki/llm";
 import type { ReasoningEffort } from "@kizuki/llm";
-import { listHostConnections, loadConnector, closeHostConnector } from "./connections";
+import type { listHostConnections } from "./connections";
 import { DERIVED_PASS_RECORDS, tryRefreshDerived } from "./derived";
 import { serveTomlModeHint } from "./config-custody";
 import { embeddingConfigured } from "./retrieval-runtime";
@@ -126,6 +126,10 @@ async function syncConnections(
   let events_stored = 0;
   let events_duplicate = 0;
   const errors: string[] = [];
+  if (db.query("SELECT 1 FROM connections WHERE disconnected_at IS NULL LIMIT 1").get() === null) {
+    return { events_synced: 0, events_stored: 0, events_duplicate: 0, events_self_skipped: 0, errors };
+  }
+  const { listHostConnections, loadConnector, closeHostConnector } = await import("./connections");
   const connections = listHostConnections(db, store);
   const started = performance.now();
   for (const [index, selected] of connections.entries()) {

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { isPlainObject } from "@kizuki/core";
+import { isPlainObject } from "../../core/src/util/validate";
 import { withExclusiveLock, writeAtomicFile } from "./atomic-file";
 
 export const CONFIG_SCHEMA = "kizuki.cli.config/v1" as const;

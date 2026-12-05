@@ -1,13 +1,19 @@
-import type { SearchHit } from "@kizuki/core";
-import { OWNER, retrievalDocId, serveSearch } from "@kizuki/core";
-import { ENVELOPE_V2_SCHEMA } from "@kizuki/core/world";
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
+import { OWNER } from "../../../core/src/agents/types";
+import { retrievalDocId } from "../../../core/src/retrieval/ids";
+import type { SearchHit } from "../../../core/src/search/query";
+import { serveSearch } from "../../../core/src/serving/search";
+import { ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA } from "../../../core/src/serving/types";
 import { UsageError, parseArguments, requirePositional } from "../args";
-import { withReadVault, withVault, type ReadVaultContext, type VaultContext } from "../context";
+import { configPath, readConfig } from "../config";
+import { resolveVault, withReadVault, withVault, type ReadVaultContext, type VaultContext } from "../context";
 import { indexFreshness } from "../derived";
 import { clean, jsonEnvelope } from "../output";
-import { RESPONSE_CONTRACT_BOUND, RESPONSE_CONTRACT_OPTION, cliResultV2, contractFailure, responseContract, serveV2 } from "../response-contract";
-import { liveReadDaemon } from "./daemon-read";
 import type { CliIo, Command, CommandHelpSchema } from "./index";
+
+const RESPONSE_CONTRACT_OPTION = "--response-contract";
+const RESPONSE_CONTRACT_BOUND = `${ENVELOPE_SCHEMA}|${ENVELOPE_V2_SCHEMA}`;
 
 const SCOPES = ["canon", "ledger", "all"] as const;
 type SearchScope = (typeof SCOPES)[number];
@@ -57,12 +63,21 @@ export const queryCommand: Command = {
     const limit = rawLimit === undefined ? Number(QUERY_SCHEMA.defaults["--limit"]) : parseLimit(rawLimit);
     const allowDegraded = parsed.flags.has("--degraded");
     const fullText = parsed.flags.has("--full-text");
-    const contract = responseContract(parsed.options);
+    const requestedContract = parsed.options.get(RESPONSE_CONTRACT_OPTION);
+    const contract = requestedContract === ENVELOPE_SCHEMA ? undefined : requestedContract;
 
     const request = { query: text, scope: rawScope as SearchScope, limit, ...(fullText ? { full_text: true } : {}) };
-    const daemon = liveReadDaemon(io);
+    const resolvedVault = resolveVault(io.env, readConfig(configPath(io.env)), io.vaultOverride);
+    const hasEndpoint = lstatSync(join(resolvedVault, ".kizuki", "serve.endpoint"), { throwIfNoEntry: false }) !== undefined;
+    const daemonModule = hasEndpoint ? await import("./daemon-read") : undefined;
+    const daemon = daemonModule?.liveReadDaemon(io);
+    const contractTools = contract === undefined ? undefined : await import("../response-contract");
 
-    const read = async (ctx: ReadVaultContext | VaultContext): Promise<number> => {
+    const read = async (
+      ctx: ReadVaultContext | VaultContext,
+      useDaemon: typeof daemon,
+      extraDegraded: readonly string[] = [],
+    ): Promise<number> => {
       // Unsupported selectors go through Core's audited refusal even when the index is stale.
       const freshness = contract === undefined || contract === ENVELOPE_V2_SCHEMA
         ? indexFreshness(ctx.db, ctx.vaultPath)
@@ -77,15 +92,15 @@ export const queryCommand: Command = {
         ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}),
       };
       if (contract !== undefined) {
-        const envelope = daemon === undefined
-          ? await serveV2(serve, "search", request, contract)
-          : await daemon.searchV2(request, contract);
+        const envelope = useDaemon === undefined
+          ? await contractTools!.serveV2(serve, "search", request, contract)
+          : await useDaemon.searchV2(request, contract);
         if ("assertCurrent" in ctx) ctx.assertCurrent();
         const served = (envelope.data as { degraded?: string[] } | null)?.degraded ?? [];
-        const degraded = [...new Set([...(freshness?.degraded ?? []), ...served])];
+        const degraded = [...new Set([...(freshness?.degraded ?? []), ...served, ...extraDegraded])];
         if (degraded.length > 0) io.err(`degraded=${degraded.join(",")}`);
         if (parsed.flags.has("--json")) {
-          io.out(cliResultV2("query", envelope));
+          io.out(contractTools!.cliResultV2("query", envelope));
           return 0;
         }
         if (envelope.canon.length === 0 && envelope.quoted.length === 0) io.err("0 hits");
@@ -94,7 +109,7 @@ export const queryCommand: Command = {
         return 0;
       }
 
-      const envelope = daemon === undefined ? await serveSearch(serve, request) : await daemon.search(request);
+      const envelope = useDaemon === undefined ? await serveSearch(serve, request) : await useDaemon.search(request);
       const hits: (SearchHit & { truncated?: true })[] = [
         ...envelope.canon.map((chunk, index): SearchHit => ({
           doc_id: retrievalDocId("page", chunk.page_id), scope: "canon", title: chunk.title,
@@ -115,7 +130,7 @@ export const queryCommand: Command = {
       if ("assertCurrent" in ctx) ctx.assertCurrent();
       const withheld = envelope.denied.reduce((sum, item) => sum + item.count, 0);
       const hasWithheld = envelope.has_withheld === true;
-      const degraded = [...new Set([...(freshness?.degraded ?? []), ...(envelope.data?.degraded ?? [])])];
+      const degraded = [...new Set([...(freshness?.degraded ?? []), ...(envelope.data?.degraded ?? []), ...extraDegraded])];
       if (withheld > 0) io.err(`withheld=${withheld} (excluded by access policy)`);
       if (degraded.length > 0) io.err(`degraded=${degraded.join(",")}`);
 
@@ -139,12 +154,29 @@ export const queryCommand: Command = {
 
     const readIo = daemon === undefined ? io : { ...io, vaultOverride: daemon.vaultPath };
     if (contract === undefined) {
-      return withReadVault(readIo, read, { audit: daemon === undefined, retrieval: daemon === undefined ? "bound" : "none" });
+      try {
+        return await withReadVault(readIo, ctx => read(ctx, daemon), {
+          audit: daemon === undefined,
+          retrieval: daemon === undefined ? "bound" : "none",
+        });
+      } catch (error) {
+        // Explicit daemon refusals (auth, contract, endpoint change, HTTP errors) never replay locally.
+        // Only a transport timeout or unreachable loopback socket falls back to the audited local floor.
+        if (daemon !== undefined && daemonModule !== undefined &&
+            error instanceof daemonModule.DaemonReadUnavailableError && error.fallbackEligible) {
+          return withReadVault(
+            readIo,
+            ctx => read(ctx, undefined, ["daemon-read-unavailable"]),
+            { audit: true, retrieval: "optional" },
+          );
+        }
+        throw error;
+      }
     }
     // Scoped references need a writer. The daemon owns that write when it serves the query.
     const scoped = daemon === undefined
-      ? withVault(io, read, { retrieval: "optional" })
-      : withReadVault(readIo, read, { retrieval: "none" });
-    return scoped.catch(error => contractFailure(io, "query", parsed.flags.has("--json"), error));
+      ? withVault(io, ctx => read(ctx, undefined), { retrieval: "optional" })
+      : withReadVault(readIo, ctx => read(ctx, daemon), { retrieval: "none" });
+    return scoped.catch(error => contractTools!.contractFailure(io, "query", parsed.flags.has("--json"), error));
   },
 };

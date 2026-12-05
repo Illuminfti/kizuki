@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { isMainThread, workerData } from "node:worker_threads";
 import { writeSync } from "node:fs";
 import { UsageError, extractVault } from "./args";
 import { COMMANDS } from "./commands/index";
@@ -9,6 +10,12 @@ import {
   isRetiredOwnerGateVerb,
   retiredOwnerGateMessage,
 } from "./retired";
+
+// Compiled embedded-SQL workers enter this same executable. Load the private
+// worker bootstrap only on that worker thread so cold CLI runs pay zero cost.
+if (!isMainThread && (workerData as { kind?: unknown } | null)?.kind === "kizuki.embedded-sql/v1") {
+  await import("@kizuki/retrieval-pg/worker-entry");
+}
 
 /** Keep cold CLI startup free of @kizuki/tui and @kizuki/core until a command needs them. */
 function writeAll(fd: number, text: string): void {

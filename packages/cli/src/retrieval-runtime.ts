@@ -1,20 +1,12 @@
 import { join } from "node:path";
-import {
-  bindConfiguredEmbedding,
-  bindLocalSourcePort,
-  loadConfiguredRetrieval,
-  loadEmbeddingSelection,
-  PortError,
-  PortRegistry,
-} from "@kizuki/core";
-import type { EmbeddingPort, RetrievalPort } from "@kizuki/core";
-import { registerGgufEmbedding } from "@kizuki/embed-gguf";
-import { registerLocalHttpEmbedding } from "@kizuki/embed-local-http";
-import {
-  createEmbeddedRetrievalPort,
-  EMBEDDED_RETRIEVAL_DESCRIPTOR,
-  registerEmbeddedRetrieval,
-} from "@kizuki/retrieval-pg";
+import { PortError } from "../../core/src/contracts/ports";
+import { PortRegistry } from "../../core/src/contracts/registry";
+import type { EmbeddingPort } from "../../core/src/contracts/embedding";
+import type { RetrievalPort } from "../../core/src/contracts/retrieval";
+import { bindLocalSourcePort } from "../../core/src/ledger/source-grants";
+import { loadConfiguredRetrieval } from "../../core/src/retrieval/config";
+import { bindConfiguredEmbedding } from "../../core/src/retrieval/embedding-host";
+import { loadEmbeddingSelection } from "../../core/src/serve/config";
 
 export interface ConfiguredEmbedding {
   id: string;
@@ -61,14 +53,17 @@ export function embeddingConfigured(vaultPath: string): boolean {
   }
 }
 
-/** Every embedding port this build links. */
-export function registerEmbeddings(registry: PortRegistry): void {
-  registerGgufEmbedding(registry);
-  registerLocalHttpEmbedding(registry);
-}
-
-export function openConfiguredEmbedding(vaultPath: string): Promise<EmbeddingPort | undefined> {
-  return bindConfiguredEmbedding(vaultPath, registerEmbeddings);
+/** Lazy-load embedding ports only when an embedding backend is actually configured. */
+export async function openConfiguredEmbedding(vaultPath: string): Promise<EmbeddingPort | undefined> {
+  if (loadConfiguredEmbedding(vaultPath).id === "kizuki.embedding.none") return undefined;
+  const [{ registerGgufEmbedding }, { registerLocalHttpEmbedding }] = await Promise.all([
+    import("@kizuki/embed-gguf"),
+    import("@kizuki/embed-local-http"),
+  ]);
+  return bindConfiguredEmbedding(vaultPath, (registry) => {
+    registerGgufEmbedding(registry);
+    registerLocalHttpEmbedding(registry);
+  });
 }
 
 export async function openConfiguredRetrieval(
@@ -83,7 +78,14 @@ export async function openConfiguredRetrieval(
   // Every process that writes the engine must cut chunks the way the embedder
   // wants them, so the configured embedding port is bound with it unless the
   // caller brings its own.
-  const embedding = options.embedding ?? (id === "kizuki.retrieval.embedded-pg" ? await openConfiguredEmbedding(vaultPath) : undefined);
+  const [{ createEmbeddedRetrievalPort, EMBEDDED_RETRIEVAL_DESCRIPTOR, registerEmbeddedRetrieval }, embedding] = await Promise.all([
+    import("@kizuki/retrieval-pg"),
+    options.embedding !== undefined
+      ? Promise.resolve(options.embedding)
+      : id === "kizuki.retrieval.embedded-pg"
+        ? openConfiguredEmbedding(vaultPath)
+        : Promise.resolve(undefined),
+  ]);
   const owned = options.embedding === undefined;
   if (embedding !== undefined || options.backgroundStartup !== undefined) {
     registry.registerPort(
@@ -116,8 +118,6 @@ export async function openConfiguredRetrieval(
 export function inspectConfiguredRetrieval(vaultPath: string): boolean {
   const selected = loadConfiguredRetrieval(vaultPath).id;
   if (selected === "kizuki.retrieval.fts5") return false;
-  const registry = new PortRegistry();
-  registerEmbeddedRetrieval(registry);
-  registry.resolvePort("retrieval", selected);
-  return true;
+  if (selected === "kizuki.retrieval.embedded-pg") return true;
+  throw new PortError("unavailable", "configured retrieval port is not registered", false);
 }

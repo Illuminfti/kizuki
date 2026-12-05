@@ -1,6 +1,8 @@
-import { AUTHORITY_TIERS, ENVELOPE_SCHEMA, PAGE_TAINTS, TOOLS } from "@kizuki/core";
-import { ENVELOPE_V2_SCHEMA, PACKET_V2_SCHEMA } from "@kizuki/core/world";
-import type { Tool } from "@kizuki/core";
+import { TOOLS, type Tool } from "../../core/src/agents/types";
+import { AUTHORITY_TIERS } from "../../core/src/contracts/proposal";
+import { ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA } from "../../core/src/serving/types";
+import { PACKET_V2_SCHEMA } from "../../core/src/serving/v2/context-packet";
+import { PAGE_TAINTS } from "../../core/src/vault/schema";
 import { z } from "zod";
 import { REDACTED } from "./redaction";
 import { MCP_WORLD_OPS } from "./world/ops";

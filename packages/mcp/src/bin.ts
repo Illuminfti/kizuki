@@ -1,14 +1,19 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { authenticateAgentCredential, bindConfiguredEmbedding, isLedgerBusy, LEDGER_BUSY_TIMEOUT_MS, leaseHeldMessage, PortError, PortRegistry, bindLocalSourcePort, loadConfiguredRetrieval } from "@kizuki/core";
-import { openLedgerForServing } from "@kizuki/core/internal";
-import type { Principal, RetrievalPort } from "@kizuki/core";
+import type { Principal } from "../../core/src/agents/types";
+import { PortError } from "../../core/src/contracts/ports";
+import type { RetrievalPort } from "../../core/src/contracts/retrieval";
+import { isLedgerBusy } from "../../core/src/ledger/busy";
+import { openLedgerForServing } from "../../core/src/ledger/db";
+import { LEDGER_BUSY_TIMEOUT_MS } from "../../core/src/ledger/limits";
+import { loadConfiguredRetrieval } from "../../core/src/retrieval/config";
+import { leaseHeldMessage } from "../../core/src/serve/lease-held";
 import { ownerPrincipal, principalFromToken } from "./principal";
 import { runStdio } from "./stdio";
 
 const USAGE = [
   "usage: kizuki-mcp --vault PATH (--owner | --token-env VAR | --token-ref file:/absolute/path) [--retrieval ID]",
-  "Kizuki MCP — stdio adapter over one vault. No policy of its own.",
+  "Kizuki MCP - stdio adapter over one vault. No policy of its own.",
 ].join("\n");
 
 type Authentication = { kind: "owner" } | { kind: "environment"; name: string } | { kind: "file"; reference: string };
@@ -58,11 +63,15 @@ function parse(argv: string[]): Options | null {
  */
 async function bindRetrieval(vault: string, id: string): Promise<RetrievalPort> {
   const dataDir = join(vault, ".kizuki", "retrieval", id);
+  const [{ PortRegistry }, { bindLocalSourcePort }, { bindConfiguredEmbedding }, { createEmbeddedRetrievalPort, EMBEDDED_RETRIEVAL_DESCRIPTOR, registerEmbeddedRetrieval }] = await Promise.all([
+    import("../../core/src/contracts/registry"),
+    import("../../core/src/ledger/source-grants"),
+    import("../../core/src/retrieval/embedding-host"),
+    import("@kizuki/retrieval-pg"),
+  ]);
   const registry = new PortRegistry();
   // stdout is the protocol channel; a port's own lines go to stderr.
   const logger = (line: { level: string; message: string }): void => { process.stderr.write(`${line.level} ${line.message}\n`); };
-  // Lazy-load optional retrieval/embedding packages so the default lexical floor avoids their startup cost.
-  const { createEmbeddedRetrievalPort, EMBEDDED_RETRIEVAL_DESCRIPTOR, registerEmbeddedRetrieval } = await import("@kizuki/retrieval-pg");
   // The vault's configured embedding port rides with the engine, so this
   // session's search can rank by vector and its writes cut chunks the same way.
   let embedding: Awaited<ReturnType<typeof bindConfiguredEmbedding>> = undefined;
@@ -135,6 +144,7 @@ export async function main(argv: string[]): Promise<void> {
     }
     principal = resolved;
   } else {
+    const { authenticateAgentCredential } = await import("../../core/src/agents/enrollment");
     const resolved = authenticateAgentCredential(db, options.authentication.reference);
     if (resolved === null) {
       db.close();

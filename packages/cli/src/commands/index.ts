@@ -1,5 +1,3 @@
-// Compiled workers enter the same executable. Load the private worker bootstrap before command dispatch.
-import "@kizuki/retrieval-pg/worker-entry";
 import { MEMT_SCHEMA } from "../option-schema";
 
 export interface CliIo {

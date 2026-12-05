@@ -1,19 +1,21 @@
 import { Database } from "bun:sqlite";
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import {
-  ConnectionStateStore,
-  createConnectionStateReader,
-  assertVaultControl,
-  ensureVaultId,
-  PortError,
-  readServeIntent,
-  readVaultId,
-  withLeaseHeldRefusal,
-} from "@kizuki/core";
-import type { ConnectionStateReader, RetrievalPort } from "@kizuki/core";
-import { assertBoundVaultId, inspectLedgerIdentity, LedgerIdentityError, LedgerReadError, LEDGER_SCHEMA_VERSION, ledgerNotReadyError, openLedgerRead, openReadyLedgerRead, openLedger, ledgerAccepted, readLedgerMark, sealLedger, initSearch, withControlWait } from "@kizuki/core/internal";
-import type { LedgerReadContext } from "@kizuki/core/internal";
+import { PortError } from "../../core/src/contracts/ports";
+import type { RetrievalPort } from "../../core/src/contracts/retrieval";
+import { withControlWait } from "../../core/src/ledger/busy";
+import { ConnectionStateStore, createConnectionStateReader } from "../../core/src/ledger/connection-state";
+import type { ConnectionStateReader } from "../../core/src/ledger/connection-state";
+import { LEDGER_SCHEMA_VERSION, openLedger } from "../../core/src/ledger/db";
+import { inspectLedgerIdentity, LedgerIdentityError } from "../../core/src/ledger/identity";
+import { ledgerAccepted, readLedgerMark, sealLedger } from "../../core/src/ledger/mark";
+import { LedgerReadError, ledgerNotReadyError, openReadyLedgerRead } from "../../core/src/ledger/read-context";
+import type { LedgerReadContext } from "../../core/src/ledger/read-context";
+import { initSearch } from "../../core/src/search/schema";
+import { readServeIntent } from "../../core/src/serve/intent";
+import { withLeaseHeldRefusal } from "../../core/src/serve/lease-held";
+import { assertBoundVaultId, ensureVaultId, readVaultId } from "../../core/src/serve/vault-id";
+import { assertVaultControl } from "../../core/src/vault/init";
 import { INVOCATION, shellQuote } from "./runtime";
 import { inspectConfiguredRetrieval, loadConfiguredEmbedding, openConfiguredRetrieval } from "./retrieval-runtime";
 import type { CliIo } from "./commands/index";
