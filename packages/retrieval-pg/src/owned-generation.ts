@@ -5,7 +5,21 @@ import { EMBEDDED_RETRIEVAL_DESCRIPTOR } from "./descriptor";
 import { EXTENSION_HASHES } from "./assets";
 
 const MAX_ENTRIES = 100_000;
-function refuse(): never { throw new PortError("unavailable", "owned retrieval generation is unsafe or exceeds maintenance bounds", false); }
+const ALLOWED_STORE_CHILDREN = new Set([
+  "retrieval.db",
+  "retrieval.db-wal",
+  "retrieval.db-shm",
+  "retrieval.db-journal",
+  "pgdata",
+  "docs.json",
+  "graph.json",
+  "embed-checkpoint.json",
+  "self-writes.json",
+]);
+
+function refuse(): never {
+  throw new PortError("unavailable", "owned retrieval generation is unsafe or exceeds maintenance bounds", false);
+}
 function entries(path: string, limit: number): string[] {
   const dir = opendirSync(path), names: string[] = [];
   try {
@@ -16,7 +30,6 @@ function entries(path: string, limit: number): string[] {
     return names;
   } finally { dir.closeSync(); }
 }
-function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
 function regular(path: string, maxBytes = Number.MAX_SAFE_INTEGER) {
   const st = lstatSync(path);
   if (!st.isFile() || st.nlink !== 1 || st.size > maxBytes) refuse();
@@ -89,7 +102,9 @@ export function validateOwnedGeneration(vaultPath: string, dataDir: string): voi
     const path = join(absolute, name);
     if (name === "store") {
       if (!lstatSync(path).isDirectory()) refuse();
-      for (const child of entries(path, 5)) if (!["pgdata", "docs.json", "graph.json", "embed-checkpoint.json", "self-writes.json"].includes(child)) refuse();
+      for (const child of entries(path, 16)) {
+        if (!ALLOWED_STORE_CHILDREN.has(child)) refuse();
+      }
       let count = 0;
       const walk = (entry: string, depth: number) => {
         if (++count > MAX_ENTRIES || depth > 64) refuse();
@@ -106,7 +121,8 @@ export function validateOwnedGeneration(vaultPath: string, dataDir: string): voi
           !isRfc3339(v.created_at) || (v.rebuilt_at !== null && !isRfc3339(v.rebuilt_at)) ||
           (v.space !== null && (typeof v.space !== "string" || v.space.length > 256)) ||
           !refusalMetadata(v.refusal) ||
-          (v.engine !== undefined && v.engine !== "pglite") || (v.schema !== undefined && v.schema !== 2)) refuse();
+          (v.engine !== undefined && v.engine !== "pglite" && v.engine !== "sqlite-hybrid") ||
+          (v.schema !== undefined && v.schema !== 2 && v.schema !== 3)) refuse();
     } else if (/^assets-[A-Za-z0-9]{6}$/.test(name) && lstatSync(path).isDirectory()) {
       const files = entries(path, 2);
       if (files.length > 2) refuse();

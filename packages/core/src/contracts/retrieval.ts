@@ -104,6 +104,7 @@ export interface RetrievalHit {
   readonly sensitivity: Sensitivity;
   readonly taint: "clean" | "quoted";
   readonly authority: RetrievalAuthority;
+  readonly lane_scores?: Readonly<Record<string, number>>;
 }
 
 export interface RetrievalResult {
@@ -111,6 +112,9 @@ export interface RetrievalResult {
   readonly degraded: string[];
   readonly timings_ms: Record<string, number>;
   readonly space: string | null;
+  readonly candidates_seen?: number;
+  readonly dropped?: number;
+  readonly tokens_used?: number;
 }
 
 export interface RetrievalMutationReport {
@@ -432,6 +436,27 @@ export function validateRetrievalResult(
     ) {
       invalid(`result.hits[${index}]`);
     }
+    let laneScores: Record<string, number> | undefined;
+    if (hit["lane_scores"] !== undefined) {
+      if (!isPlainObject(hit["lane_scores"])) {
+        invalid(`result.hits[${index}].lane_scores`);
+      }
+      const rawLane = hit["lane_scores"] as Record<string, unknown>;
+      const entries = Object.entries(rawLane);
+      if (
+        entries.length > 32 ||
+        entries.some(
+          ([k, v]) =>
+            k.length === 0 ||
+            k.length > 64 ||
+            typeof v !== "number" ||
+            !Number.isFinite(v),
+        )
+      ) {
+        invalid(`result.hits[${index}].lane_scores`);
+      }
+      laneScores = Object.fromEntries(entries) as Record<string, number>;
+    }
     return {
       doc_id: hit["doc_id"],
       score: hit["score"],
@@ -440,13 +465,29 @@ export function validateRetrievalResult(
       sensitivity: hit["sensitivity"],
       taint: hit["taint"],
       authority: hit["authority"],
+      ...(laneScores === undefined ? {} : { lane_scores: laneScores }),
     } as RetrievalHit;
   });
+  const optionalCounters: {
+    candidates_seen?: number;
+    dropped?: number;
+    tokens_used?: number;
+  } = {};
+  for (const key of ["candidates_seen", "dropped", "tokens_used"] as const) {
+    const raw = value[key];
+    if (raw !== undefined) {
+      if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+        invalid(`result.${key}`);
+      }
+      optionalCounters[key] = raw;
+    }
+  }
   return {
     hits,
     degraded: [...(value["degraded"] as string[])],
     timings_ms: timings as Record<string, number>,
     space: value["space"] as string | null,
+    ...optionalCounters,
   };
 }
 
