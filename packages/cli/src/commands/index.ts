@@ -1,4 +1,4 @@
-import { MEMT_SCHEMA } from "../option-schema";
+import { HISTORY_SCHEMA, MEMT_SCHEMA } from "../option-schema";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -623,6 +623,16 @@ const parityCommand: Command = lazyCommand(
   () => import("./parity").then((mod) => mod.parityCommand),
 );
 
+const historyCommand: Command = lazyCommand(
+  {
+    name: "history",
+    usage: "history [log] [--limit N] [--branch NAME] [--since TIME] [--until TIME] [--json] | history snapshot [--name NAME] [--message TEXT] [--branch NAME] [--json] | history diff <from> <to> [--json] | history revert <ref-or-receipt-ids...> [--dry-run] [--apply] [--json]",
+    summary: "inspect versioned memory history, create snapshots, diff state, or revert a receipt batch",
+    schema: HISTORY_SCHEMA,
+  },
+  () => import("./history").then((mod) => mod.historyCommand),
+);
+
 export const COMMANDS: readonly Command[] = [
   appCommand,
   agentCommand,
@@ -635,6 +645,7 @@ export const COMMANDS: readonly Command[] = [
   auditCommand,
   tellCommand,
   undoCommand,
+  historyCommand,
   queryCommand,
   contextCommand,
   hookCommand,

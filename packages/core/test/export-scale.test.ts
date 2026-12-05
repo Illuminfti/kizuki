@@ -197,11 +197,101 @@ test("export still rejects disallowed event fields and tampered small JSONL stre
     expect(report.events).toBe(64);
     expect(readdirSync(tmpdir()).filter(name => name.startsWith("kizuki-restore-jsonl-"))).toEqual(spoolsBefore);
 
-    // Tamper a small stream (<= 128 KiB, verified in-memory) without updating manifest hash.
+    // Tamper a small stream (<= 4 MiB, verified in-memory) without updating manifest hash.
     const grantsFile = join(backup, "ledger", "source_grants.jsonl");
     const original = readFileSync(grantsFile);
     writeFileSync(grantsFile, Buffer.concat([original, Buffer.from(" ")]));
     expect(() => restoreVault(backup, join(root, "restored-tampered"))).toThrow();
     expect(existsSync(join(root, "restored-tampered"))).toBe(false);
   } finally { db.close(); }
+});
+
+test("bulk restore restores all event triggers, secondary indexes, compat proposals, and fresh partition metadata", () => {
+  const root = mkdtempSync(join(tmpdir(), "kizuki-restore-bulk-invariants-"));
+  dirs.push(root);
+  const vault = join(root, "vault");
+  initVault(vault);
+  const db = openLedger(join(vault, ".kizuki", "kizuki.db"));
+  try {
+    const key = ulid();
+    registerConnection(db, "kizuki.fixture", key);
+    setSourceGrant(db, {
+      source_key: key,
+      expected_revision: 0,
+      operation_id: "grant-bulk",
+      policy,
+    });
+    const eventIds: string[] = [];
+    db.transaction(() => {
+      for (let i = 0; i < 80; i++) {
+        const res = accept(
+          db,
+          {
+            ...validEvent(),
+            connector_id: "kizuki.fixture",
+            source_record_id: `bulk-${i}`,
+            text: `Bulk restore invariant event ${i} `.repeat(40),
+          },
+          { source: { source_key: key, expected_revision: 1 } },
+        );
+        if (res.status !== "stored") throw new Error("expected stored");
+        eventIds.push(res.event.event_id);
+      }
+    })();
+
+    const expectedIndexes = db
+      .query<{ name: string; sql: string }, []>(
+        "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='events' AND sql IS NOT NULL ORDER BY name",
+      )
+      .all();
+    const expectedTriggers = db
+      .query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ('events_identity_insert','events_identity_update','native_owner_hash_insert','native_owner_hash_update') ORDER BY name",
+      )
+      .all()
+      .map((row) => row.name);
+
+    const backup = join(root, "backup");
+    const manifest = exportVault(db, vault, backup);
+    // events.jsonl > 128 KiB and <= 4 MiB exercises the widened inline path.
+    expect(manifest.files["ledger/events.jsonl"]!.size).toBeGreaterThan(131_072);
+    expect(manifest.files["ledger/events.jsonl"]!.size).toBeLessThan(4_194_304);
+
+    const spoolsBefore = readdirSync(tmpdir()).filter((name) => name.startsWith("kizuki-restore-jsonl-"));
+    const restored = join(root, "restored");
+    const report = restoreVault(backup, restored);
+    expect(report.events).toBe(80);
+    expect(readdirSync(tmpdir()).filter((name) => name.startsWith("kizuki-restore-jsonl-"))).toEqual(spoolsBefore);
+
+    const restoredDb = openLedger(join(restored, ".kizuki", "kizuki.db"));
+    try {
+      const actualIndexes = restoredDb
+        .query<{ name: string; sql: string }, []>(
+          "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='events' AND sql IS NOT NULL ORDER BY name",
+        )
+        .all();
+      const actualTriggers = restoredDb
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ('events_identity_insert','events_identity_update','native_owner_hash_insert','native_owner_hash_update') ORDER BY name",
+        )
+        .all()
+        .map((row) => row.name);
+      expect(actualIndexes).toEqual(expectedIndexes);
+      expect(actualTriggers).toEqual(expectedTriggers);
+      expect(restoredDb.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+      expect(restoredDb.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
+      const partition = restoredDb
+        .query<{ principal_id: string; reserved_at: string }, []>(
+          "SELECT principal_id, reserved_at FROM world_view_partitions WHERE partition_id = 0",
+        )
+        .get();
+      expect(partition?.principal_id).toBe("owner");
+      expect(typeof partition?.reserved_at).toBe("string");
+      expect(partition!.reserved_at.length).toBeGreaterThan(10);
+    } finally {
+      restoredDb.close();
+    }
+  } finally {
+    db.close();
+  }
 });
