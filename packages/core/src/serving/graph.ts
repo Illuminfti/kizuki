@@ -1,15 +1,18 @@
+import type { Database } from "bun:sqlite";
 import { readScopedGraph } from "./v2/graph";
 import { normalizeReadArgs, type GraphArgsV2 } from "./v2/read-input";
 import { stringArray } from "../vault/pages";
 import { bareRetrievalId } from "../retrieval/ids";
 import { visibleIndexDegraded } from "./index-health";
 import { authorize } from "../agents";
+import { tableExists } from "../ledger/schema";
 import { linkIndexFromPages, resolveWikilink } from "../graph/resolve";
 import type { AuditDenial, Grant } from "../agents";
 import { neighbors, neighborsForServing, wikilinks } from "../graph/graph";
 import type { GraphEdge, GraphEdgeKind } from "../graph/graph";
 import { enumOf, identifier } from "./arguments";
-import { createPageReadAccess, eligible, loadCanon, pageDecision, pageScope } from "./canon";
+import { registerServingCacheTrimmer } from "./cache-registry";
+import { createPageReadAccess, eligible, loadCanon, ownerDbStamp, pageDecision, pageScope } from "./canon";
 import type { CanonIndex, CanonReadAccess } from "./canon";
 import { auditArguments, gateAsync } from "./gate";
 import type { Served } from "./gate";
@@ -25,6 +28,32 @@ import { ENVELOPE_SCHEMA } from "./types";
 const GRAPH_EDGE_KINDS = ["wikilink", "subject", "source"] as const;
 
 const MAX_EDGES = 100;
+
+let ownerNonPrivateEdgesCache = new WeakMap<Database, { stamp: string; hasNonPrivate: boolean }>();
+registerServingCacheTrimmer(() => {
+  ownerNonPrivateEdgesCache = new WeakMap();
+});
+
+/**
+ * Owner-only check: false only when every row in `graph_edges` falls within the
+ * `"private"` ceiling, so an unfiltered owner audit pass cannot discover extra edges.
+ */
+function ownerHasNonPrivateGraphEdges(db: Database): boolean {
+  const stamp = ownerDbStamp(db);
+  if (stamp !== null) {
+    const cached = ownerNonPrivateEdgesCache.get(db);
+    if (cached !== undefined && cached.stamp === stamp) return cached.hasNonPrivate;
+  }
+  const hasNonPrivate =
+    !tableExists(db, "graph_edges") ||
+    db
+      .query(
+        "SELECT 1 FROM graph_edges WHERE sensitivity NOT IN ('public','personal','private') OR dest_sensitivity NOT IN ('public','personal','private') LIMIT 1",
+      )
+      .get() !== null;
+  if (stamp !== null) ownerNonPrivateEdgesCache.set(db, { stamp, hasNonPrivate });
+  return hasNonPrivate;
+}
 
 export interface GraphArgs {
   id: string;
@@ -225,27 +254,30 @@ export async function serveGraph<C extends ResponseContract = typeof ENVELOPE_SC
         limit: MAX_EDGES,
         ...(kinds === undefined ? {} : { kinds }),
       };
-      const authorizedDecisions = new Map<string, PageDecision>(decisions);
       const authorizedDenials: AuditDenial[] = [];
-      const accept = (edge: GraphEdge): boolean => {
-        const facts = readServableEvents(ctx.db, edge.kind === "source" ? [edge.dst] : []);
-        const classified = classifyGraph([edge], index, grant, facts, new Set(), true, authorizedDecisions, true, readAccess, grantOf);
-        const allow = classified.kept.length > 0;
-        if (authorizedDenials.length < MAX_EDGES) authorizedDenials.push(...classified.withheld);
-        return allow;
-      };
       let scopedTruncated = false;
-      const scopedFloor = () => {
-        const result = neighborsForServing(ctx.db, id, { ...query, ceiling: grant.ceiling, filter: accept }, graphServingScope(index, grant, page => {
-          const cached = authorizedDecisions.get(page.id);
-          if (cached !== undefined) return cached;
-          const resolved = pageDecision(index, grant, page, readAccess);
-          authorizedDecisions.set(page.id, resolved);
-          return resolved;
-        }));
-        scopedTruncated ||= result.truncated;
-        return result;
-      };
+      let scopedFloor: (() => ReturnType<typeof neighborsForServing>) | undefined;
+      if (ctx.principal.kind !== "owner") {
+        const authorizedDecisions = new Map<string, PageDecision>(decisions);
+        const accept = (edge: GraphEdge): boolean => {
+          const facts = edge.kind === "source" ? readServableEvents(ctx.db, [edge.dst]) : new Map<string, ServableEvent>();
+          const classified = classifyGraph([edge], index, grant, facts, new Set(), true, authorizedDecisions, true, readAccess, grantOf);
+          const allow = classified.kept.length > 0;
+          if (authorizedDenials.length < MAX_EDGES) authorizedDenials.push(...classified.withheld);
+          return allow;
+        };
+        scopedFloor = () => {
+          const result = neighborsForServing(ctx.db, id, { ...query, ceiling: grant.ceiling, filter: accept }, graphServingScope(index, grant, page => {
+            const cached = authorizedDecisions.get(page.id);
+            if (cached !== undefined) return cached;
+            const resolved = pageDecision(index, grant, page, readAccess);
+            authorizedDecisions.set(page.id, resolved);
+            return resolved;
+          }));
+          scopedTruncated ||= result.truncated;
+          return result;
+        };
+      }
       const found = walked.ok
         ? {
             id,
@@ -254,30 +286,42 @@ export async function serveGraph<C extends ResponseContract = typeof ENVELOPE_SC
           }
         : ctx.principal.kind === "owner"
           ? neighbors(ctx.db, id, { ...query, ceiling: grant.ceiling })
-          : scopedFloor();
-      const foundKeys = new Set(found.edges.map(edgeKey));
+          : scopedFloor!();
       // Ceiling shapes the served cap on the local floor. A configured
       // engine already applied the requested ceiling; core still authorizes.
-      const auditEdges =
-        ctx.principal.kind !== "owner" || walked.ok || grant.ceiling === undefined
-          ? []
-          : neighbors(ctx.db, id, query).edges.filter(
-              (edge) => !foundKeys.has(edgeKey(edge)),
-            );
-      const sourceEdgeIds = [...found.edges, ...auditEdges]
-        .filter((edge) => edge.kind === "source")
-        .map((edge) => edge.dst);
-      const facts = readServableEvents(ctx.db, sourceEdgeIds);
-      const uniqueEvents: ServableEvent[] = [];
-      const seenEventIds = new Set<string>();
-      for (const dst of sourceEdgeIds) {
-        const ev = facts.get(dst);
-        if (ev !== undefined && !seenEventIds.has(ev.event_id)) {
-          seenEventIds.add(ev.event_id);
-          uniqueEvents.push(ev);
-        }
+      let auditEdges: GraphEdge[] = [];
+      if (
+        ctx.principal.kind === "owner" &&
+        !walked.ok &&
+        grant.ceiling !== undefined &&
+        (grant.ceiling !== "private" || ownerHasNonPrivateGraphEdges(ctx.db))
+      ) {
+        const foundKeys = new Set(found.edges.map(edgeKey));
+        auditEdges = neighbors(ctx.db, id, query).edges.filter(
+          (edge) => !foundKeys.has(edgeKey(edge)),
+        );
       }
-      const eventDecisions = authorizeEventsBatch(index.sourceContext, grant, uniqueEvents, grantOf);
+      const sourceEdgeIds: string[] = [];
+      for (const edge of found.edges) if (edge.kind === "source") sourceEdgeIds.push(edge.dst);
+      for (const edge of auditEdges) if (edge.kind === "source") sourceEdgeIds.push(edge.dst);
+      let facts: Map<string, ServableEvent>;
+      let eventDecisions: Map<string, EventDecisionResult>;
+      if (sourceEdgeIds.length === 0) {
+        facts = new Map();
+        eventDecisions = new Map();
+      } else {
+        facts = readServableEvents(ctx.db, sourceEdgeIds);
+        const uniqueEvents: ServableEvent[] = [];
+        const seenEventIds = new Set<string>();
+        for (const dst of sourceEdgeIds) {
+          const ev = facts.get(dst);
+          if (ev !== undefined && !seenEventIds.has(ev.event_id)) {
+            seenEventIds.add(ev.event_id);
+            uniqueEvents.push(ev);
+          }
+        }
+        eventDecisions = authorizeEventsBatch(index.sourceContext, grant, uniqueEvents, grantOf);
+      }
       const seen = new Set<string>();
       const served = classifyGraph(
         found.edges,
@@ -295,25 +339,28 @@ export async function serveGraph<C extends ResponseContract = typeof ENVELOPE_SC
       // Supplement every agent traversal, independently of the provider's raw
       // overflow flag. Only the scoped floor can prove authorized overflow.
       if (walked.ok && ctx.principal.kind !== "owner") {
-        const floor = scopedFloor();
-        const extraFacts = readServableEvents(ctx.db, floor.edges.filter(edge => edge.kind === "source").map(edge => edge.dst));
+        const floor = scopedFloor!();
+        const extraSourceIds = floor.edges.filter(edge => edge.kind === "source").map(edge => edge.dst);
+        const extraFacts = extraSourceIds.length === 0 ? new Map<string, ServableEvent>() : readServableEvents(ctx.db, extraSourceIds);
         const extra = classifyGraph(floor.edges, index, grant, extraFacts, seen, true, decisions, true, readAccess, grantOf);
         served.kept.push(...extra.kept);
         served.withheld.push(...extra.withheld);
       }
-      const hidden = classifyGraph(
-        auditEdges,
-        index,
-        grant,
-        facts,
-        seen,
-        false,
-        decisions,
-        !walked.ok,
-        readAccess,
-        grantOf,
-        eventDecisions,
-      );
+      const hidden = auditEdges.length === 0
+        ? { kept: [] as GraphEdge[], withheld: [] as AuditDenial[] }
+        : classifyGraph(
+            auditEdges,
+            index,
+            grant,
+            facts,
+            seen,
+            false,
+            decisions,
+            !walked.ok,
+            readAccess,
+            grantOf,
+            eventDecisions,
+          );
 
       // Empty replies can still omit authorized subject, source or prose links.
       // When root is present, `index.pages` is equivalent to `permitted` inside

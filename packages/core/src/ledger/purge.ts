@@ -12,7 +12,7 @@ import { applyPurgeRewrite } from "../canon/apply";
 import { eraseCanonStageTraces } from "../canon/stage-recovery";
 import { CanonPageUnreadable, type CanonIo } from "../canon";
 import { CanonWriteError } from "../canon/errors";
-import { getClaim, listClaims, markClaimsAfterPurge } from "../claims/store";
+import { getClaim, markClaimsAfterPurge } from "../claims/store";
 import { collectLegacyPurgeSubjects, parseLegacyIdentityEvidence, resolveLegacyIdentityRef, scanLegacyIdentityRows } from "../claims/identity";
 import { PortError } from "../contracts/ports";
 import { EVENT_LIMITS } from "../contracts/event";
@@ -538,7 +538,8 @@ function collectCanonSnapshot(vaultPath: string): PageFingerprint[] {
   for (const page of report.pages) {
     rows.push({
       relPath: page.relPath,
-      hash: fileHash(page.path),
+      // `listCanonPagesReport` already computed SHA-256 over the exact file bytes.
+      hash: page.contentHash,
       page,
       sources: pageSources(page.data["sources"]),
     });
@@ -552,6 +553,16 @@ function collectCanonSnapshot(vaultPath: string): PageFingerprint[] {
     });
   }
   return rows;
+}
+
+function snapshotsMatch(a: readonly PageFingerprint[], b: readonly PageFingerprint[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (left.relPath !== right.relPath || left.hash !== right.hash) return false;
+  }
+  return true;
 }
 
 function matchPages(
@@ -664,13 +675,23 @@ function claimsCiting(
   eventIds: readonly string[],
 ): Claim[] {
   if (!tableExists(db, "claims") || eventIds.length === 0) return [];
-  const wanted = new Set(eventIds);
-  // Exhaust the existing streamed predicate; a browsing limit is not a purge
-  // boundary. Historical statuses may still have a pending derived removal.
-  return listClaims(db, {
-    limit: -1,
-    filter: (claim) => claim.provenance.some((id) => wanted.has(id)),
-  });
+  // Filter in SQL via json_each instead of deserializing every claim row in JS.
+  const rows = db
+    .query<{ claim_id: string }, [string]>(
+      `SELECT claim_id FROM claims
+        WHERE EXISTS (
+          SELECT 1 FROM json_each(claims.provenance) p
+           WHERE p.value IN (SELECT value FROM json_each(?))
+        )
+        ORDER BY created_at ASC, claim_id ASC`,
+    )
+    .all(JSON.stringify(eventIds));
+  const out: Claim[] = [];
+  for (const row of rows) {
+    const claim = getClaim(db, row.claim_id);
+    if (claim !== null) out.push(claim);
+  }
+  return out;
 }
 
 /** Remove rebuildable local ontology cache files so purged data cannot be served. */
@@ -1240,7 +1261,9 @@ function purgeEventsOwned(
   afterCanonSnapshot?.();
   const retrievalStore = resolveRetrievalStore(vaultPath, options);
 
+  let settledInPhaseOne = false;
   const outcome = db.transaction((): PurgeOutcome => {
+    settledInPhaseOne = false;
     const candidates = loadCandidates(db, filter, includeAliases);
     if (candidates.length === 0) {
       if (options.allow_empty === true) return emptyOutcome();
@@ -1306,6 +1329,9 @@ function purgeEventsOwned(
       ? db.query<never, [string, string]>(
           "INSERT OR IGNORE INTO purge_suppression_sources (receipt_id, source_key) SELECT ?, source_key FROM source_event_bindings WHERE event_id = ?")
       : null;
+    const insertBatchReceipt = db.query<never, [string, string]>(
+      "INSERT INTO purge_batch_receipts VALUES(?,?)",
+    );
     for (const candidate of candidates) {
       const receipt: PurgeReceipt = {
         receipt_id: receipts.length === 0 ? batchReceipt : mint(options.ids),
@@ -1324,7 +1350,7 @@ function purgeEventsOwned(
       );
       insertProof.run(receipt.receipt_id, candidate.content_hash, candidate.source_record_id, selectorKind);
       insertSuppressionSource?.run(receipt.receipt_id, candidate.event_id);
-      db.query("INSERT INTO purge_batch_receipts VALUES(?,?)").run(receipt.receipt_id, batchReceipt);
+      insertBatchReceipt.run(receipt.receipt_id, batchReceipt);
       eraseWorldEventSupports(db,candidate.event_id);
       deleteSupportEvents?.run(candidate.event_id);
       // Bun's run().changes includes FK cascades such as occurrence snapshots.
@@ -1388,6 +1414,18 @@ function purgeEventsOwned(
       ops.push(op);
     }
 
+    // Under normal non-interrupted runs with no late vault mutation between
+    // snapshot capture and the exclusive phase-1 transaction, confirm the
+    // canon inventory is unchanged and finalize batch discovery in the same
+    // transaction instead of paying a second write transaction and derived scan.
+    if (recoveryHook === undefined && afterCanonSnapshot === undefined) {
+      const postSnapshot = collectCanonSnapshot(vaultPath);
+      if (snapshotsMatch(snapshot, postSnapshot)) {
+        db.query("UPDATE purge_batches SET state='ready' WHERE batch_id=?").run(batchReceipt);
+        settledInPhaseOne = true;
+      }
+    }
+
     return {
       receipts,
       withdrawn_proposals: [...withdrawn].sort(),
@@ -1405,7 +1443,7 @@ function purgeEventsOwned(
   );
   recoveryHook?.("phase-one-committed");
   const batchId = outcome.receipts[0]?.receipt_id;
-  if (batchId !== undefined) {
+  if (batchId !== undefined && !settledInPhaseOne) {
     const discovered = catchUpHolds(db, vaultPath, batchId);
     outcome.canon_holds = discovered.holds;
     outcome.uncertain_pages = discovered.uncertain;
@@ -1641,7 +1679,12 @@ function rewriteHolds(
   }
   const unprovedPages = new Set(holds.filter(hold => unprovedReceipts.has(hold.proposal_id)).map(hold => hold.page_path));
   if (holds.length === 0) return rewritten;
-  const matchable = matchablePagePaths(vaultPath);
+  let matchable: Set<string> | null = null;
+  const deniedSourceBindingStmt = tableExists(db, "source_event_bindings")
+    ? db.query<unknown, [string]>(
+        "SELECT 1 FROM source_event_bindings b JOIN source_grants g ON g.source_key=b.source_key WHERE b.event_id=? AND g.status!='active'",
+      )
+    : null;
   const io = bindCanonFiles(scope, snapshotCanonIo({
     db,
     vault_path: vaultPath,
@@ -1661,15 +1704,14 @@ function rewriteHolds(
     if(pageSources===null&&historySources.length===0)continue;
     const toRemove = purgedCitations(db, sources);
     if (toRemove.length === 0) {
+      matchable ??= matchablePagePaths(vaultPath);
       if (matchable.has(hold.page_path)) liftHold(db, hold.page_path);
       continue;
     }
     // Removing only the citation would discard the authorization link while
     // retaining mixed or unmatched prose. Keep the hold until source erasure
     // can prove that every retained payload is independent of the denied source.
-    if (tableExists(db, "source_event_bindings") && toRemove.some(id =>
-      db.query("SELECT 1 FROM source_event_bindings b JOIN source_grants g ON g.source_key=b.source_key WHERE b.event_id=? AND g.status!='active'").get(id) !== null,
-    )) continue;
+    if (deniedSourceBindingStmt !== null && toRemove.some(id => deniedSourceBindingStmt.get(id) !== null)) continue;
     const purged = new Set(toRemove);
     const matchingClaims = claimsCiting(db, toRemove).filter((claim) => {
       if (claim.target !== null && hold.page_path.startsWith(claim.target)) {
@@ -1677,10 +1719,7 @@ function rewriteHolds(
       }
       return claim.provenance.some((id) => purged.has(id));
     });
-    const purgedClaims = matchingClaims.filter((claim) => {
-      const stored = getClaim(db, claim.claim_id);
-      return stored?.status === "purged";
-    });
+    const purgedClaims = matchingClaims.filter((claim) => claim.status === "purged");
     let receipt;
     try {
       receipt = applyPurgeRewrite(scope, io, {
@@ -1727,9 +1766,16 @@ function settleBatch(
   // otherwise recover retries it. The first compaction of a sweep covers the rest.
   const compacted = owned || options.sweep?.compacted === true || compactLedger(db);
   if (compacted && options.sweep !== undefined) options.sweep.compacted = true;
+  // Record the erasure row before the single final WAL truncate so both VACUUM
+  // and `purge_erasures` flush together in one checkpoint (zero leftover WAL frames).
+  const erasureAt = nowIso(options.now);
+  const erased: PurgeErasure = { ...payloads, database_sealed: compacted };
+  recordErasure(db, batchId, erasureAt, erased);
   const sealed = compacted && (owned || truncateLedgerLog(db));
-  const erased: PurgeErasure = { ...payloads, database_sealed: sealed };
-  recordErasure(db, batchId, nowIso(options.now), erased);
+  if (!sealed && erased.database_sealed) {
+    erased.database_sealed = false;
+    recordErasure(db, batchId, erasureAt, erased);
+  }
   return { rewritten, erased };
 }
 
@@ -1776,8 +1822,6 @@ export async function runPurge(
   }
   if (receiptId !== undefined) {
     Object.assign(phase1, settleBatch(scope, io, options, receiptId));
-    // Truncate last: only then are the old page images gone from the log.
-    phase1.erased.database_sealed = truncateLedgerLog(db) && phase1.erased.database_sealed;
   }
   return phase1;
   } finally { if (binding.owned) await binding.port?.close(); }

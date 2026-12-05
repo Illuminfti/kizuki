@@ -609,4 +609,23 @@ describe("applyCanonWrite", () => {
       MAX_FRONTMATTER_ARRAY_ITEMS,
     );
   });
+
+  test("a claim retracted during budget charging is still caught on post-charge re-admission", async () => {
+    const { db, io, vault } = fixture();
+    const eventId = putEvent(db);
+    const claim = await storeClaim(db, eventId);
+    const decision = resolveTarget(io, claim);
+    const base = createBudgetTracker({ canon_writes_per_run: 10 });
+    const hostileBudget = {
+      ...base,
+      chargeWrite(write: Parameters<typeof base.chargeWrite>[0]) {
+        db.query("UPDATE claims SET status = 'retracted' WHERE claim_id = ?").run(claim.claim_id);
+        base.chargeWrite(write);
+      },
+    };
+    expect(
+      code(attempt(() => applyCanonWrite(io, claim, decision, { writer: "loop", budget: hostileBudget }))),
+    ).toBe("claim_not_live");
+    expect(existsSync(join(vault, "people", "grace.md"))).toBe(false);
+  });
 });

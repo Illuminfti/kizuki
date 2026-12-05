@@ -357,7 +357,7 @@ async function servePacket(
     ctx,
     "context_packet",
     auditArguments(args),
-    async ({ ctx, at }): Promise<Served<ContextPacketData | ContextPacketDataV2>> => {
+    async ({ ctx, at, claimsEpoch: gateClaimsEpoch }): Promise<Served<ContextPacketData | ContextPacketDataV2>> => {
       // A v1 baseline key would be a second version switch, so it is refused before anything is read.
       if (v2) rejectLegacyKeys(args);
       const normalized = normalizeReadArgs(ctx, "context_packet", args, contract);
@@ -424,7 +424,7 @@ async function servePacket(
 
       // Only the v1 packet carries the vault's global epoch. It is a counter of
       // every policy change, so it is read here and nowhere near a v2 packet.
-      const epoch = v2 ? undefined : claimsEpoch(ctx.db);
+      const epoch = v2 ? undefined : (gateClaimsEpoch ?? claimsEpoch(ctx.db));
       const validUntil = new Date(
         Date.parse(at) + PACKET_TTL_MS,
       ).toISOString();

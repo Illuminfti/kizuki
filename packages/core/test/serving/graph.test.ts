@@ -427,4 +427,28 @@ describe("serveGraph", () => {
     expect(envelope.data?.edges).toHaveLength(100);
     expect(envelope.data?.truncated).toBe(true);
   });
+
+  test("owner graph audit fast path invalidates immediately when an unlabeled edge appears", async () => {
+    const clean = await serveGraph(fixture.owner(), { id: "fact:kettle" });
+    expect(clean.denied).toEqual([]);
+
+    const unlabeled = storeEvent(
+      fixture.db,
+      "unlabeled-graph-src",
+      "2026-03-01T00:00:00Z",
+      "Unlabeled event",
+      "person:ada",
+      undefined,
+    );
+    fixture.db
+      .query(
+        `INSERT INTO graph_edges (src, dst, kind, sensitivity, dest_sensitivity, taint, authority, provenance)
+         VALUES ('fact:kettle', ?, 'source', 'public', 'unlabeled', 'clean', 'model_inference', '[]')`,
+      )
+      .run(unlabeled);
+
+    const after = await serveGraph(fixture.owner(), { id: "fact:kettle", kinds: ["source"] });
+    expect(after.denied.some((entry) => entry.reason === "missing_sensitivity" && entry.count >= 1)).toBe(true);
+    expect((after.data?.edges ?? []).some((edge) => edge.dst === unlabeled)).toBe(false);
+  });
 });
