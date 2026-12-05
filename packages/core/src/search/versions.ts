@@ -65,12 +65,10 @@ function readSchemaAndEpoch(db: Database, hasReceipts: boolean): { schemaVersion
   return { schemaVersion: sv, epochActive: false };
 }
 
-/**
- * A hidden revision must not withdraw a visible answer. Only later versions
- * inside the reader's scope supersede this one. `events` is the anchor alias;
- * the same predicate serves the floor and rechecks port nominations.
- */
-export function currentVersionSql(db: Database, scope: VersionScope) {
+export function laterVersionConditions(
+  db: Database,
+  scope: VersionScope,
+): { sql: string; bindings: (string | number)[] } {
   // Short-circuit `later.event_id <> events.event_id` first so non-edited
   // records skip the correlated source-binding, timestamp, and policy checks
   // when SQLite visits the anchor row itself via `(connector_id, source_record_id)`.
@@ -107,8 +105,21 @@ export function currentVersionSql(db: Database, scope: VersionScope) {
     }
   }
   return {
-    sql: `NOT EXISTS (SELECT 1 FROM events AS later WHERE ${clauses.join(" AND ")})`,
+    sql: clauses.join(" AND "),
     bindings,
+  };
+}
+
+/**
+ * A hidden revision must not withdraw a visible answer. Only later versions
+ * inside the reader's scope supersede this one. `events` is the anchor alias;
+ * the same predicate serves the floor and rechecks port nominations.
+ */
+export function currentVersionSql(db: Database, scope: VersionScope) {
+  const cond = laterVersionConditions(db, scope);
+  return {
+    sql: `NOT EXISTS (SELECT 1 FROM events AS later WHERE ${cond.sql})`,
+    bindings: cond.bindings,
   };
 }
 

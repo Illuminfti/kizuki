@@ -36,7 +36,11 @@ import {
   readCursorStore,
 } from "../ledger/cursor-store";
 import { LedgerStoreError } from "../ledger/errors";
-import { accept } from "../ledger/ledger";
+import {
+  acceptInBatch,
+  createAcceptBatchContext,
+  type AcceptBatchContext,
+} from "../ledger/ledger";
 import { resolveSensitivity } from "../sensitivity/resolve";
 import { getConnectorSensitivity } from "../sensitivity/store";
 import { cascadeTombstone, produceForEvent } from "../staging/producers";
@@ -101,8 +105,10 @@ function processEventBody(
   db: Database,
   input: unknown,
   grants: ProducerGrants,
+  batchCtx: AcceptBatchContext,
   source?: SourceAdmission,
   context?: SourceTombstoneContext,
+  prevalidated = false,
 ): EventResult {
   const result: EventResult = {
     stored: 0,
@@ -112,7 +118,10 @@ function processEventBody(
     withdrawn: 0,
     retractions_filed: 0,
   };
-  const accepted = accept(db, input, source === undefined ? {} : { source });
+  const accepted = acceptInBatch(db, input, batchCtx, {
+    ...(source === undefined ? {} : { source }),
+    prevalidated,
+  });
   if (accepted.status === "error") {
     switch (accepted.kind) {
       case "infrastructure":
@@ -314,6 +323,7 @@ function runIngressedBatch(
   source?: SourceAdmission,
   context?: SourceTombstoneContext,
   pace?: () => void,
+  prevalidated?: WeakSet<object>,
 ): RunResult {
   const result: RunResult = {
     stored: 0,
@@ -336,6 +346,7 @@ function runIngressedBatch(
   while (index < events.length && !aborted) {
     const startIndex = index;
     const chunk = runImmediate(db, () => {
+      const batchCtx = createAcceptBatchContext(db, source);
       const chunkStart = pace === undefined ? 0 : performance.now();
       const chunkLimit = pace === undefined
         ? events.length
@@ -350,11 +361,20 @@ function runIngressedBatch(
       let withdrawn = 0;
       let retractions_filed = 0;
       let chunkAborted = false;
+      const runEvent = db.transaction(
+        (input: unknown, alreadyValid: boolean) =>
+          processEventBody(db, input, grants, batchCtx, source, context, alreadyValid),
+      );
       while (cursor < chunkLimit) {
         const input = events[cursor];
         cursor += 1;
+        const alreadyValid =
+          prevalidated !== undefined &&
+          typeof input === "object" &&
+          input !== null &&
+          prevalidated.has(input);
         try {
-          const event = db.transaction(() => processEventBody(db, input, grants, source, context)).immediate();
+          const event = runEvent.immediate(input, alreadyValid);
           stored += event.stored;
           duplicates += event.duplicates;
           if (event.suppressed !== undefined) {
@@ -486,30 +506,38 @@ function labelBatch(
   connectorId: string,
   sourceKey: string,
   batch: SyncBatch,
-): SyncBatch {
+): { batch: SyncBatch; prevalidated: WeakSet<object> } {
   const policy = getConnectorSensitivity(db, connectorId, sourceKey);
   const floor = policy?.floor ?? "private";
   const defaultSensitivity = policy?.default_sensitivity ?? "private";
   // An owner-lowered default trusts the owner's labels, not a missing one:
   // a record that arrives without a label is unknown, and unknown is private.
   const unlabeled = policy?.set_by === "grant" ? "private" : undefined;
-  return {
-    ...batch,
-    events: batch.events.map((input) => {
-      const validated = validateEventInput(input);
-      if (!validated.ok) return input;
-      return {
-        ...validated.value,
-        sensitivity_hint: resolveSensitivity({
-          connector_floor: floor,
-          connector_default: defaultSensitivity,
-          ...(validated.value.sensitivity_hint === undefined
-            ? unlabeled === undefined ? {} : { event_hint: unlabeled }
-            : { event_hint: validated.value.sensitivity_hint }),
-        }).sensitivity,
-      };
-    }),
-  };
+  const prevalidated = new WeakSet<object>();
+  const events = batch.events.map((input) => {
+    const validated = validateEventInput(input);
+    if (!validated.ok) return input;
+    const resolved = resolveSensitivity({
+      connector_floor: floor,
+      connector_default: defaultSensitivity,
+      ...(validated.value.sensitivity_hint === undefined
+        ? unlabeled === undefined ? {} : { event_hint: unlabeled }
+        : { event_hint: validated.value.sensitivity_hint }),
+    }).sensitivity;
+    if (validated.value.sensitivity_hint === resolved) {
+      prevalidated.add(validated.value);
+      return validated.value;
+    }
+    const labeled = Object.freeze({
+      ...validated.value,
+      sensitivity_hint: resolved,
+    });
+    if (validated.value.text.length < EVENT_LIMITS.textBytes - 1024) {
+      prevalidated.add(labeled);
+    }
+    return labeled;
+  });
+  return { batch: { ...batch, events }, prevalidated };
 }
 
 function isUnavailable(error: unknown, batch: SyncBatch | null): boolean {
@@ -797,13 +825,15 @@ async function runConnector(
   }
 
   // `batch` already passed `ingressBatch`; `labelBatch` only stamps host-resolved sensitivity.
+  const labeled = labelBatch(db, connector_id, source_key, batch);
   const processed = runIngressedBatch(
     db,
-    labelBatch(db, connector_id, source_key, batch),
+    labeled.batch,
     sourceGrants(manifest),
     admission ?? undefined,
     context,
     pace,
+    labeled.prevalidated,
   );
   const status: ConnectionRunStatus = processed.errors.length === 0 ? "ok" : "failed";
   const persisted = persistRun(

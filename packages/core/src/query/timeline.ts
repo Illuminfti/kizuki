@@ -56,27 +56,11 @@ interface TimelineRow {
 }
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const OCCURRED_AT_SECOND = instantSecondSql("events.occurred_at");
 const OCCURRED_AT_PAIR = instantPairSql("events.occurred_at");
-const OCCURRED_AT_ORDER = `${instantSecondSql("events.occurred_at")}, ${instantNanoSql("events.occurred_at")}`;
+const OCCURRED_AT_ORDER = `${OCCURRED_AT_SECOND}, ${instantNanoSql("events.occurred_at")}`;
 export const PREVIEW_CODE_POINTS = 160;
-const MIN_SAFE_LEXICAL_SECOND = Date.parse("0001-01-02T00:00:00Z") / 1000;
-const MAX_SAFE_LEXICAL_SECOND = Date.parse("9999-12-30T00:00:00Z") / 1000;
-
-/**
- * Lower/upper lexical bounds on `occurred_at` accounting for the widest
- * accepted RFC3339 timezone offset (`±23:59`, rounded to `±1` day), allowing
- * SQLite to range-scan `events_occurred_idx` before applying exact instant checks.
- */
-function minLexicalOccurredAt(epochSecond: number): string | null {
-  if (epochSecond < MIN_SAFE_LEXICAL_SECOND || epochSecond > MAX_SAFE_LEXICAL_SECOND) return null;
-  return new Date((epochSecond - 86_400) * 1000).toISOString().slice(0, 19);
-}
-
-function maxLexicalOccurredAt(epochSecond: number): string | null {
-  if (epochSecond < MIN_SAFE_LEXICAL_SECOND || epochSecond > MAX_SAFE_LEXICAL_SECOND) return null;
-  // `'z'` sorts above both `'T'` and `'t'`, so any RFC3339 string up through this date matches.
-  return `${new Date((epochSecond + 86_400) * 1000).toISOString().slice(0, 10)}z`;
-}
+const UNICODE_WS = /\s/;
 
 function dayWindow(day: string): { since: string; until: string } {
   if (!DAY.test(day)) {
@@ -92,10 +76,40 @@ function dayWindow(day: string): { since: string; until: string } {
   };
 }
 
+/**
+ * Single-pass O(PREVIEW_CODE_POINTS) whitespace collapse + trim + code-point
+ * truncation, matching `Array.from(text.replace(/\s+/g, " ").trim()).slice(0, 160).join("")`
+ * without scanning or allocating whole large event bodies.
+ */
 export function previewText(text: string): string {
-  return Array.from(text.replace(/\s+/g, " ").trim())
-    .slice(0, PREVIEW_CODE_POINTS)
-    .join("");
+  let out = "";
+  let count = 0;
+  let started = false;
+  let pendingSpace = false;
+  for (let i = 0; i < text.length && count < PREVIEW_CODE_POINTS; ) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = step === 1 ? text[i]! : text.slice(i, i + 2);
+    i += step;
+    const isWs =
+      cp <= 0x20
+        ? cp === 0x20 || (cp >= 0x09 && cp <= 0x0d)
+        : cp >= 0x80 && UNICODE_WS.test(ch);
+    if (isWs) {
+      if (started) pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace) {
+      out += " ";
+      count += 1;
+      pendingSpace = false;
+      if (count >= PREVIEW_CODE_POINTS) break;
+    }
+    started = true;
+    out += ch;
+    count += 1;
+  }
+  return out;
 }
 
 function validLimit(limit: number): number {
@@ -152,41 +166,52 @@ function timelinePlan(
   const bindings: (string | number)[] = [...selected.bindings];
   if (opts.day !== undefined) {
     const window = dayWindow(opts.day);
-    const startPair = instantBoundPair(window.since, "timeline day start");
-    const endPair = instantBoundPair(window.until, "timeline day end");
-    const minLex = minLexicalOccurredAt(startPair[0]);
-    const maxLex = maxLexicalOccurredAt(endPair[0]);
-    if (minLex !== null) { clauses.push("events.occurred_at >= ?"); bindings.push(minLex); }
-    if (maxLex !== null) { clauses.push("events.occurred_at <= ?"); bindings.push(maxLex); }
-    clauses.push(
-      `${OCCURRED_AT_PAIR} >= (?, ?)`,
-      `${OCCURRED_AT_PAIR} < (?, ?)`,
-    );
-    bindings.push(...startPair, ...endPair);
+    const [startSec, startNano] = instantBoundPair(window.since, "timeline day start");
+    const [endSec, endNano] = instantBoundPair(window.until, "timeline day end");
+    clauses.push(`${OCCURRED_AT_SECOND} >= ?`);
+    bindings.push(startSec);
+    if (startNano > 0) {
+      clauses.push(`${OCCURRED_AT_PAIR} >= (?, ?)`);
+      bindings.push(startSec, startNano);
+    }
+    if (endNano === 0) {
+      clauses.push(`${OCCURRED_AT_SECOND} < ?`);
+      bindings.push(endSec);
+    } else {
+      clauses.push(`${OCCURRED_AT_SECOND} <= ?`, `${OCCURRED_AT_PAIR} < (?, ?)`);
+      bindings.push(endSec, endSec, endNano);
+    }
   }
   if (opts.since !== undefined) {
-    const startPair = instantBoundPair(opts.since, "timeline since");
-    const minLex = minLexicalOccurredAt(startPair[0]);
-    if (minLex !== null) { clauses.push("events.occurred_at >= ?"); bindings.push(minLex); }
-    clauses.push(`${OCCURRED_AT_PAIR} >= (?, ?)`);
-    bindings.push(...startPair);
+    const [startSec, startNano] = instantBoundPair(opts.since, "timeline since");
+    clauses.push(`${OCCURRED_AT_SECOND} >= ?`);
+    bindings.push(startSec);
+    if (startNano > 0) {
+      clauses.push(`${OCCURRED_AT_PAIR} >= (?, ?)`);
+      bindings.push(startSec, startNano);
+    }
   }
   if (opts.until !== undefined) {
-    const endPair = instantBoundPair(opts.until, "timeline until");
-    const maxLex = maxLexicalOccurredAt(endPair[0]);
-    if (maxLex !== null) { clauses.push("events.occurred_at <= ?"); bindings.push(maxLex); }
-    clauses.push(`${OCCURRED_AT_PAIR} < (?, ?)`);
-    bindings.push(...endPair);
+    const [endSec, endNano] = instantBoundPair(opts.until, "timeline until");
+    if (endNano === 0) {
+      clauses.push(`${OCCURRED_AT_SECOND} < ?`);
+      bindings.push(endSec);
+    } else {
+      clauses.push(`${OCCURRED_AT_SECOND} <= ?`, `${OCCURRED_AT_PAIR} < (?, ?)`);
+      bindings.push(endSec, endSec, endNano);
+    }
   }
   if (opts.after !== undefined) {
     if (typeof opts.after.event_id !== "string" || opts.after.event_id.length === 0) {
       throw new RangeError("timeline cursor event_id is invalid");
     }
     const cursorPair = instantBoundPair(opts.after.occurred_at, "timeline cursor");
-    const minLex = minLexicalOccurredAt(cursorPair[0]);
-    if (minLex !== null) { clauses.push("events.occurred_at >= ?"); bindings.push(minLex); }
-    clauses.push(`(${OCCURRED_AT_ORDER}, events.event_id) > (?, ?, ?)`);
+    clauses.push(
+      `${OCCURRED_AT_SECOND} >= ?`,
+      `(${OCCURRED_AT_ORDER}, events.event_id) > (?, ?, ?)`,
+    );
     bindings.push(
+      cursorPair[0],
       ...cursorPair,
       opts.after.event_id,
     );

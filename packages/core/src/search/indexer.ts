@@ -201,7 +201,9 @@ function insertDoc(db: Database, doc: SearchDocument): void {
 
 export function deleteDoc(db: Database, scope: DocScope, docId: string): void {
   const id = namespaced(scope, docId);
-  deleteFtsRow(db, documentRowId(db, id));
+  const rowid = documentRowId(db, id);
+  if (rowid === null) return;
+  deleteFtsRow(db, rowid);
   db.query<never, [string]>("DELETE FROM search_documents WHERE doc_id = ?").run(
     id,
   );
@@ -235,11 +237,16 @@ export function replacePage(db: Database, page: CanonPage, assessed?: WalkEviden
 function replaceEvent(db: Database, event: CaptureEvent): void {
   deleteDoc(db, "ledger", event.event_id);
   if (event.deleted) {
+    // Resolve rowids through search_documents first so FTS5 deletes by rowid
+    // in O(k) instead of scanning every row of search_docs by doc_id.
     db.query<never, [string, string]>(
       `DELETE FROM search_docs
-       WHERE scope = 'ledger' AND doc_id IN (
-         SELECT 'event:' || event_id FROM events
-         WHERE connector_id = ? AND source_record_id = ?
+       WHERE rowid IN (
+         SELECT d.rowid FROM search_documents d
+         WHERE d.scope = 'ledger' AND d.doc_id IN (
+           SELECT 'event:' || event_id FROM events
+           WHERE connector_id = ? AND source_record_id = ?
+         )
        )`,
     ).run(event.connector_id, event.source_record_id);
     db.query<never, [string, string]>(
@@ -360,9 +367,19 @@ export function removeSearchForPurge(
     ).all(documents, events);
     for (const row of rows) removed.add(row.doc_id);
   }
-  for (const table of ["search_documents", "search_docs"] as const) {
-    if (!tableExists(db, table)) continue;
-    const remove = db.query<never, [string]>(`DELETE FROM ${table} WHERE doc_id = ?`);
+  const hasDocs = tableExists(db, "search_documents");
+  const hasFts = tableExists(db, "search_docs");
+  if (hasFts) {
+    const deleteByRowid = db.query<never, [number]>("DELETE FROM search_docs WHERE rowid = ?");
+    const deleteByDocId = db.query<never, [string]>("DELETE FROM search_docs WHERE doc_id = ?");
+    for (const id of removed) {
+      const rowid = hasDocs ? documentRowId(db, id) : null;
+      if (rowid !== null) deleteByRowid.run(rowid);
+      else deleteByDocId.run(id);
+    }
+  }
+  if (hasDocs) {
+    const remove = db.query<never, [string]>("DELETE FROM search_documents WHERE doc_id = ?");
     for (const id of removed) remove.run(id);
   }
   return [...removed];
