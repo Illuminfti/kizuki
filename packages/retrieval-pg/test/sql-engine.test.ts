@@ -65,7 +65,7 @@ describe("real embedded SQL engine", () => {
     } finally { release.resolve(); await store.close(); fixture.cleanup(); }
   });
 
-  test("SQL indexes exist and planner can use HNSW, FTS and trigram after reopen", async () => {
+  test("native SQLite indexes exist and planner uses FTS5, title trigrams, and cached vector slab after reopen", async () => {
     const fixture = temporaryPortContext();
     const port = await openEmbeddedRetrievalPort(fixture.ctx, { embedding: new FixtureEmbeddingPort() });
     try {
@@ -76,21 +76,47 @@ describe("real embedded SQL engine", () => {
     }
     const store = await SqlStore.open(fixture.ctx.data_dir);
     try {
-      const indexes = JSON.stringify((await store.db.query("SELECT indexname FROM pg_indexes WHERE schemaname='public'")).rows);
-      for (const index of ["retrieval_docs_fts_gin", "retrieval_docs_title_trgm", "retrieval_chunks_hnsw_cosine"]) {
-        expect(indexes).toContain(index);
-      }
-      await store.db.exec("SET enable_seqscan=off");
-      for (const [sql, index] of [
-        ["EXPLAIN SELECT doc_id FROM retrieval_docs WHERE search_doc @@ plainto_tsquery('simple','compiler')", "retrieval_docs_fts_gin"],
-        ["EXPLAIN SELECT doc_id FROM retrieval_docs WHERE title % 'compilor'", "retrieval_docs_title_trgm"],
-        ["EXPLAIN SELECT chunk_id FROM retrieval_chunks ORDER BY embedding::vector(8) <=> '[1,0,0,0,0,0,0,0]' LIMIT 2", "retrieval_chunks_hnsw_cosine"],
+      const objects = JSON.stringify((await store.db.query("SELECT name FROM sqlite_master WHERE type IN ('table','index')")).rows);
+      for (const name of [
+        "retrieval_fts",
+        "retrieval_title_trigrams",
+        "retrieval_docs_scope",
+        "retrieval_chunks_pending",
+        "retrieval_chunks_space",
+        "chunk_embedding_cache",
       ]) {
-        expect(JSON.stringify((await store.db.query(sql!)).rows)).toContain(index!);
+        expect(objects).toContain(name);
       }
+      const ftsPlan = JSON.stringify((await store.db.query("EXPLAIN QUERY PLAN SELECT doc_id FROM retrieval_fts WHERE retrieval_fts MATCH 'compiler'")).rows);
+      expect(ftsPlan).toContain("retrieval_fts");
+      const trigramPlan = JSON.stringify((await store.db.query("EXPLAIN QUERY PLAN SELECT doc_id FROM retrieval_title_trigrams WHERE trigram = 'com'")).rows);
+      expect(trigramPlan).toContain("PRIMARY KEY");
+      const vecHits = await store.vector(
+        { ...SYNTHETIC_QUERY, mode: "vector", text: "compiler", scope: {}, ceiling: "public" },
+        new Float32Array([1, 0, 0, 0, 0, 0, 0, 0]),
+        FIXTURE_SPACE,
+      );
+      expect(vecHits.map((row) => row.doc.doc_id)).toEqual(["page:compiler"]);
     }
     finally {
       await store.close();
+      fixture.cleanup();
+    }
+  });
+
+  test("legacy pgdata directory is automatically migrated away without loading PGlite", async () => {
+    const fixture = temporaryPortContext();
+    const pgdata = join(fixture.ctx.data_dir, "store", "pgdata");
+    mkdirSync(pgdata, { recursive: true, mode: 0o700 });
+    writeFileSync(join(pgdata, "PG_VERSION"), "17\n");
+    const port = await openEmbeddedRetrievalPort(fixture.ctx);
+    try {
+      expect(existsSync(pgdata)).toBe(false);
+      expect(existsSync(join(fixture.ctx.data_dir, "store", "retrieval.db"))).toBe(true);
+      await port.upsert([SYNTHETIC_DOCS[0]!]);
+      expect((await port.search(SYNTHETIC_QUERY)).hits.map((h) => h.doc_id)).toEqual(["page:grace"]);
+    } finally {
+      await port.close();
       fixture.cleanup();
     }
   });
@@ -199,7 +225,7 @@ test("schema v1 migrates to nullable update dates without losing documents; unkn
     await first.upsert([doc("page:known", { updated_at: "2026-01-01T00:00:00Z" })]);
     await first.close();
     const v1 = await SqlStore.open(fixture.ctx.data_dir);
-    await v1.db.exec("DELETE FROM schema_migrations WHERE version=2; ALTER TABLE retrieval_docs ALTER COLUMN updated_at SET NOT NULL");
+    await v1.db.exec("DELETE FROM schema_migrations WHERE version IN (2, 3)");
     await v1.close();
     const reopened = await openEmbeddedRetrievalPort(fixture.ctx);
     await reopened.upsert([doc("page:unknown", { updated_at: null })]);
@@ -209,7 +235,7 @@ test("schema v1 migrates to nullable update dates without losing documents; unkn
       expect((await migrated.db.query("SELECT version FROM schema_migrations ORDER BY version")).rows).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
       expect((await migrated.db.query("SELECT updated_at FROM retrieval_docs WHERE doc_id='page:unknown'")).rows).toEqual([{ updated_at: null }]);
       expect((await migrated.pending(1))[0]?.doc_id).toBe("page:known");
-      expect((await migrated.db.query("SELECT count(*)::integer AS n FROM retrieval_docs")).rows).toEqual([{ n: 2 }]);
+      expect((await migrated.db.query("SELECT count(*) AS n FROM retrieval_docs")).rows).toEqual([{ n: 2 }]);
     } finally { await migrated.close(); }
   } finally { fixture.cleanup(); }
 });

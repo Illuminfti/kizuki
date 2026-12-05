@@ -73,7 +73,7 @@ const words = (count: number, prefix = "w") =>
 async function chunkRows(
   port: EmbeddedRetrievalPort,
 ): Promise<
-  Array<{ chunk_id: string; body: string; embedding: string | null }>
+  Array<{ chunk_id: string; body: string; embedding: Uint8Array | null }>
 > {
   const store = (
     port as unknown as {
@@ -84,9 +84,9 @@ async function chunkRows(
     await store.db.query<{
       chunk_id: string;
       body: string;
-      embedding: string | null;
+      embedding: Uint8Array | null;
     }>(
-      "SELECT chunk_id, body, embedding::text AS embedding FROM retrieval_chunks ORDER BY chunk_id",
+      "SELECT chunk_id, body, embedding FROM retrieval_chunks ORDER BY chunk_id",
     )
   ).rows;
 }

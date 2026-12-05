@@ -35,6 +35,7 @@ describe("retrieval-pg isolation", () => {
       expect(source).not.toMatch(/\bfetch\s*\(/);
       expect(source).not.toMatch(/node:child_process|node:http|node:net/);
       expect(source).not.toMatch(/Bun\.spawn|spawnSync/);
+      expect(source).not.toMatch(/@electric-sql\/pglite/);
     }
   });
 });

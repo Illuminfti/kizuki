@@ -120,11 +120,13 @@ export function hitsFromCandidates(
   docs: ReadonlyMap<string, RetrievalDoc>,
   query: string,
   limit: number,
+  laneScoresByDoc?: ReadonlyMap<string, Readonly<Record<string, number>>>,
 ): RetrievalHit[] {
   const hits: RetrievalHit[] = [];
   for (const candidate of candidates) {
     const doc = docs.get(candidate.id);
     if (doc === undefined || doc.sensitivity === null) continue;
+    const laneScores = laneScoresByDoc?.get(candidate.id);
     hits.push({
       doc_id: candidate.id,
       score: candidate.score,
@@ -133,6 +135,7 @@ export function hitsFromCandidates(
       sensitivity: doc.sensitivity,
       taint: doc.taint,
       authority: doc.authority,
+      ...(laneScores === undefined ? {} : { lane_scores: laneScores }),
     });
   }
   hits.sort(compareHits);

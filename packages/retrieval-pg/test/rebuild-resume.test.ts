@@ -16,7 +16,7 @@ async function stage(f: ReturnType<typeof temporaryPortContext>) {
 }
 async function counts(f: ReturnType<typeof temporaryPortContext>) {
   const store = await SqlStore.open(f.ctx.data_dir);
-  try { return (await store.db.query<{docs: number; vectors: number}>("SELECT (SELECT count(*)::int FROM rebuild_docs) AS docs,(SELECT count(*)::int FROM rebuild_vectors) AS vectors")).rows[0]!; }
+  try { return (await store.db.query<{docs: number; vectors: number}>("SELECT (SELECT count(*) FROM rebuild_docs) AS docs, (SELECT count(*) FROM rebuild_vectors) AS vectors")).rows[0]!; }
   finally { await store.close(); }
 }
 test("interrupted work resumes after reopen and activates only a complete generation", async () => {
