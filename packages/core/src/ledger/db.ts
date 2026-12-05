@@ -50,6 +50,7 @@ import { applyClaimHistorySchema } from "../world/tables/known";
 import { applyWorldViewTables } from "../world/tables/views";
 import { applyEventClassesMigration } from "./migrations/event-classes";
 import { applyScopedClaimIdempotency } from "../claims/scoped-idempotency";
+import { instantNanoSql, instantSecondSql } from "../query/sql";
 
 interface Migration {
   version: number;
@@ -311,6 +312,43 @@ function writeSchemaVersion(db: Database, version: number): void {
   oneShotRun(db, "UPDATE schema_version SET version = ?", version);
 }
 
+const EVENTS_OCCURRED_INSTANT_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS events_occurred_instant_idx
+  ON events(${instantSecondSql("occurred_at")}, ${instantNanoSql("occurred_at")}, event_id);
+CREATE INDEX IF NOT EXISTS events_deleted_idx
+  ON events(connector_id, source_record_id, accepted_at, event_id)
+  WHERE deleted = 1;
+`;
+
+const CLAIMS_WORLD_PENDING_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS claims_world_pending_idx
+  ON claims(is_world_typed, status, receipt_id, claim_id);
+`;
+
+const SEARCH_DOCUMENTS_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS search_documents_scope_doc_idx
+  ON search_documents(scope, doc_id);
+CREATE INDEX IF NOT EXISTS search_documents_canon_path_idx
+  ON search_documents(scope, path)
+  WHERE scope = 'canon';
+`;
+
+/**
+ * Idempotent composite and expression indexes that accelerate serving, timeline
+ * ordering, world materialization, and search counts without changing schema_version.
+ */
+function ensurePerformanceIndexes(db: Database): void {
+  if (tableExists(db, "events")) {
+    db.exec(EVENTS_OCCURRED_INSTANT_INDEX_SQL);
+  }
+  if (tableExists(db, "claims") && tableColumns(db, "claims").includes("is_world_typed")) {
+    db.exec(CLAIMS_WORLD_PENDING_INDEX_SQL);
+  }
+  if (tableExists(db, "search_documents")) {
+    db.exec(SEARCH_DOCUMENTS_INDEXES_SQL);
+  }
+}
+
 function migrate(db: Database, options: { includeStaging?: boolean } = {}): void {
   repairSchemaVersion(db);
   const current = readSchemaVersion(db);
@@ -328,6 +366,7 @@ function migrate(db: Database, options: { includeStaging?: boolean } = {}): void
       applyDerivedV10(db);
       repairClaimsCompatibility(db, options);
       applyScopedClaimIdempotency(db);
+      ensurePerformanceIndexes(db);
     }).immediate();
     assertLedgerSchema(db, latest);
     return;
@@ -347,6 +386,7 @@ function migrate(db: Database, options: { includeStaging?: boolean } = {}): void
       }
       repairClaimsCompatibility(db, options);
       applyScopedClaimIdempotency(db);
+      ensurePerformanceIndexes(db);
       if (rebuildReceipts && db.query("PRAGMA foreign_key_check").get() !== null)
         throw new LedgerStoreError("corrupt", "typed canon migration violated foreign keys");
     }).immediate();
@@ -364,8 +404,21 @@ function validatedBusyTimeout(value: number | undefined): number {
   return timeout;
 }
 
+const WRITER_CACHE_SIZE_KIB = -65_536;
+const SERVING_CACHE_SIZE_KIB = -32_768;
+
 function configureLedgerBusyTimeout(db: Database, timeout: number): void {
   db.exec(`PRAGMA busy_timeout = ${timeout}`);
+}
+
+/**
+ * Connection-local SQLite performance PRAGMAs. Never touch `synchronous` (enrollment
+ * requires FULL >= 2) and never acquire a write lock, so serving opens stay read-only.
+ */
+function configureLedgerPragmas(db: Database, mode: "writer" | "serving"): void {
+  const cacheSize = mode === "writer" ? WRITER_CACHE_SIZE_KIB : SERVING_CACHE_SIZE_KIB;
+  db.exec(`PRAGMA cache_size = ${cacheSize}`);
+  db.exec("PRAGMA temp_store = MEMORY");
 }
 
 /**
@@ -399,6 +452,7 @@ export function openLedger(
     configureLedgerWalLifecycle(db, dbPath);
     // Apply before migrations: concurrent process startup is a writer too.
     configureLedgerBusyTimeout(db, timeout);
+    configureLedgerPragmas(db, "writer");
     ensureLedgerSchema(db, options);
     return db;
   } catch (error) {
@@ -439,6 +493,7 @@ export function openLedgerForServing(
   try {
     configureLedgerWalLifecycle(db, dbPath);
     configureLedgerBusyTimeout(db, timeout);
+    configureLedgerPragmas(db, "serving");
     if (servableAsOpened(db)) {
       db.exec("PRAGMA foreign_keys = ON");
       return db;
@@ -452,6 +507,13 @@ export function openLedgerForServing(
     db.close();
     throw error;
   }
+}
+
+/** Run SQLite's bounded planner-statistics optimization on a writable handle. */
+export function optimizeLedger(db: Database): void {
+  retryWhileBusy(() => {
+    db.exec("PRAGMA optimize");
+  });
 }
 
 export function inspectOpenLedgerHealth(

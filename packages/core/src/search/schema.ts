@@ -43,11 +43,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_docs USING fts5(
 );
 `;
 
+const SEARCH_DOCUMENTS_INDEXES = `
+CREATE INDEX IF NOT EXISTS search_documents_scope_doc_idx
+  ON search_documents(scope, doc_id);
+CREATE INDEX IF NOT EXISTS search_documents_canon_path_idx
+  ON search_documents(scope, path)
+  WHERE scope = 'canon';
+`;
+
 export function initSearch(db: Database): void {
   if (tableExists(db, "search_docs") && !tableExists(db, "search_documents")) {
     db.exec("DROP TABLE search_docs");
   }
   db.exec(SEARCH_DOCUMENTS_SCHEMA);
+  db.exec(SEARCH_DOCUMENTS_INDEXES);
   db.exec(SEARCH_FTS_SCHEMA);
   initDerivedMeta(db);
 }
