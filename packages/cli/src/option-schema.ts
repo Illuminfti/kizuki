@@ -234,6 +234,45 @@ const AGENT_LIST_HELP: HelpTopic = {
   schema: AGENT_LIST_SCHEMA,
 };
 
+export const HISTORY_SCHEMA = {
+  options: ["--limit", "--branch", "--since", "--until", "--name", "--message"],
+  flags: ["--json", "--dry-run", "--apply"],
+  defaults: { "--limit": "50", "--branch": "main" },
+  bounds: {
+    "--limit": "1..1000",
+    "--branch": "branch name",
+    "--since": "RFC3339",
+    "--until": "RFC3339",
+    "--name": "snapshot name",
+    "--message": "snapshot description",
+  },
+} as const satisfies CommandHelpSchema;
+
+export const HISTORY_SUBCOMMANDS = {
+  log: {
+    usage: "history [log] [--limit N] [--branch NAME] [--since TIME] [--until TIME] [--json]",
+    summary: "list versioned memory snapshots and canon receipts in reverse chronological order",
+  },
+  snapshot: {
+    usage: "history snapshot [--name NAME] [--message TEXT] [--branch NAME] [--json]",
+    summary: "record an immutable point-in-time memory snapshot over SQLite watermarks",
+  },
+  diff: {
+    usage: "history diff <from> <to> [--json]",
+    summary: "show added, modified, or reverted canon pages and claims between two refs",
+  },
+  revert: {
+    usage: "history revert <ref-or-receipt-ids...> [--dry-run] [--apply] [--json]",
+    summary: "preview (default dry-run) or atomically revert a batch of canon receipts",
+  },
+} as const;
+
+export type HistorySubcommand = keyof typeof HISTORY_SUBCOMMANDS;
+
+export function historySubcommand(name: string): HistorySubcommand | undefined {
+  return Object.hasOwn(HISTORY_SUBCOMMANDS, name) ? (name as HistorySubcommand) : undefined;
+}
+
 export function lookupCommandHelp(
   verb: string,
   rest: readonly string[],
@@ -242,6 +281,10 @@ export function lookupCommandHelp(
   if (verb === "memt") {
     const name = memtSubcommand(rest[0]!);
     return name === undefined ? undefined : { name: `memt ${name}`, ...MEMT_SUBCOMMANDS[name], schema: MEMT_SCHEMA };
+  }
+  if (verb === "history") {
+    const name = historySubcommand(rest[0]!);
+    return name === undefined ? undefined : { name: `history ${name}`, ...HISTORY_SUBCOMMANDS[name], schema: HISTORY_SCHEMA };
   }
   if (verb === "agent") {
     if (rest[0] === "revoke") return AGENT_REVOKE_HELP;

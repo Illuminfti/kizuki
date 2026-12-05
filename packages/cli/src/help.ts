@@ -11,7 +11,7 @@ const GROUPS: readonly { title: string; names: readonly string[] }[] = [
   { title: "Start", names: ["app", "init", "import", "doctor"] },
   { title: "Recall", names: ["query", "context", "world", "memt", "ontology", "attention", "reflex"] },
   { title: "Sources", names: ["connect", "backfill", "sync"] },
-  { title: "Correct", names: ["tell", "undo", "audit"] },
+  { title: "Correct", names: ["tell", "undo", "audit", "history"] },
   { title: "Run", names: ["serve", "models", "agent", "hook"] },
   { title: "Custody", names: ["purge", "backup", "export", "restore", "rebuild", "recover", "verify"] },
   { title: "Meta", names: ["version", "parity"] },
@@ -97,6 +97,13 @@ const EXAMPLES: Readonly<Record<string, readonly string[]>> = {
   ],
   undo: [`${INVOCATION} undo RECEIPT_ID`],
   audit: [`${INVOCATION} audit --list`, `${INVOCATION} audit --json`],
+  history: [
+    `${INVOCATION} history log --limit 20`,
+    `${INVOCATION} history snapshot --name v1 --message "baseline"`,
+    `${INVOCATION} history diff v1 HEAD`,
+    `${INVOCATION} history revert v1 --dry-run`,
+    `${INVOCATION} history revert v1 --apply`,
+  ],
   serve: [
     `${INVOCATION} serve --once --no-http`,
     `${INVOCATION} serve status`,

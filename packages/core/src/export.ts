@@ -582,6 +582,11 @@ class StagingSyncBatch {
     }
   }
 
+  untrackFile(path: string): void {
+    const index = this.nonEmptyFiles.indexOf(path);
+    if (index !== -1) this.nonEmptyFiles.splice(index, 1);
+  }
+
   flush(): void {
     if (linuxSyncFileRange !== null) {
       for (const path of this.nonEmptyFiles) {
@@ -1346,7 +1351,7 @@ function verifyEmptyStream(path: string, expected: { sha256: string; size: numbe
   }
 }
 
-const INLINE_JSONL_MAX_BYTES = 131_072;
+const INLINE_JSONL_MAX_BYTES = 4_194_304;
 
 function readVerifiedSmallStream(
   path: string,
@@ -1376,6 +1381,91 @@ function readVerifiedSmallStream(
     throw new Error(INVENTORY_CHANGED);
   }
   return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
+}
+
+function forEachBoundLineFromBuffer(
+  data: Buffer,
+  maxRowBytes: number,
+  onRow: (row: unknown) => void,
+): void {
+  let offset = 0;
+  while (offset < data.byteLength) {
+    const newline = data.indexOf(0x0a, offset);
+    const end = newline === -1 ? data.byteLength : newline;
+    const line = data.subarray(offset, end);
+    if (line.byteLength > maxRowBytes) throw new Error("backup record exceeds its byte bound");
+    if (line.byteLength > 0) onRow(JSON.parse(FATAL_UTF8.decode(line)));
+    if (newline === -1) break;
+    offset = newline + 1;
+  }
+}
+
+function forEachBoundLineFromFile(
+  path: string,
+  maxRowBytes: number,
+  onRow: (row: unknown) => void,
+): void {
+  const input = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    requireSingleLinkRegularFile(input);
+    const buf = Buffer.alloc(CHUNK);
+    const parts: Buffer[] = [];
+    let pending = 0;
+    let read = readSync(input, buf);
+    while (read > 0) {
+      const chunk = buf.subarray(0, read);
+      let offset = 0;
+      while (offset < chunk.byteLength) {
+        const newline = chunk.indexOf(0x0a, offset);
+        const piece = chunk.subarray(offset, newline === -1 ? chunk.byteLength : newline);
+        if (pending + piece.byteLength > maxRowBytes) throw new Error("backup record exceeds its byte bound");
+        if (newline === -1) {
+          if (piece.byteLength > 0) {
+            parts.push(Buffer.from(piece));
+            pending += piece.byteLength;
+          }
+          break;
+        }
+        const line = pending === 0 ? piece : Buffer.concat([...parts, piece], pending + piece.byteLength);
+        parts.length = 0;
+        pending = 0;
+        if (line.byteLength > 0) onRow(JSON.parse(FATAL_UTF8.decode(line)));
+        offset = newline + 1;
+      }
+      read = readSync(input, buf);
+    }
+    requireSingleLinkRegularFile(input);
+    if (pending > maxRowBytes) throw new Error("backup record exceeds its byte bound");
+    if (pending > 0) onRow(JSON.parse(FATAL_UTF8.decode(Buffer.concat(parts, pending))));
+  } finally {
+    closeSync(input);
+  }
+}
+
+function forEachJsonlRow(
+  path: string,
+  maxRowBytes: number,
+  expected: { sha256: string; size: number },
+  onRow: (row: unknown) => void,
+): void {
+  if (expected.size === 0) {
+    verifyEmptyStream(path, expected);
+    return;
+  }
+  if (expected.size <= INLINE_JSONL_MAX_BYTES) {
+    const verified = readVerifiedSmallStream(path, expected);
+    forEachBoundLineFromBuffer(verified, maxRowBytes, onRow);
+    return;
+  }
+  const spoolDir = mkdtempSync(join(tmpdir(), "kizuki-restore-jsonl-"));
+  try {
+    chmodSync(spoolDir, DIR_MODE);
+    const spool = join(spoolDir, "snapshot.jsonl");
+    copyHashed(path, spool, expected, false);
+    forEachBoundLineFromFile(spool, maxRowBytes, onRow);
+  } finally {
+    rmSync(spoolDir, { recursive: true, force: true });
+  }
 }
 
 function* yieldBoundLinesFromBuffer(data: Buffer, maxRowBytes: number): Generator<unknown> {
@@ -2151,7 +2241,96 @@ function restoreClaimContentHash(raw: Record<string, unknown>): string {
         : [],
     producer: isProducer(producer) ? canonicalizeProducer(producer) : producer,
     confidence: asNumber(raw.confidence, "confidence"),
+    claim_key: asStringOrNull(raw.claim_key, "claim_key"),
   });
+}
+
+const RESTORE_STAGE_DIRS = [
+  "entities",
+  "facts",
+  "events",
+  "sources",
+  "dashboards",
+  "archive",
+  CONTROL_DIR,
+  join(CONTROL_DIR, "connections"),
+  join(CONTROL_DIR, "receipts"),
+  join(CONTROL_DIR, "models"),
+  join(CONTROL_DIR, "exports"),
+  join(CONTROL_DIR, "retrieval"),
+  join(CONTROL_DIR, "retrieval", "kizuki.retrieval.fts5"),
+] as const;
+
+let cachedEmptyLedgerTemplate: Uint8Array | null = null;
+
+/**
+ * Serialized canonical empty ledger image with WAL format header bytes (2, 2).
+ * Avoids re-running all schema migrations with ext4 fsyncs on every restore while
+ * still opening through canonical `openLedger(dbPath)` and refreshing timestamps.
+ */
+function getEmptyLedgerTemplate(): Uint8Array {
+  if (cachedEmptyLedgerTemplate !== null) return cachedEmptyLedgerTemplate;
+  const mem = openLedger(":memory:");
+  try {
+    const bytes = new Uint8Array(mem.serialize());
+    // SQLite header offsets 18 and 19 store file format write/read version (2 = WAL).
+    bytes[18] = 2;
+    bytes[19] = 2;
+    cachedEmptyLedgerTemplate = bytes;
+    return bytes;
+  } finally {
+    mem.close();
+  }
+}
+
+const COMPAT_PROPOSAL_INDEXES = [
+  "proposals_signature",
+  "proposals_by_content_hash",
+  "claims_by_content_hash",
+  "claims_idempotency",
+  "claims_signature_idempotency",
+] as const;
+
+function hasCompatProposalIndexes(db: Database): boolean {
+  if (!tableExists(db, "proposals")) return false;
+  const rows = db
+    .query<{ name: string }, string[]>(
+      `SELECT name FROM sqlite_master WHERE type='index' AND name IN (${COMPAT_PROPOSAL_INDEXES.map(() => "?").join(",")})`,
+    )
+    .all(...COMPAT_PROPOSAL_INDEXES);
+  return rows.length === COMPAT_PROPOSAL_INDEXES.length;
+}
+
+/**
+ * Fast-path compat proposals projection for clean current backups whose legacy
+ * claims already carry distinct 64-hex content signatures. Any omitted hash,
+ * active-signature collision, or older backup falls back to full `syncCompatProposals`.
+ */
+function restoreCompatProposals(db: Database, needsFullSync: boolean): void {
+  if (needsFullSync || !hasCompatProposalIndexes(db)) {
+    syncCompatProposals(db);
+    return;
+  }
+  db.exec(`
+    INSERT OR IGNORE INTO proposals
+      (proposal_id, kind, target, body, frontmatter, provenance, subjects,
+       producer, confidence, status, created_at, body_hash, content_hash)
+    SELECT
+      claim_id, kind, target, body, frontmatter, provenance, subjects,
+      CASE producer WHEN 'model' THEN 'llm' ELSE producer END,
+      confidence,
+      CASE status
+        WHEN 'live' THEN 'promoted'
+        WHEN 'superseded' THEN 'rejected'
+        WHEN 'skipped' THEN CASE WHEN retracted_at IS NOT NULL THEN 'withdrawn' ELSE 'pending' END
+        WHEN 'purged' THEN 'withdrawn'
+        WHEN 'provenance_reduced' THEN 'promoted'
+        WHEN 'reverted' THEN 'withdrawn'
+        ELSE status
+      END,
+      created_at, body_hash, content_hash
+    FROM claims WHERE is_world_typed=0;
+  `);
 }
 
 const INSERT_CLAIM_SQL = `INSERT INTO claims
@@ -2584,6 +2763,46 @@ function insertExtractBatch(db: Database, raw: Record<string, unknown>): void {
     VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(...values);
 }
 
+function backupStreamMaxRowBytes(relativePath: string): number {
+  return relativePath === "ledger/events.jsonl" ? MAX_EVENT_BACKUP_ROW_BYTES
+    : relativePath === MACHINE_BYTE_INTENTS_BACKUP ? MAX_MACHINE_BYTE_INTENT_ROW_BYTES
+    : relativePath === IDENTITY_BACKUP ? MAX_IDENTITY_BACKUP_ROW_BYTES
+    : relativePath === "serve/extract-replay-runs.jsonl" ? 6_400_000
+    : EXTRACT_REPLAY_BACKUPS.some(spec => spec.path === relativePath) ? 131_072
+    : SOURCE_BACKFILL_BACKUPS.some(spec => spec.path === relativePath) ? 131_072
+    : relativePath === SOURCE_INVENTORY_BACKUP ? MAX_SOURCE_INVENTORY_ROW_BYTES
+    : relativePath === "ledger/purge_ops.jsonl" ? MAX_PURGE_OP_ROW_BYTES
+    : relativePath === "ledger/purge_batches.jsonl" || relativePath === "ledger/purge_batch_receipts.jsonl" ? 16_384
+    : relativePath === SOURCE_SURVIVOR_LINEAGE_BACKUP ? MAX_SOURCE_SURVIVOR_LINEAGE_ROW_BYTES : Infinity;
+}
+
+function forEachBackupRow(
+  backupDir: string,
+  manifest: ExportManifest,
+  relativePath: string,
+  required: boolean,
+  onRow: (row: Record<string, unknown>) => void,
+): void {
+  const entry = Object.hasOwn(manifest.files, relativePath) ? manifest.files[relativePath] : undefined;
+  if (entry === undefined) {
+    if (required) throw new Error(`backup manifest is missing ${relativePath}`);
+    return;
+  }
+  const path = join(backupDir, relativePath);
+  if (!existsSync(path)) {
+    throw new Error(`backup is missing ${relativePath}`);
+  }
+  const maxRowBytes = backupStreamMaxRowBytes(relativePath);
+  let rows = 0;
+  forEachJsonlRow(path, maxRowBytes, { sha256: entry.sha256, size: entry.size }, (row) => {
+    if (relativePath === IDENTITY_BACKUP && ++rows > LEGACY_IDENTITY_SCAN_MAX_ROWS) {
+      throw new Error("backup legacy identity row limit exceeded");
+    }
+    refuseSecrets(row, relativePath);
+    onRow(asRecord(row, relativePath));
+  });
+}
+
 function* streamRows(
   backupDir: string,
   manifest: ExportManifest,
@@ -2599,16 +2818,7 @@ function* streamRows(
   if (!existsSync(path)) {
     throw new Error(`backup is missing ${relativePath}`);
   }
-  const maxRowBytes = relativePath === "ledger/events.jsonl" ? MAX_EVENT_BACKUP_ROW_BYTES
-    : relativePath === MACHINE_BYTE_INTENTS_BACKUP ? MAX_MACHINE_BYTE_INTENT_ROW_BYTES
-    : relativePath === IDENTITY_BACKUP ? MAX_IDENTITY_BACKUP_ROW_BYTES
-    : relativePath === "serve/extract-replay-runs.jsonl" ? 6_400_000
-    : EXTRACT_REPLAY_BACKUPS.some(spec => spec.path === relativePath) ? 131_072
-    : SOURCE_BACKFILL_BACKUPS.some(spec => spec.path === relativePath) ? 131_072
-    : relativePath === SOURCE_INVENTORY_BACKUP ? MAX_SOURCE_INVENTORY_ROW_BYTES
-    : relativePath === "ledger/purge_ops.jsonl" ? MAX_PURGE_OP_ROW_BYTES
-    : relativePath === "ledger/purge_batches.jsonl" || relativePath === "ledger/purge_batch_receipts.jsonl" ? 16_384
-    : relativePath === SOURCE_SURVIVOR_LINEAGE_BACKUP ? MAX_SOURCE_SURVIVOR_LINEAGE_ROW_BYTES : Infinity;
+  const maxRowBytes = backupStreamMaxRowBytes(relativePath);
   let rows = 0;
   for (const row of readJsonl(path, maxRowBytes, { sha256: entry.sha256, size: entry.size })) {
     if (relativePath === IDENTITY_BACKUP && ++rows > LEGACY_IDENTITY_SCAN_MAX_ROWS) {
@@ -2652,15 +2862,20 @@ function restoreWorldTables(db: Database, backup: string, manifest: ExportManife
   prepareClaimHistoryImport(db, manifest.schema_versions.ledger);
   for (const { name, columns } of tables) {
     const insert = db.prepare(`INSERT INTO ${name}(${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`);
-    for (const row of streamRows(backup, manifest, worldStream(name), true)) {
-      if (Object.keys(row).length !== columns.length || !columns.every((key) => Object.hasOwn(row, key))) throw new Error("world backup row has unexpected fields");
-      const values = columns.map((key) => {
+    const values = new Array<string | number | null>(columns.length);
+    forEachBackupRow(backup, manifest, worldStream(name), true, (row) => {
+      let ownKeys = 0;
+      for (const key in row) if (Object.hasOwn(row, key)) ownKeys += 1;
+      if (ownKeys !== columns.length) throw new Error("world backup row has unexpected fields");
+      for (let i = 0; i < columns.length; i++) {
+        const key = columns[i]!;
+        if (!Object.hasOwn(row, key)) throw new Error("world backup row has unexpected fields");
         const value = row[key];
         if (value !== null && typeof value !== "string" && typeof value !== "number") throw new Error("world backup value invalid");
-        return value;
-      });
+        values[i] = value;
+      }
       insert.run(...values);
-    }
+    });
   }
   resetWorldTables(db, LEDGER_SCHEMA_VERSION);
 }
@@ -2705,7 +2920,8 @@ export function restoreVault(
     stagingIdentity = parentDirectory.createStaging(basenameSafe(staging));
     staged = openOwnedDirectory(staging);
     const syncBatch = new StagingSyncBatch(staging);
-    writePrivateFile(join(staging, INCOMPLETE), Buffer.from("incomplete\n"), syncBatch);
+    const incompletePath = join(staging, INCOMPLETE);
+    writePrivateFile(incompletePath, Buffer.from("incomplete\n"), syncBatch);
     options.onProgress?.("staging");
     const copyBuf = Buffer.alloc(CHUNK);
     for (const key of Object.keys(manifest.files).sort(compareCodeUnits)) {
@@ -2724,6 +2940,13 @@ export function restoreVault(
         copyBuf,
       );
     }
+    // Pre-seed layout directories and static ignore files so canonical initVault
+    // avoids extra ext4 fsync cycles while still enforcing git/doctrine/journal rules.
+    for (const rel of RESTORE_STAGE_DIRS) mkdirPrivate(join(staging, rel));
+    const rootGitIgnore = join(staging, ".gitignore");
+    if (!existsSync(rootGitIgnore)) writePrivateFile(rootGitIgnore, Buffer.from("/.kizuki/\n"), syncBatch);
+    const controlGitIgnore = join(staging, CONTROL_DIR, ".gitignore");
+    if (!existsSync(controlGitIgnore)) writePrivateFile(controlGitIgnore, Buffer.from("*\n!.gitignore\n"), syncBatch);
     initVault(staging);
     // Install canon-only limits before typed validation and mandatory rebuild.
     // Older backups retain the bounded defaults; no runtime config is copied.
@@ -2748,10 +2971,13 @@ export function restoreVault(
     // bind this machine before publication; later inspection must never repair it.
     ensureVaultId(staging);
 
-    const db = openLedger(join(staging, CONTROL_DIR, "kizuki.db"));
+    const dbPath = join(staging, CONTROL_DIR, "kizuki.db");
+    writePrivateFile(dbPath, getEmptyLedgerTemplate(), syncBatch);
+    const db = openLedger(dbPath);
     try {
       // Unpublished staging holds INCOMPLETE; defer full sync until pre-publication checkpoint.
-      db.exec("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384;");
+      db.exec("PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384;");
+      db.query("UPDATE world_view_partitions SET reserved_at = ? WHERE partition_id = 0").run(new Date().toISOString());
       options.onProgress?.("ledger");
       const deferredOrigins: string[] = [];
       db.transaction(() => {
@@ -2763,45 +2989,84 @@ export function restoreVault(
           db.exec(`DROP TRIGGER events_identity_insert; DROP TRIGGER events_identity_update;
             DROP TRIGGER native_owner_hash_insert; DROP TRIGGER native_owner_hash_update;`);
         }
+        const deferBulkEventStructures =
+          eventFormat === "current" && manifest.snapshot.event_count >= 64;
+        const deferredEventIndexes = deferBulkEventStructures
+          ? db
+              .query<{ name: string; sql: string }, []>(
+                "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='events' AND sql IS NOT NULL",
+              )
+              .all()
+          : [];
+        if (deferBulkEventStructures) {
+          // Current-format rows are validated by parseEventRecord before insert; drop
+          // redundant per-row trigger checks and rebuild secondary indexes in bulk.
+          db.exec(`DROP TRIGGER events_identity_insert; DROP TRIGGER events_identity_update;
+            DROP TRIGGER native_owner_hash_insert; DROP TRIGGER native_owner_hash_update;`);
+          for (const idx of deferredEventIndexes) db.exec(`DROP INDEX "${idx.name}"`);
+        }
         const eventInsert = db.prepare(INSERT_EVENT_SQL);
-        for (const row of streamRows(source, manifest, "ledger/events.jsonl", true)) {
+        forEachBackupRow(source, manifest, "ledger/events.jsonl", true, (row) => {
           throwIfAborted(options.signal);
           insertEvent(eventInsert, row, eventFormat, deferredOrigins);
+        });
+        if (deferBulkEventStructures) {
+          for (const idx of deferredEventIndexes) db.exec(idx.sql);
+          installEventIdentityGuards(db);
         }
-        for (const row of streamRows(source, manifest, "ledger/event_purges.jsonl", true)) {
+        forEachBackupRow(source, manifest, "ledger/event_purges.jsonl", true, (row) => {
           insertPurge(db, row);
-        }
-        for (const row of streamRows(source, manifest, "ledger/event_purge_proofs.jsonl", false)) {
+        });
+        forEachBackupRow(source, manifest, "ledger/event_purge_proofs.jsonl", false, (row) => {
           insertPurgeProof(db, row);
-        }
+        });
         bindStoredEventPurgeProofs(db);
         if (findMismatchedEventPurgeProof(db, PAGE) !== null) {
           throw new Error("event purge proof does not match receipt proof_digest");
         }
         const claimInsert = db.prepare(INSERT_CLAIM_SQL);
-        for (const row of streamRows(source, manifest, "claims/claims.jsonl", false)) {
+        let needsFullCompatSync =
+          manifest.schema !== BACKUP_SCHEMA || manifest.schema_versions.ledger < 38;
+        const activeClaimSignatures = new Set<string>();
+        forEachBackupRow(source, manifest, "claims/claims.jsonl", false, (row) => {
           insertClaimRow(claimInsert, row);
-        }
-        syncCompatProposals(db);
-        for (const row of streamRows(source, manifest, "claims/supersessions.jsonl", false)) {
+          if (!needsFullCompatSync && (row.is_world_typed ?? 0) === 0) {
+            const hash = row.content_hash;
+            if (typeof hash !== "string" || !CLAIM_CONTENT_HASH.test(hash)) {
+              needsFullCompatSync = true;
+            } else {
+              const status = row.status;
+              const isPending =
+                status === "skipped" &&
+                (row.retracted_at === null || row.retracted_at === undefined);
+              const isLive = status === "live" && row.kind !== "purge_review";
+              if (isPending || isLive) {
+                if (activeClaimSignatures.has(hash)) needsFullCompatSync = true;
+                else activeClaimSignatures.add(hash);
+              }
+            }
+          }
+        });
+        restoreCompatProposals(db, needsFullCompatSync);
+        forEachBackupRow(source, manifest, "claims/supersessions.jsonl", false, (row) => {
           insertSupersession(db, row);
-        }
-        for (const row of streamRows(source, manifest, "claims/bindings.jsonl", false)) {
+        });
+        forEachBackupRow(source, manifest, "claims/bindings.jsonl", false, (row) => {
           insertBinding(db, row);
-        }
+        });
         // Order is a foreign-key order: the `claims` rows above, then their
         // semantics, then support, then the event links whose targets the
         // events stream already restored. Backups written before ledger31 name
         // none of these files and stream nothing.
-        for (const row of streamRows(source, manifest, CLAIM_V2_SEMANTICS_BACKUP, false)) {
+        forEachBackupRow(source, manifest, CLAIM_V2_SEMANTICS_BACKUP, false, (row) => {
           insertClaimV2Semantic(db, row);
-        }
-        for (const row of streamRows(source, manifest, CLAIM_V2_SUPPORT_BACKUP, false)) {
+        });
+        forEachBackupRow(source, manifest, CLAIM_V2_SUPPORT_BACKUP, false, (row) => {
           insertClaimV2Support(db, row);
-        }
-        for (const row of streamRows(source, manifest, CLAIM_V2_SUPPORT_EVENTS_BACKUP, false)) {
+        });
+        forEachBackupRow(source, manifest, CLAIM_V2_SUPPORT_EVENTS_BACKUP, false, (row) => {
           insertClaimV2SupportEvent(db, row);
-        }
+        });
         restoreWorldTables(db, source, manifest);
         let identityCount = 0;
         for (const row of streamRows(source, manifest, IDENTITY_BACKUP, manifest.schema === BACKUP_SCHEMA)) {
@@ -2977,11 +3242,17 @@ export function restoreVault(
             : []),
         ],
       };
-      db.exec("PRAGMA synchronous = FULL");
-      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      db.exec("PRAGMA synchronous = FULL; PRAGMA wal_autocheckpoint = 1000;");
+      const ckpt = db
+        .query<{ busy: number; log: number; checkpointed: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)")
+        .get();
       db.close();
+      if (ckpt !== null && ckpt.busy === 0 && ckpt.checkpointed > 0) {
+        syncBatch.untrackFile(dbPath);
+      }
+      syncBatch.untrackFile(incompletePath);
       syncBatch.flush();
-      unlinkSync(join(staging, INCOMPLETE));
+      unlinkSync(incompletePath);
       fsyncDirectory(staging);
       portable?.check(); restoredState?.check(); staged.assertCurrent(); parentDirectory.assertCurrent();
       verifyFiles(source, manifest);
@@ -3379,24 +3650,33 @@ function restoreSourcePolicy(db: Database, backup: string, manifest: ExportManif
     const path = `ledger/${table}.jsonl`;
     if (required && manifest.files[path] === undefined) throw new Error("backup source policy stream missing");
     const columns = SOURCE_COLUMNS[table];
-    const expectedKeys = [...columns].sort().join();
     const insert = db.prepare(`INSERT INTO ${table} (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`);
-    for (const row of table === "source_grants" && capturedGrants !== undefined ? capturedGrants : streamRows(backup, manifest, path, required)) {
+    const values = new Array<string | number | null>(columns.length);
+    const handleRow = (row: Record<string, unknown>): void => {
       if (table === "native_owner_evidence" && manifest.schema === LEGACY_BACKUP_SCHEMA) {
         if (Object.hasOwn(row, "event_content_hash")) throw new Error("legacy native owner proof contains a current field");
         row["event_content_hash"] = db.query<{ content_hash: string }, [string]>("SELECT content_hash FROM events WHERE event_id=?")
           .get(asString(row["event_id"], "event_id"))?.content_hash ?? null;
       }
-      if(table==="source_grant_receipts" && manifest.schema_versions.ledger<15 && row["receipt_digest"]===undefined) row["receipt_digest"]=null;
-      if(table==="source_store_inventory" && manifest.schema_versions.ledger<14 && row["erasure_report"]===undefined) row["erasure_report"]=null;
+      if (table === "source_grant_receipts" && manifest.schema_versions.ledger < 15 && row["receipt_digest"] === undefined) row["receipt_digest"] = null;
+      if (table === "source_store_inventory" && manifest.schema_versions.ledger < 14 && row["erasure_report"] === undefined) row["erasure_report"] = null;
       if (table === "source_store_inventory") row["erasure_report"] = reconcileIdentityErasureReport(row["erasure_report"], manifest.schema);
-      if (Object.keys(row).sort().join() !== expectedKeys) throw new Error("invalid source policy backup row");
-      const values = columns.map(column => {
+      let ownKeys = 0;
+      for (const key in row) if (Object.hasOwn(row, key)) ownKeys += 1;
+      if (ownKeys !== columns.length) throw new Error("invalid source policy backup row");
+      for (let i = 0; i < columns.length; i++) {
+        const column = columns[i]!;
+        if (!Object.hasOwn(row, column)) throw new Error("invalid source policy backup row");
         const value = row[column];
         if (value !== null && typeof value !== "string" && !(typeof value === "number" && Number.isSafeInteger(value))) throw new Error("invalid source policy backup value");
-        return value as string | number | null;
-      });
+        values[i] = value as string | number | null;
+      }
       insert.run(...values);
+    };
+    if (table === "source_grants" && capturedGrants !== undefined) {
+      for (const row of capturedGrants) handleRow(row);
+    } else {
+      forEachBackupRow(backup, manifest, path, required, handleRow);
     }
   }
   assertSourceInventoryIdentityErasure(db);

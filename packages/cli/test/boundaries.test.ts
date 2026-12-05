@@ -37,6 +37,7 @@ describe("package boundaries", () => {
       "commands/world.ts",
       "commands/doctor.ts",
       "commands/daemon-read.ts",
+      "commands/history.ts",
     ];
     const forbidden = [
       "@kizuki/retrieval-pg",

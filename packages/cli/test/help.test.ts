@@ -997,6 +997,7 @@ describe("help", () => {
       import("../src/commands/audit").then((m) => m.auditCommand),
       import("../src/commands/tell").then((m) => m.tellCommand),
       import("../src/commands/undo").then((m) => m.undoCommand),
+      import("../src/commands/history").then((m) => m.historyCommand),
       import("../src/commands/query").then((m) => m.queryCommand),
       import("../src/commands/context").then((m) => m.contextCommand),
       import("../src/commands/hook").then((m) => m.hookCommand),
@@ -1042,7 +1043,7 @@ describe("help", () => {
     // Every command belongs to an explicit group rather than trailing ungrouped after Meta.
     const metaSection = lines.slice(metaIndex + 1, examplesIndex).filter((line) => line.startsWith("  "));
     expect(metaSection.length).toBe(2);
-    for (const verb of ["hook", "attention", "verify", "reflex", "parity", "memt", "ontology"] as const) {
+    for (const verb of ["hook", "attention", "verify", "reflex", "parity", "memt", "ontology", "history"] as const) {
       const help = runCli(env, "help", verb);
       expect(help.exitCode).toBe(0);
       expect(help.stdout).toContain("Examples");
