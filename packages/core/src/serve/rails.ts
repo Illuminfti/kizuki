@@ -429,10 +429,7 @@ export const CONNECTION_RUNS_KEEP_PER_SOURCE = 200;
 export function runJournalPrune(context: RailRunContext): Partial<RunReceipt> {
   const cutoff = new Date(Date.parse(context.started_at) - context.config.journal_retention_days * 86_400_000).toISOString();
   pruneRunReceipts(context.db, context.vault_path, cutoff);
-  const pruner = (ledgerConnections as { pruneConnectionRuns?: (db: Database, keepPerSource?: number) => number }).pruneConnectionRuns;
-  if (typeof pruner === "function") {
-    pruner(context.db, CONNECTION_RUNS_KEEP_PER_SOURCE);
-  }
+  ledgerConnections.pruneConnectionRuns(context.db, CONNECTION_RUNS_KEEP_PER_SOURCE);
   return { status: "ok" };
 }
 
