@@ -3,7 +3,8 @@
  * through accept, purge, ingest, and the receipted writer for mutation.
  */
 export { listPurgedEventIds } from "./ledger/purge";
-export { LEDGER_SCHEMA_VERSION, openLedger, openLedgerForServing } from "./ledger/db";
+export { LEDGER_SCHEMA_VERSION, openLedgerForServing } from "./ledger/serve-open";
+export { openLedger } from "./ledger/db";
 export { ledgerAccepted, readLedgerMark, sealLedger } from "./ledger/mark";
 export {
   LEDGER_READY_DEADLINE_MS,

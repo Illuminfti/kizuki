@@ -13,9 +13,18 @@ import {
   registerConnection,
 } from "../../src/ledger/connections";
 import { LEDGER_SCHEMA_VERSION, openLedger, openLedgerForServing } from "../../src/ledger/db";
+import {
+  LEDGER_SCHEMA_VERSION as SERVE_OPEN_SCHEMA_VERSION,
+  openLedgerForServing as directOpenLedgerForServing,
+} from "../../src/ledger/serve-open";
+import {
+  LEDGER_SCHEMA_VERSION as INTERNAL_SCHEMA_VERSION,
+  openLedgerForServing as internalOpenLedgerForServing,
+} from "../../src/internal";
 import { tableColumns, tableExists } from "../../src/ledger/schema";
 import { initSearch } from "../../src/search/schema";
 import { ulid } from "../../src/util/ulid";
+import { removeWorldSchema } from "../helpers/world-schema";
 
 function tempDir(prefix: string): { path: string; dispose: () => void } {
   const path = mkdtempSync(join(tmpdir(), prefix));
@@ -23,7 +32,7 @@ function tempDir(prefix: string): { path: string; dispose: () => void } {
 }
 
 describe("ledger storage PRAGMAs, composite indexes, and schema cache", () => {
-  test("openLedger configures safe cache/temp_store PRAGMAs, keeps FULL sync, and installs composite indexes", () => {
+  test("openLedger configures safe cache/temp_store/WAL NORMAL PRAGMAs and installs composite indexes", () => {
     const dir = tempDir("kizuki-storage-pragmas-");
     const dbPath = join(dir.path, "kizuki.db");
     try {
@@ -31,7 +40,7 @@ describe("ledger storage PRAGMAs, composite indexes, and schema cache", () => {
       try {
         expect(db.query<{ cache_size: number }, []>("PRAGMA cache_size").get()?.cache_size).toBe(-65_536);
         expect(db.query<{ temp_store: number }, []>("PRAGMA temp_store").get()?.temp_store).toBe(2);
-        expect(db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous).toBeGreaterThanOrEqual(2);
+        expect(db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous).toBe(1);
         expect(db.query<{ version: number }, []>("SELECT version FROM schema_version").get()?.version).toBe(
           LEDGER_SCHEMA_VERSION,
         );
@@ -78,6 +87,7 @@ describe("ledger storage PRAGMAs, composite indexes, and schema cache", () => {
         try {
           expect(serving.query<{ cache_size: number }, []>("PRAGMA cache_size").get()?.cache_size).toBe(-32_768);
           expect(serving.query<{ temp_store: number }, []>("PRAGMA temp_store").get()?.temp_store).toBe(2);
+          expect(serving.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous).toBe(1);
         } finally {
           serving.close();
         }
@@ -277,6 +287,42 @@ describe("pruneConnectionRuns", () => {
       expect(hasSuccessfulSyncRun(db, "mail", source)).toBe(true);
     } finally {
       db.close();
+    }
+  });
+});
+
+describe("serve-open split and claims_world_pending_idx drop compatibility", () => {
+  test("serve-open exports match db/internal, migrate an uninitialized ledger on fallback, and do not block dropping is_world_typed", () => {
+    expect(SERVE_OPEN_SCHEMA_VERSION).toBe(LEDGER_SCHEMA_VERSION);
+    expect(INTERNAL_SCHEMA_VERSION).toBe(LEDGER_SCHEMA_VERSION);
+    expect(directOpenLedgerForServing).toBe(openLedgerForServing);
+    expect(internalOpenLedgerForServing).toBe(openLedgerForServing);
+
+    const dir = tempDir("kizuki-serve-open-fallback-");
+    const dbPath = join(dir.path, "fresh.db");
+    try {
+      // Uninitialized path triggers the lazy migration fallback cleanly.
+      const db = directOpenLedgerForServing(dbPath);
+      try {
+        expect(db.query<{ version: number }, []>("SELECT version FROM schema_version").get()?.version).toBe(
+          LEDGER_SCHEMA_VERSION,
+        );
+        expect(db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous).toBe(1);
+        expect(db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
+      } finally {
+        db.close();
+      }
+
+      // Partial claims_world_pending_idx does not reference is_world_typed, so removeWorldSchema drops it cleanly.
+      const mem = openLedger(":memory:");
+      try {
+        expect(() => removeWorldSchema(mem)).not.toThrow();
+        expect(tableColumns(mem, "claims").includes("is_world_typed")).toBe(false);
+      } finally {
+        mem.close();
+      }
+    } finally {
+      dir.dispose();
     }
   });
 });

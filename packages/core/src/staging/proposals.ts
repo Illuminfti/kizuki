@@ -3,8 +3,11 @@ import { assertPositiveAuthorityMutationAllowed } from "../canon/positive-author
 import type { Sensitivity } from "../agents/types";
 import { contentSignature, pageClaimKey } from "../claims/hash";
 import { initClaims } from "../claims/init";
-import { getClaim, supersedePageRevisions } from "../claims/store";
+import { claimsCompatibilityReady } from "../claims/schema";
+import { supersedePageRevisions } from "../claims/store";
 import { openLedger } from "../ledger/db";
+import { LEDGER_SCHEMA_VERSION } from "../ledger/serve-open";
+import { tableColumns, tableExists } from "../ledger/schema";
 import {
   canonicalizeProducer,
   isAuthorityTier,
@@ -18,7 +21,6 @@ import type {
   Producer,
   ProposalKind,
 } from "../contracts/proposal";
-import { tableExists } from "../ledger/schema";
 import { requireExternalEvents } from "../ledger/event-origin";
 import { requiresSourceTombstoneBinding, requireSourceTombstoneProposal } from "../canon/source-tombstone";
 import type { SourceTombstoneContext } from "../canon/source-tombstone";
@@ -115,7 +117,38 @@ interface ProposalRow {
   content_hash: string;
 }
 
+interface JoinedProposalRow extends ProposalRow {
+  claim_present: string | null;
+  claim_status: string | null;
+  claim_key: string | null;
+  claim_sensitivity: string | null;
+  claim_taint: string | null;
+  claim_authority: string | null;
+  claim_provenance: string | null;
+  claim_corroboration: number | null;
+}
+
+function ledgerSchemaCurrentFast(db: Database): boolean {
+  if (!tableExists(db, "schema_version")) return false;
+  try {
+    const hasId = tableColumns(db, "schema_version").includes("id");
+    if (hasId) {
+      const rows = db
+        .query<{ id: number; version: number }, []>("SELECT id, version FROM schema_version")
+        .all();
+      return rows.length === 1 && rows[0]!.id === 1 && rows[0]!.version === LEDGER_SCHEMA_VERSION;
+    }
+    const rows = db
+      .query<{ version: number }, []>("SELECT version FROM schema_version")
+      .all();
+    return rows.length === 1 && rows[0]!.version === LEDGER_SCHEMA_VERSION;
+  } catch {
+    return false;
+  }
+}
+
 export function initStaging(db: Database): void {
+  if (claimsCompatibilityReady(db) && ledgerSchemaCurrentFast(db)) return;
   initClaims(db);
 }
 
@@ -323,51 +356,41 @@ function validateInput(input: ProposalInput): void {
   }
 }
 
-function resolveProvenance(db: Database, ids: readonly string[]): void {
-  if (!tableExists(db, "events")) {
-    throw new StagingError("provenance: events table is missing");
-  }
-  const lookup = db.query<{ event_id: string }, [string]>(
-    "SELECT event_id FROM events WHERE event_id = ?",
-  );
-  for (const id of uniqueStrings(ids)) {
-    if (lookup.get(id) === null) {
-      throw new StagingError(
-        "provenance: one or more event_ids do not resolve in the ledger",
-      );
-    }
-  }
-}
-
-function loadEventFacts(
+function resolveAndLoadEventFacts(
   db: Database,
   ids: readonly string[],
 ): { events: { event_id: string; connector_id: string }[]; hints: unknown[] } {
+  if (!tableExists(db, "events")) {
+    throw new StagingError("provenance: events table is missing");
+  }
   const lookup = db.query<
     { connector_id: string; sensitivity_hint: string | null },
     [string]
   >("SELECT connector_id, sensitivity_hint FROM events WHERE event_id = ?");
   const events: { event_id: string; connector_id: string }[] = [];
   const hints: unknown[] = [];
-  for (const id of uniqueStrings(ids)) {
+  for (const id of ids) {
     const row = lookup.get(id);
-    if (row === null) continue;
+    if (row === null) {
+      throw new StagingError(
+        "provenance: one or more event_ids do not resolve in the ledger",
+      );
+    }
     hints.push(row.sensitivity_hint);
     events.push({ event_id: id, connector_id: row.connector_id });
   }
   return { events, hints };
 }
 
-function resolveLabels(
+function resolveLabelsFromFacts(
   db: Database,
   input: ProposalInput,
-  provenance: readonly string[],
+  facts: { events: { event_id: string; connector_id: string }[]; hints: unknown[] },
 ): {
   sensitivity: Sensitivity;
   taint: ClaimTaint;
   authority: AuthorityTier;
 } {
-  const facts = loadEventFacts(db, provenance);
   const sensitivity = labelClaimSensitivity(db, {
     events: facts.events,
     event_hints: facts.hints,
@@ -382,17 +405,91 @@ function resolveLabels(
   };
 }
 
-function lookupSignatureRow(db: Database, contentHash: string): ProposalRow | null {
+function lookupSignatureRow(db: Database, contentHash: string): JoinedProposalRow | null {
   return db
-    .query(
-      `SELECT p.* FROM proposals p LEFT JOIN claims c ON c.claim_id = p.proposal_id
+    .query<JoinedProposalRow, [string]>(
+      `SELECT p.*,
+              c.claim_id AS claim_present,
+              c.status AS claim_status,
+              c.claim_key AS claim_key,
+              c.sensitivity AS claim_sensitivity,
+              c.taint AS claim_taint,
+              c.authority AS claim_authority,
+              c.provenance AS claim_provenance,
+              c.corroboration AS claim_corroboration
+         FROM proposals p LEFT JOIN claims c ON c.claim_id = p.proposal_id
         WHERE p.content_hash = ?
           AND (c.status = 'live' OR (c.claim_id IS NULL AND p.status IN ('pending', 'promoted')))
         ORDER BY CASE p.status WHEN 'pending' THEN 0 ELSE 1 END,
                  p.created_at, p.proposal_id
         LIMIT 1`,
     )
-    .get(contentHash) as ProposalRow | null;
+    .get(contentHash);
+}
+
+function joinedRowToProposal(row: JoinedProposalRow): StagedProposal {
+  const hasClaim = row.claim_present !== null;
+  return {
+    proposal_id: row.proposal_id,
+    kind: row.kind as ProposalKind,
+    target: row.target,
+    body: row.body,
+    frontmatter: parseJsonObject(row.frontmatter),
+    provenance: parseStringArray(row.provenance, "provenance"),
+    subjects: parseStringArray(row.subjects, "subjects"),
+    producer: row.producer as Producer,
+    confidence: row.confidence,
+    status: row.status as StagingStatus,
+    created_at: row.created_at,
+    body_hash: row.body_hash,
+    content_hash: row.content_hash,
+    sensitivity: (hasClaim ? (row.claim_sensitivity ?? "private") : "private") as Sensitivity,
+    taint: hasClaim && row.claim_taint === "clean" ? "clean" : "quoted",
+    authority:
+      hasClaim && row.claim_authority !== null && isAuthorityTier(row.claim_authority)
+        ? row.claim_authority
+        : "connector_evidence",
+  };
+}
+
+function hasIndependentSourceRoot(
+  db: Database,
+  existingIds: readonly string[],
+  incomingIds: readonly string[],
+): boolean {
+  if (incomingIds.length === 0) return false;
+  if (existingIds.length === 0) return sourceRoots(db, incomingIds).size > 0;
+  const existingSet = new Set(existingIds);
+  const lookupEvent = db.query<
+    { connector_id: string; source_record_id: string; source_key: string | null },
+    [string]
+  >(
+    `SELECT e.connector_id, e.source_record_id, b.source_key
+       FROM events e LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
+      WHERE e.event_id = ?`,
+  );
+  const sameRecord = db.query<
+    { event_id: string; source_key: string | null },
+    [string, string]
+  >(
+    `SELECT e.event_id, b.source_key
+       FROM events e LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
+      WHERE e.connector_id = ? AND e.source_record_id = ?`,
+  );
+  for (const incomingId of incomingIds) {
+    const inc = lookupEvent.get(incomingId);
+    if (inc === null) continue;
+    const incKey = inc.source_key ?? inc.connector_id;
+    let matched = false;
+    for (const peer of sameRecord.all(inc.connector_id, inc.source_record_id)) {
+      if (existingSet.has(peer.event_id) && (peer.source_key ?? inc.connector_id) === incKey) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return true;
+  }
+  return false;
 }
 
 function signatureOf(
@@ -438,11 +535,12 @@ function insertCompatClaim(
   proposal: StagedProposal,
   status: StagingStatus,
   claimKey: string | null,
+  serialized?: { frontmatter: string; provenance: string; subjects: string },
 ): void {
   if (!tableExists(db, "claims")) return;
   const subject = proposal.subjects[0] ?? null;
   const producer = canonicalizeProducer(proposal.producer);
-  db.query(
+  const inserted = db.query(
     `INSERT OR IGNORE INTO claims
        (claim_id, kind, target, body, frontmatter, provenance, subjects,
         producer, confidence, status, created_at, body_hash, content_hash,
@@ -457,9 +555,9 @@ function insertCompatClaim(
     proposal.kind,
     proposal.target,
     proposal.body,
-    JSON.stringify(proposal.frontmatter),
-    JSON.stringify(proposal.provenance),
-    JSON.stringify(proposal.subjects),
+    serialized?.frontmatter ?? JSON.stringify(proposal.frontmatter),
+    serialized?.provenance ?? JSON.stringify(proposal.provenance),
+    serialized?.subjects ?? JSON.stringify(proposal.subjects),
     producer,
     proposal.confidence,
     compatStatusToClaim(status),
@@ -476,10 +574,7 @@ function insertCompatClaim(
     status === "withdrawn" ? proposal.created_at : null,
     proposal.created_at,
   );
-  if (
-    db.query("SELECT 1 FROM claims WHERE claim_id = ?").get(proposal.proposal_id) ===
-    null
-  ) {
+  if (inserted.changes !== 1) {
     throw new StagingError(
       "claim: content signature already occupies a live row",
     );
@@ -492,17 +587,20 @@ function corroborateCompatClaim(
   provenance: readonly string[],
   at: string,
   bump: boolean,
+  liveRow?: { claim_id: string; provenance: string; corroboration: number; sensitivity: string | null } | null,
 ): void {
   if (!tableExists(db, "claims")) return;
-  const live = db
-    .query<
-      { claim_id: string; provenance: string; corroboration: number; sensitivity: string | null },
-      [string]
-    >(
-      `SELECT claim_id, provenance, corroboration, sensitivity
-         FROM claims WHERE claim_id = ? AND status = 'live'`,
-    )
-    .get(proposal.proposal_id);
+  const live = liveRow !== undefined
+    ? liveRow
+    : db
+        .query<
+          { claim_id: string; provenance: string; corroboration: number; sensitivity: string | null },
+          [string]
+        >(
+          `SELECT claim_id, provenance, corroboration, sensitivity
+             FROM claims WHERE claim_id = ? AND status = 'live'`,
+        )
+        .get(proposal.proposal_id);
   if (live === null) return;
   const current = parseStringArray(live.provenance, "provenance");
   const merged = uniqueStrings([...current, ...provenance]);
@@ -512,8 +610,7 @@ function corroborateCompatClaim(
   );
   // Every new citation is kept as evidence; only a source record the claim did
   // not already rest on is a further witness.
-  const known = sourceRoots(db, current);
-  const confirmed = bump && [...sourceRoots(db, provenance)].some((root) => !known.has(root));
+  const confirmed = bump && hasIndependentSourceRoot(db, current, provenance);
   db.query(
     `UPDATE claims
         SET provenance = ?, corroboration = ?,
@@ -587,9 +684,9 @@ export function fileProposal(
   const bodyHash = hashBody(input.body);
   const target = input.target ?? null;
   const provenance = uniqueStrings(input.provenance);
-  resolveProvenance(db, provenance);
+  const eventFacts = resolveAndLoadEventFacts(db, provenance);
   const subjects = [...(input.subjects ?? [])];
-  const labels = resolveLabels(db, input, provenance);
+  const labels = resolveLabelsFromFacts(db, input, eventFacts);
   let claimKey = input.claim_key ?? null;
   const connector = input.frontmatter["x-connector"];
   const record = input.frontmatter["x-source-record-id"];
@@ -617,8 +714,8 @@ export function fileProposal(
     else requireExternalEvents(db, provenance);
     const existing = lookupSignatureRow(db, contentHash);
     if (existing !== null) {
-      const current = rowToProposal(db, existing);
-      const storedKey = getClaim(db, current.proposal_id)?.claim_key ?? null;
+      const current = joinedRowToProposal(existing);
+      const storedKey = existing.claim_key ?? null;
       if (signatureOf(current, storedKey) === contentHash) {
         // An identical page delivery is still captured in the ledger, but
         // cannot amend a claim guarded by an unfinished receipted write.
@@ -637,18 +734,35 @@ export function fileProposal(
           ).run(JSON.stringify(merged), current.proposal_id);
         }
         if (grew || sensitivity !== current.sensitivity) {
+          const liveRow =
+            existing.claim_present !== null && existing.claim_status === "live"
+              ? {
+                  claim_id: existing.claim_present,
+                  provenance: existing.claim_provenance ?? "[]",
+                  corroboration: existing.claim_corroboration ?? 1,
+                  sensitivity: existing.claim_sensitivity,
+                }
+              : null;
           corroborateCompatClaim(
             db,
             { ...current, provenance: merged, sensitivity },
             provenance,
             nowRfc3339(),
             grew,
+            liveRow,
           );
         }
-        return { outcome: "duplicate", proposal: rowToProposal(db, {
-          ...existing,
-          provenance: JSON.stringify(merged),
-        }) };
+        return {
+          outcome: "duplicate",
+          proposal: {
+            ...current,
+            provenance: merged,
+            sensitivity:
+              existing.claim_present !== null && existing.claim_status === "live"
+                ? sensitivity
+                : current.sensitivity,
+          },
+        };
       }
       // The unique slot is the live signature. A pending row whose stored
       // fields no longer hash to this content_hash does not occupy it.
@@ -674,6 +788,10 @@ export function fileProposal(
       ...labels,
     };
 
+    const frontmatterJson = JSON.stringify(proposal.frontmatter);
+    const provenanceJson = JSON.stringify(proposal.provenance);
+    const subjectsJson = JSON.stringify(proposal.subjects);
+
     db.query(
       `INSERT INTO proposals
          (proposal_id, kind, target, body, frontmatter, provenance, subjects,
@@ -684,9 +802,9 @@ export function fileProposal(
       proposal.kind,
       proposal.target,
       proposal.body,
-      JSON.stringify(proposal.frontmatter),
-      JSON.stringify(proposal.provenance),
-      JSON.stringify(proposal.subjects),
+      frontmatterJson,
+      provenanceJson,
+      subjectsJson,
       proposal.producer,
       proposal.confidence,
       proposal.status,
@@ -694,7 +812,11 @@ export function fileProposal(
       proposal.body_hash,
       proposal.content_hash,
     );
-    insertCompatClaim(db, proposal, "pending", claimKey);
+    insertCompatClaim(db, proposal, "pending", claimKey, {
+      frontmatter: frontmatterJson,
+      provenance: provenanceJson,
+      subjects: subjectsJson,
+    });
     if (claimKey !== null) supersedePageRevisions(db, proposal.proposal_id, proposal.created_at);
 
     return { outcome: "stored", proposal };

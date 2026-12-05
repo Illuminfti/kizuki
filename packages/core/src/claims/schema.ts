@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { tableExists } from "../ledger/schema";
+import { tableColumns, tableExists } from "../ledger/schema";
 import { canonicalizeProducer, isProducer } from "../contracts/proposal";
 import { claimKey, contentSignature } from "./hash";
 import { applyScopedClaimIdempotency } from "./scoped-idempotency";
@@ -119,12 +119,7 @@ CREATE INDEX IF NOT EXISTS proposals_by_status
 `;
 
 function columnNames(db: Database, table: string): Set<string> {
-  return new Set(
-    db
-      .query<{ name: string }, [string]>("SELECT name FROM pragma_table_info(?)")
-      .all(table)
-      .map(({ name }) => name),
-  );
+  return new Set(tableColumns(db, table));
 }
 
 function addColumn(db: Database, table: string, ddl: string): void {
@@ -336,6 +331,30 @@ function claimsSurfaceReady(db: Database): boolean {
   );
 }
 
+interface ClaimsSchemaEntry {
+  schemaVersion: number;
+  surfaceReady: boolean;
+  stagingIndexesReady: boolean;
+  legacySourceIndexReady: boolean;
+  hasClaimsContentHash: boolean;
+}
+
+interface ClaimsSchemaSlot {
+  committed?: ClaimsSchemaEntry | undefined;
+  tx?: ClaimsSchemaEntry | undefined;
+}
+
+const claimsSchemaCaches = new WeakMap<Database, ClaimsSchemaSlot>();
+
+function readSqliteSchemaVersion(db: Database): { sv: number; inTx: boolean } | null {
+  if (!("inTransaction" in db)) return null;
+  const row = db
+    .query<{ schema_version: number }, []>("PRAGMA schema_version")
+    .get();
+  if (row === null || row === undefined) return null;
+  return { sv: row.schema_version, inTx: db.inTransaction };
+}
+
 function indexSql(db: Database, name: string): string | null {
   const statement = db.prepare<{ sql: string | null }, [string]>(
     "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
@@ -345,6 +364,74 @@ function indexSql(db: Database, name: string): string | null {
   } finally {
     statement.finalize();
   }
+}
+
+function computeClaimsSchemaState(db: Database): Omit<ClaimsSchemaEntry, "schemaVersion"> {
+  const surfaceReady = claimsSurfaceReady(db);
+  const hasClaims = tableExists(db, "claims");
+  const hasClaimsContentHash = hasClaims && columnNames(db, "claims").has("content_hash");
+  let stagingIndexesReady = false;
+  if (
+    tableExists(db, "proposals") &&
+    columnNames(db, "proposals").has("content_hash") &&
+    (!hasClaims || hasClaimsContentHash)
+  ) {
+    const hasProposalsByHash = indexSql(db, "proposals_by_content_hash") !== null;
+    const hasClaimsByHash = !hasClaims || indexSql(db, "claims_by_content_hash") !== null;
+    if (hasProposalsByHash && hasClaimsByHash) {
+      const proposalsSql = indexSql(db, "proposals_signature") ?? "";
+      const claimsSql = indexSql(db, "claims_idempotency") ?? "";
+      const signatureSql = indexSql(db, "claims_signature_idempotency") ?? "";
+      stagingIndexesReady =
+        proposalsSql.includes("content_hash") &&
+        proposalsSql.includes("pending") &&
+        claimsSql.includes("content_hash") &&
+        signatureSql.includes("content_hash");
+    }
+  }
+  const legacySourceIndexReady = indexSql(db, "claims_legacy_source_event") !== null;
+  return {
+    surfaceReady,
+    stagingIndexesReady,
+    legacySourceIndexReady,
+    hasClaimsContentHash,
+  };
+}
+
+function cachedClaimsSchemaState(db: Database): Omit<ClaimsSchemaEntry, "schemaVersion"> {
+  const ver = readSqliteSchemaVersion(db);
+  if (ver !== null) {
+    let slot = claimsSchemaCaches.get(db);
+    if (ver.inTx) {
+      if (slot?.tx !== undefined && slot.tx.schemaVersion === ver.sv) {
+        return slot.tx;
+      }
+      if (slot?.committed !== undefined && slot.committed.schemaVersion === ver.sv) {
+        return slot.committed;
+      }
+      const computed = computeClaimsSchemaState(db);
+      if (slot === undefined) {
+        slot = {};
+        claimsSchemaCaches.set(db, slot);
+      }
+      slot.tx = { schemaVersion: ver.sv, ...computed };
+      return computed;
+    }
+    if (slot !== undefined && slot.tx !== undefined) {
+      slot.tx = undefined;
+    }
+    if (slot?.committed !== undefined && slot.committed.schemaVersion === ver.sv) {
+      return slot.committed;
+    }
+    const computed = computeClaimsSchemaState(db);
+    if (slot === undefined) {
+      slot = {};
+      claimsSchemaCaches.set(db, slot);
+    }
+    slot.committed = { schemaVersion: ver.sv, ...computed };
+    return computed;
+  }
+  return computeClaimsSchemaState(db);
 }
 
 function backfillProposalContentHash(db: Database): void {
@@ -539,68 +626,48 @@ export function applyLegacyStagingIdempotency(db: Database): void {
        ON claims (content_hash)
        WHERE status = 'live' AND kind <> 'purge_review' AND content_hash <> '' ${columnNames(db,"claims").has("is_world_typed") ? "AND is_world_typed=0" : ""}`,
   );
+  claimsSchemaCaches.delete(db);
 }
+
+const EMPTY_PROPOSAL_SIGNATURE_SQL = `
+  SELECT 1 AS ok FROM proposals
+   WHERE content_hash = '' AND status IN ('pending', 'promoted')
+   LIMIT 1
+`;
+
+const EMPTY_LIVE_SIGNATURE_COMBINED_SQL = `
+  SELECT (
+    EXISTS (
+      SELECT 1 FROM proposals
+       WHERE content_hash = '' AND status IN ('pending', 'promoted')
+    )
+    OR EXISTS (
+      SELECT 1 FROM claims INDEXED BY claims_by_content_hash
+       WHERE content_hash = ''
+         AND status = 'live'
+         AND kind <> 'purge_review'
+         AND EXISTS (SELECT 1 FROM proposals p WHERE p.proposal_id = claims.claim_id)
+    )
+  ) AS has_empty
+`;
 
 function stagingIdempotencyReady(db: Database): boolean {
-  if (!tableExists(db, "proposals") || !columnNames(db, "proposals").has("content_hash")) {
-    return false;
-  }
-  if (tableExists(db, "claims") && !columnNames(db, "claims").has("content_hash")) {
-    return false;
-  }
-  if (
-    indexSql(db, "proposals_by_content_hash") === null ||
-    (tableExists(db, "claims") && indexSql(db, "claims_by_content_hash") === null)
-  ) {
-    return false;
-  }
-  const proposalsSql = indexSql(db, "proposals_signature") ?? "";
-  const claimsSql = indexSql(db, "claims_idempotency") ?? "";
-  const signatureSql = indexSql(db, "claims_signature_idempotency") ?? "";
-  if (
-    !(
-      proposalsSql.includes("content_hash") &&
-      proposalsSql.includes("pending") &&
-      claimsSql.includes("content_hash") &&
-      signatureSql.includes("content_hash")
-    )
-  ) {
-    return false;
-  }
-  return !emptyLiveSignature(db);
+  const state = cachedClaimsSchemaState(db);
+  if (!state.stagingIndexesReady) return false;
+  return !emptyLiveSignature(db, state.hasClaimsContentHash);
 }
 
-function emptyLiveSignature(db: Database): boolean {
-  const proposals = db.prepare<{ ok: number }, []>(
-    `SELECT 1 AS ok FROM proposals
-      WHERE content_hash = '' AND status IN ('pending', 'promoted')
-      LIMIT 1`,
-  );
-  try {
-    if (proposals.get() !== null) return true;
-  } finally {
-    proposals.finalize();
+function emptyLiveSignature(db: Database, hasClaimsContentHash?: boolean): boolean {
+  const checkClaims =
+    hasClaimsContentHash ??
+    (tableExists(db, "claims") && columnNames(db, "claims").has("content_hash"));
+  if (checkClaims) {
+    const row = db
+      .query<{ has_empty: number }, []>(EMPTY_LIVE_SIGNATURE_COMBINED_SQL)
+      .get();
+    return row !== null && row.has_empty === 1;
   }
-  if (!tableExists(db, "claims") || !columnNames(db, "claims").has("content_hash")) {
-    return false;
-  }
-  // Native claims use the blank-hash uniqueness index. Only a matching
-  // legacy proposal can supply a signature through the backfill above.
-  const claims = db.prepare<{ ok: number }, []>(
-    // Named because, without table statistics, the planner walks every live
-    // claim; readiness has already required this index to exist.
-    `SELECT 1 AS ok FROM claims INDEXED BY claims_by_content_hash
-      WHERE content_hash = ''
-        AND status = 'live'
-        AND kind <> 'purge_review'
-        AND EXISTS (SELECT 1 FROM proposals p WHERE p.proposal_id = claims.claim_id)
-      LIMIT 1`,
-  );
-  try {
-    return claims.get() !== null;
-  } finally {
-    claims.finalize();
-  }
+  return db.query<{ ok: number }, []>(EMPTY_PROPOSAL_SIGNATURE_SQL).get() !== null;
 }
 
 /**
@@ -612,14 +679,23 @@ export function repairClaimsCompatibility(
   db: Database,
   options: { includeStaging?: boolean } = {},
 ): void {
-  if (!claimsSurfaceReady(db)) applyClaimsV3(db);
-  if (indexSql(db, "claims_legacy_source_event") === null) db.exec(LEGACY_SOURCE_INDEX);
+  if (!claimsSurfaceReady(db)) {
+    applyClaimsV3(db);
+    claimsSchemaCaches.delete(db);
+  }
+  if (indexSql(db, "claims_legacy_source_event") === null) {
+    db.exec(LEGACY_SOURCE_INDEX);
+    claimsSchemaCaches.delete(db);
+  }
   if (options.includeStaging && !stagingIdempotencyReady(db)) {
     applyLegacyStagingIdempotency(db);
   }
 }
 
 export function claimsCompatibilityReady(db: Database): boolean {
-  return claimsSurfaceReady(db) && stagingIdempotencyReady(db) &&
-    indexSql(db, "claims_legacy_source_event") !== null;
+  const state = cachedClaimsSchemaState(db);
+  if (!state.surfaceReady || !state.stagingIndexesReady || !state.legacySourceIndexReady) {
+    return false;
+  }
+  return !emptyLiveSignature(db, state.hasClaimsContentHash);
 }
