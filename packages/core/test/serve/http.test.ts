@@ -189,3 +189,87 @@ test("HTTP startup failure releases PID and writer lease for immediate restart",
     await expect(runServeDaemon(db, directory, { once: true, rails: [], http: false })).resolves.toMatchObject({ receipts: 0 });
   } finally { await occupied.stop(); db.close(); }
 });
+
+test("HTTP reads stay responsive with zero busy refusals while concurrent writePass runs on the writer handle", async () => {
+  const { createBudgetTracker } = await import("../../src/canon/budget");
+  const { runWritePass } = await import("../../src/serve/write-pass");
+  const { fileProposal } = await import("../../src/staging/proposals");
+  const { putEvent } = await import("../claims/helpers");
+  const directory = mkdtempSync(join(tmpdir(), "kizuki-http-concurrent-"));
+  dirs.push(directory);
+  const vault = join(directory, "vault");
+  initVault(vault);
+  const db = openLedger(join(vault, ".kizuki", "kizuki.db"));
+  for (let i = 0; i < 6; i++) {
+    const filed = fileProposal(db, {
+      kind: "claim",
+      target: `people/concurrent-${i}`,
+      body: `Concurrent person ${i} works at Kizuki Labs.`,
+      frontmatter: { type: "person", title: `Concurrent ${i}` },
+      provenance: [putEvent(db, { source_record_id: `conc-${i}` })],
+      subjects: [`person:conc-${i}`],
+      producer: "deterministic",
+      confidence: 0.9,
+    });
+    expect(filed.outcome).toBe("stored");
+  }
+  const token = "concurrent-http-token-fixture";
+  const handle = startServeHttp({ db, vaultPath: vault, host: "127.0.0.1", token });
+  const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+  try {
+    const producer = {
+      descriptor: {
+        id: "kizuki.producer.fixture",
+        kind: "producer" as const,
+        contract: "kizuki.producer/v1" as const,
+        contract_minor: 1,
+        supports: ["model" as const],
+        requires_lease: false,
+        optional_package: null,
+      },
+      health: async () => ({ status: "ready" as const, detail: {} }),
+      close: async () => {},
+      produce: async () => ({ status: "ok" as const, claims: [], usage: { calls: 0, input_tokens: 0, output_tokens: 0 }, dropped: [] }),
+    };
+
+    const writePromise = runWritePass(db, vault, {
+      budget: createBudgetTracker({ canon_writes_per_run: 32 }),
+      model_ref: "fixture/model",
+      claims: { db },
+      producer,
+    });
+
+    // Interleave HTTP reads while the write pass runs on the writer handle.
+    const responses: Response[] = [];
+    for (let i = 0; i < 6; i++) {
+      const [h, s] = await Promise.all([
+        fetch(`${handle.url}/v1/health`, { headers }),
+        fetch(`${handle.url}/v1/search`, { method: "POST", headers, body: JSON.stringify({ query: "Kizuki" }) }),
+      ]);
+      responses.push(h, s);
+    }
+
+    const pass = await writePromise;
+    expect(pass.errors).toEqual([]);
+    expect(pass.canon_writes).toBe(6);
+
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+      const payload = (await res.json()) as { ok: boolean };
+      expect(payload.ok).toBe(true);
+    }
+
+    // Also verify HTTP reads immediately observe newly written pages via the dedicated WAL handle.
+    const writtenPath = db.query<{ rel_path: string }, []>("SELECT rel_path FROM page_index ORDER BY rel_path LIMIT 1").get()!.rel_path;
+    const pageRes = await fetch(`${handle.url}/v1/get_page`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: writtenPath }),
+    });
+    expect(pageRes.status).toBe(200);
+    expect(await pageRes.text()).toContain("Concurrent person");
+  } finally {
+    await handle.stop();
+    db.close();
+  }
+});

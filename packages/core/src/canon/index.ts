@@ -79,3 +79,23 @@ export {
   isMachineOriginPath,
   machineOriginPath,
 } from "./origin";
+export {
+  MemoryHistoryError,
+  createMemorySnapshot,
+  diffMemoryState,
+  listMemoryHistory,
+  revertMemoryBatch,
+} from "./history";
+export type {
+  CreateMemorySnapshotOptions,
+  ListMemoryHistoryOptions,
+  MemoryClaimDiff,
+  MemoryHistoryEntry,
+  MemoryHistoryErrorCode,
+  MemoryPageDiff,
+  MemorySnapshot,
+  MemoryStateDiff,
+  ResolvedMemoryRef,
+  RevertMemoryBatchOptions,
+  RevertMemoryBatchResult,
+} from "./history";

@@ -263,12 +263,19 @@ export function worldReceiptChain(db: Database, pagePath: string): WorldCanonRec
   return receiptJournalShape(db).typed ? typedReceiptChain(db, pagePath) : [];
 }
 
-/** One bounded schema probe; per-row readers call it once per receipt, so it is cached. */
+const receiptJournalShapeCache = new WeakMap<Database, { sv: number; shape: { exists: boolean; typed: boolean } }>();
+
+/** One bounded schema probe; per-row readers call it once per receipt, so it is cached by schema_version. */
 function receiptJournalShape(db: Database): { exists: boolean; typed: boolean } {
-  const shape = db.query<{ columns: number; typed: number | null }, []>(
+  const sv = db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()?.schema_version ?? -1;
+  const cached = receiptJournalShapeCache.get(db);
+  if (sv >= 0 && cached !== undefined && cached.sv === sv) return cached.shape;
+  const row = db.query<{ columns: number; typed: number | null }, []>(
     "SELECT count(*) AS columns, max(name = 'prior_receipt_id') AS typed FROM pragma_table_info('canon_receipts')",
   ).get();
-  return { exists: (shape?.columns ?? 0) > 0, typed: shape?.typed === 1 };
+  const shape = { exists: (row?.columns ?? 0) > 0, typed: row?.typed === 1 };
+  if (sv >= 0) receiptJournalShapeCache.set(db, { sv, shape });
+  return shape;
 }
 
 function typedReceiptChain(db: Database, pagePath: string): WorldCanonReceiptRecord[] {

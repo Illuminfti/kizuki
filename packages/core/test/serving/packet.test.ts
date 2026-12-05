@@ -929,4 +929,29 @@ describe("context packet lifecycle negotiation", () => {
     expect(error.code).toBe("invalid_arguments");
     expect(error.message).toContain("hooks");
   });
+
+  test("v1 context packet reports accurate candidates_seen and dropped transparency counters", async () => {
+    const fixture = await newFixture();
+    const ctx = fixture.owner();
+    const generous = (
+      await serveContextPacket(ctx, {
+        query: "kettle",
+        budget_tokens: 2_000,
+      })
+    ).data!;
+    expect(generous.candidates_seen).toBeGreaterThan(0);
+    expect(generous.dropped).toBe(0);
+    expect(generous.truncated).toBe(false);
+
+    const tight = (
+      await serveContextPacket(ctx, {
+        query: "kettle",
+        budget_tokens: 80,
+      })
+    ).data!;
+    expect(tight.candidates_seen).toBeGreaterThanOrEqual(generous.candidates_seen);
+    expect(tight.dropped).toBeGreaterThan(0);
+    expect(tight.truncated).toBe(true);
+    expect(tight.tokens_estimate).toBeLessThanOrEqual(80);
+  });
 });

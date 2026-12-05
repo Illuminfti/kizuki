@@ -142,6 +142,7 @@ interface ValidatedJournal {
   readonly directories: readonly BigIntStats[];
   readonly hash: Hash;
   readonly ids: Set<string>;
+  synced: boolean;
 }
 // Process-local acceleration only. Restart, replacement or any external file
 // modification forces full validation; no persisted cache can certify custody.
@@ -305,12 +306,16 @@ class ReceiptStream {
       if (prefix === undefined || !sameFile(prefix.stat, this.#stat) ||
           !prefix.directories.every((stat, index) => sameIdentity(stat, this.#directories[index]!))) {
         const bytes = this.#readBytes();
-        prefix = { stat: this.#stat, directories: this.#directories, hash: createHash("sha256").update(bytes), ids: receiptIds(bytes) };
+        prefix = { stat: this.#stat, directories: this.#directories, hash: createHash("sha256").update(bytes), ids: receiptIds(bytes), synced: false };
         validatedJournals.set(this.#db, prefix);
       }
       // Admission must persist a checkpoint of a durable prefix, including an
       // empty newly created log, before budget, intent or payload mutations.
-      this.sync();
+      // Skip redundant fsync when our own prior reconcile already synced this exact unchanged stat.
+      if (!prefix.synced) {
+        this.sync();
+        prefix.synced = true;
+      }
       const checkpoint = validateOrdinaryReceiptCheckpoint({ version: 1, byte_length: Number(prefix.stat.size), prefix_sha256: prefix.hash.copy().digest("hex"),
         vault: statIdentity(this.#directories[0]!), control: statIdentity(this.#directories[1]!),
         directory: statIdentity(this.#directories[2]!), file: statIdentity(this.#stat) });
@@ -367,7 +372,7 @@ class ReceiptStream {
         if (admitted.line === undefined) {
           admitted.prefix.ids.add(ids.values().next().value!);
           validatedJournals.set(this.#db, { stat: this.#stat, directories: this.#directories,
-            hash: admitted.prefix.hash.copy().update(line), ids: admitted.prefix.ids });
+            hash: admitted.prefix.hash.copy().update(line), ids: admitted.prefix.ids, synced: true });
           admitted.line = line;
         }
         return;

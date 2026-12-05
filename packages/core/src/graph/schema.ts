@@ -91,7 +91,15 @@ export function graphSchemaNeedsRebuild(db: Database): boolean {
   return !columns.has("sensitivity") || !columns.has("dest_sensitivity");
 }
 
+const readyGraphSchemaVersion = new WeakMap<Database, number>();
+
+function currentSchemaVersion(db: Database): number {
+  return db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()?.schema_version ?? -1;
+}
+
 export function initGraph(db: Database): void {
+  const sv = currentSchemaVersion(db);
+  if (sv >= 0 && readyGraphSchemaVersion.get(db) === sv) return;
   if (graphSchemaNeedsRebuild(db)) {
     db.exec("DROP TABLE graph_edges; DROP TABLE IF EXISTS graph_pages; DROP TABLE IF EXISTS graph_links; DROP TABLE IF EXISTS graph_files; DROP TABLE IF EXISTS graph_registry; DROP TABLE IF EXISTS graph_page_keys; DROP TABLE IF EXISTS graph_page_sources");
   }
@@ -103,4 +111,5 @@ export function initGraph(db: Database): void {
   }
   db.exec(GRAPH_SCHEMA);
   initDerivedMeta(db);
+  readyGraphSchemaVersion.set(db, currentSchemaVersion(db));
 }

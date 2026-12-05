@@ -127,6 +127,10 @@ export interface ContextPacketData {
   delivery: "full" | "unchanged";
   /** True when an in-scope piece was omitted or shortened to fit the budget. */
   truncated: boolean;
+  /** Number of in-scope candidate pieces evaluated for this packet. */
+  candidates_seen: number;
+  /** Number of in-scope candidate pieces omitted at the token budget, state share, or audit cap. */
+  dropped: number;
   packet_hash: string;
   /** Same digest as packet_hash; named for If-None-Match / retain-prefix clients. */
   etag: string;
@@ -507,6 +511,8 @@ async function servePacket(
             purpose,
             delivery: "full",
             truncated: false,
+            candidates_seen: 0,
+            dropped: 0,
             packet_hash: hashBody(`${briefingBlock}${taskBody}`),
             etag: hashBody(`${briefingBlock}${taskBody}`),
             tokenizer: PACKET_TOKENIZER_ID,
@@ -618,6 +624,8 @@ async function servePacket(
       let heading = "";
       let noted = false;
       let truncated = stateTruncated || briefing === "dropped";
+      let candidatesSeen = briefing === "dropped" || (typeof briefing === "object" && briefing !== null) ? 1 : 0;
+      let dropped = briefing === "dropped" ? 1 : 0;
       for (const piece of pieces) {
         if (
           types !== undefined &&
@@ -630,20 +638,23 @@ async function servePacket(
           continue;
         }
         const isState = (SESSION_SECTIONS as readonly string[]).includes(piece.section);
+        const isPlaceholder = isState && piece.placeholder === true;
+        if (!isPlaceholder) candidatesSeen += 1;
         const note = isState && piece.placeholder !== true && !noted ? SESSION_STATE_NOTE : "";
         const prefix = `${note}${piece.heading === heading ? "" : `${piece.heading}\n`}`;
         const rendered = `${prefix}${piece.block}`;
         if (soFarTokens >= budget && rendered.length > 0) {
-          if (isState && piece.placeholder === true) {
+          if (isPlaceholder) {
             skipped.add(piece.section as SessionSection);
           } else {
             truncated = true;
+            dropped += 1;
             if (isState) skipped.add(piece.section as SessionSection);
           }
           continue;
         }
         const soFar = body.length === 0 ? header : `${header}${body}`;
-        if (isState && piece.placeholder === true) {
+        if (isPlaceholder) {
           // A placeholder is one compact line that says why a section is empty, so it
           // is not held to the state share: only the whole budget can drop it, and
           // then the section reports `budget` rather than a reason the reader never saw.
@@ -654,6 +665,7 @@ async function servePacket(
         } else if (isState && !v2 && appendTokens(stateBody, stateTokens, rendered) > stateRoom) {
           // The session sections yield to canon and capture instead of ending the packet.
           truncated = true;
+          dropped += 1;
           skipped.add(piece.section as SessionSection);
           continue;
         }
@@ -665,10 +677,12 @@ async function servePacket(
         if (chosenTokens > budget) {
           truncated = true;
           if (chosen.canon === undefined) {
+            dropped += 1;
             continue;
           }
           const bounded = boundOverflowingCanon(chosen, soFar, soFarTokens, prefix, budget, redactor);
           if (bounded === null) {
+            dropped += 1;
             continue;
           }
           chosen = bounded;
@@ -681,6 +695,7 @@ async function servePacket(
         // whose complete provenance audit cannot fit in one bounded row.
         if (audit.size + canon.length + quoted.length + freshAudit.length + chunkCount > MAX_AUDIT_ITEMS) {
           truncated = true;
+          if (!isPlaceholder) dropped += 1;
           continue;
         }
         const prevBody = body;
@@ -823,6 +838,8 @@ async function servePacket(
           purpose,
           delivery: unchanged ? "unchanged" : "full",
           truncated: unchanged ? false : truncated,
+          candidates_seen: unchanged ? 0 : candidatesSeen,
+          dropped: unchanged ? 0 : dropped,
           packet_hash: packetHash,
           etag: packetHash,
           tokenizer: PACKET_TOKENIZER_ID,

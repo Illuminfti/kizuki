@@ -221,7 +221,8 @@ function finish(scope: VaultMutationScope, io: CanonIo, intent: CanonWriteIntent
       if(!("reconcile" in stream))recoveryFailure("intent_invalid");
       stream.reconcile(intent.checkpoint, Buffer.from(`${JSON.stringify(intent.receipt)}\n`));
     }
-    stream.sync(); stream.verifyBinding();
+    // Both reconcile and reconcileRedaction already fsync the file and directory before returning.
+    stream.verifyBinding();
     completeRows(scope, io, intent);
     stream.verifyBinding();
   }).immediate();

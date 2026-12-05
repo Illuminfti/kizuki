@@ -5,6 +5,7 @@ import { recoverCanonWrites } from "../canon/recovery";
 import { CanonRecoveryError, inspectCanonRecovery } from "../canon/write-intent";
 import { retryCanonProjectionObligations } from "../canon/projection-obligations";
 import { isLedgerBusy, withControlWait } from "../ledger/busy";
+import * as ledgerConnections from "../ledger/connections";
 import { LEDGER_LOOP_PROBE_TIMEOUT_MS } from "../ledger/limits";
 import { LedgerLeaseHeldError, railLeaseHeldNote } from "./lease-held";
 import { acquireLease, leaseState, pidAlive, readBootId, releaseLease, thisProcess, type LeaseProcess } from "./leases";
@@ -418,9 +419,20 @@ function closeCaptureFanout(db: Database, vaultPath: string, now: string, runId:
   }
 }
 
+/** Maximum connection_runs retained per (connector_id, source_key) on journal prune. */
+export const CONNECTION_RUNS_KEEP_PER_SOURCE = 200;
+
+/**
+ * Delegates `connection_runs` pruning to `ledger/connections.ts` so all writes
+ * to `connection_runs` remain inside the ledger boundary (`connections-schema.ts`).
+ */
 export function runJournalPrune(context: RailRunContext): Partial<RunReceipt> {
   const cutoff = new Date(Date.parse(context.started_at) - context.config.journal_retention_days * 86_400_000).toISOString();
   pruneRunReceipts(context.db, context.vault_path, cutoff);
+  const pruner = (ledgerConnections as { pruneConnectionRuns?: (db: Database, keepPerSource?: number) => number }).pruneConnectionRuns;
+  if (typeof pruner === "function") {
+    pruner(context.db, CONNECTION_RUNS_KEEP_PER_SOURCE);
+  }
   return { status: "ok" };
 }
 

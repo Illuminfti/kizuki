@@ -35,6 +35,7 @@ import { invokeProducer, invokeProducerV2, type ValidatedProduceResult } from ".
 import type { WorldDraftInsert } from "../producer/world-drafts";
 import { DEFAULT_EXTRACTION_CONFIG, type CanonQuarantineNotice, type ExtractionConfig, type RunModelReport, type RunOversizedReport } from "./types";
 import {
+  getClaim,
   prepareClaimInsert,
   retryRetrievalOps,
   listUnwrittenLiveClaims,
@@ -310,7 +311,7 @@ function segregateLoopDecision(decision: TargetDecision): TargetDecision {
 }
 
 type Held<T> =
-  | { readonly held: true; readonly value: T }
+  | { readonly held: true; readonly value: T; readonly contended: boolean }
   | { readonly held: false; readonly stopped: "recovery:held" | "lock:busy" };
 
 /**
@@ -324,6 +325,7 @@ async function holdWriter<T>(
   waitMs = 0,
 ): Promise<Held<T>> {
   const deadline = performance.now() + waitMs;
+  let contended = false;
   for (;;) {
     let entered = false;
     try {
@@ -336,12 +338,13 @@ async function holdWriter<T>(
           catch (error) { if (error instanceof CanonRecoveryError) return { held: false, stopped: "recovery:held" }; throw error; }
         }
         requireCanonFiles(scope, owned);
-        return { held: true, value: await work(scope, owned) };
+        return { held: true, value: await work(scope, owned), contended };
       });
     } catch (error) {
       if (!(error instanceof VaultMutationError) || error.code !== "writer_busy") throw error;
       // Only acquisition is retried; work that already ran is never repeated.
       if (entered || performance.now() >= deadline) return { held: false, stopped: "lock:busy" };
+      contended = true;
       await new Promise(resolve => setTimeout(resolve, SETTLE_POLL_MS));
     }
   }
@@ -476,11 +479,45 @@ async function restoreSourcePages(io: CanonIo, options: WritePassOptions, tally:
     if (!step.held) { tally.stopped = step.stopped; return; }
     if (tally.stopped !== stoppedBeforeRestore || tally.errors.length > errorsBeforeRestore || step.value === 0) return;
     if (inspectCanonRecovery(io.db).pending) { tally.stopped = "recovery:held"; return; }
-    await new Promise(resolve => setTimeout(resolve, PAGE_GAP_MS));
+    if (attempt + 1 < attempts && tally.canon_writes < limit) {
+      if (step.contended) await new Promise(resolve => setTimeout(resolve, PAGE_GAP_MS));
+      else await yieldToHost();
+    }
   }
 }
 
 type Page = "wrote" | "failed" | "done";
+
+interface QuarantineCache {
+  handles: Set<string>;
+  earliestExpiryMs: number;
+}
+
+function loadQuarantineCache(db: Database, now: string): QuarantineCache {
+  const rows = listQuarantinedPages(db, now);
+  const handles = new Set<string>();
+  let earliestExpiryMs = Number.POSITIVE_INFINITY;
+  for (const row of rows) {
+    handles.add(row.handle);
+    const untilMs = Date.parse(row.until);
+    if (Number.isFinite(untilMs) && untilMs < earliestExpiryMs) earliestExpiryMs = untilMs;
+  }
+  return { handles, earliestExpiryMs };
+}
+
+interface WritePassScanCache {
+  quarantine: QuarantineCache | null;
+  typedExhaustedAtDataVersion: number | null;
+  typedExhaustedCeilingHeld: boolean;
+  legacySupersededAtDataVersion: number | null;
+  legacyQueue: Claim[] | null;
+  legacyQueueIndex: number;
+  legacyQueueDataVersion: number | null;
+}
+
+function currentDataVersion(db: Database): number {
+  return db.query<{ data_version: number }, []>("PRAGMA data_version").get()?.data_version ?? -1;
+}
 
 /**
  * Materializes unwritten live claims one page at a time. Failed attempts count
@@ -494,13 +531,28 @@ async function writeCanon(io: CanonIo, options: WritePassOptions, tally: PassTal
   const now = options.now ?? (() => new Date().toISOString());
   const attempted = new Set<string>();
   const capacity = { ceilingHeld: false };
+  const scanCache: WritePassScanCache = {
+    quarantine: null,
+    typedExhaustedAtDataVersion: null,
+    typedExhaustedCeilingHeld: false,
+    legacySupersededAtDataVersion: null,
+    legacyQueue: null,
+    legacyQueueIndex: 0,
+    legacyQueueDataVersion: null,
+  };
   for (let attempts = 0; attempts < limit && tally.canon_writes < limit; attempts++) {
     if (options.stopRequested?.() === true) { tally.stopped = STOP_REQUESTED; return; }
     reconcileCanonGraph(io.db, io.vault_path);
     const step = await holdWriter(io, (scope, owned) => {
       try {
         settleWriteReservations(owned.db, owned.vault_path);
-        return writeNextPage(scope, owned, options.budget, tally, attempted, now(), capacity);
+        const currentNow = now();
+        const nowMs = Date.parse(currentNow);
+        const dv = currentDataVersion(owned.db);
+        if (scanCache.quarantine === null || (Number.isFinite(nowMs) && nowMs >= scanCache.quarantine.earliestExpiryMs)) {
+          scanCache.quarantine = loadQuarantineCache(owned.db, currentNow);
+        }
+        return writeNextPage(scope, owned, options.budget, tally, attempted, currentNow, capacity, scanCache, dv);
       } finally {
         settleWriteReservations(owned.db, owned.vault_path);
       }
@@ -509,7 +561,10 @@ async function writeCanon(io: CanonIo, options: WritePassOptions, tally: PassTal
     if (step.value === "done") return;
     // A write that could not complete keeps its intent and blocks every later one.
     if (inspectCanonRecovery(io.db).pending) { tally.stopped = "recovery:held"; return; }
-    await new Promise(resolve => setTimeout(resolve, PAGE_GAP_MS));
+    if (attempts + 1 < limit && tally.canon_writes < limit) {
+      if (step.contended) await new Promise(resolve => setTimeout(resolve, PAGE_GAP_MS));
+      else await yieldToHost();
+    }
   }
 }
 
@@ -526,15 +581,26 @@ function writeNextPage(
   attempted: Set<string>,
   now: string,
   capacity: { ceilingHeld: boolean },
+  scanCache: WritePassScanCache,
+  dataVersion: number,
 ): Page {
   const { db } = io;
+  const quarantineCache = scanCache.quarantine!;
   const holdNewPages = (error: unknown): boolean => {
     if (!(error instanceof CanonWriteError) || error.code !== "canon_ceiling") return false;
     if (!capacity.ceilingHeld) tally.errors.push(redactReceiptError(error));
     capacity.ceilingHeld = true;
     return true;
   };
-  const typed = pendingWorldCanonClaims(db, 1, new Set([...attempted, ...listQuarantinedPages(db, now).map(page => page.handle)]), capacity.ceilingHeld)[0];
+  const skipTyped =
+    scanCache.typedExhaustedAtDataVersion === dataVersion &&
+    scanCache.typedExhaustedCeilingHeld === capacity.ceilingHeld;
+  const excluded = quarantineCache.handles.size === 0
+    ? attempted
+    : attempted.size === 0
+      ? quarantineCache.handles
+      : new Set([...attempted, ...quarantineCache.handles]);
+  const typed = skipTyped ? undefined : pendingWorldCanonClaims(db, 1, excluded, capacity.ceilingHeld)[0];
   if (typed !== undefined) {
     const { handle, claims: typedClaims } = typed;
     attempted.add(handle);
@@ -546,6 +612,7 @@ function writeNextPage(
       tally.canon_writes += 1; tally.claims_written += receipt.claim_ids.length;
       tally.claims_written_extracted += typedClaims.filter(claim => claim.producer === "model" && receipt.claim_ids.includes(claim.claim_id)).length;
       clearStuckPage(db, handle);
+      quarantineCache.handles.delete(handle);
       return "wrote";
     } catch (error) {
       if (!(error instanceof BudgetExhausted)) tally.canon_writes += newOccupyingWrites(before, occupyingWriteIds(db, receiptBoundary));
@@ -557,6 +624,11 @@ function writeNextPage(
       if (!(error instanceof CanonRecoveryError)) {
         const held = recordStuckPage(db, { handle, path, reason }, now);
         if (held !== null) {
+          quarantineCache.handles.add(handle);
+          const untilMs = Date.parse(held.until);
+          if (Number.isFinite(untilMs) && untilMs < quarantineCache.earliestExpiryMs) {
+            quarantineCache.earliestExpiryMs = untilMs;
+          }
           tally.canon_quarantined.push({ handle, path, attempts: held.attempts, until: held.until });
           tally.errors.push(`typed page ${handle} at ${path} set aside until ${held.until} after ${held.attempts} failed passes`);
         }
@@ -564,16 +636,34 @@ function writeNextPage(
       return "failed";
     }
   }
+  scanCache.typedExhaustedAtDataVersion = dataVersion;
+  scanCache.typedExhaustedCeilingHeld = capacity.ceilingHeld;
 
   const retry = { excluded: [...attempted], now };
-  db.transaction(() => {
-    for (const claim of listUnwrittenLiveClaims(db, WRITE_PASS_SCAN, false, retry).reverse()) {
-      supersedePageRevisions(db, claim.claim_id, claim.created_at);
-    }
-  })();
-  const pending = listUnwrittenLiveClaims(db, WRITE_PASS_SCAN, true, retry);
-  for (const claim of pending) {
-    if (attempted.has(claim.claim_id)) continue;
+  if (scanCache.legacySupersededAtDataVersion !== dataVersion) {
+    db.transaction(() => {
+      for (const claim of listUnwrittenLiveClaims(db, WRITE_PASS_SCAN, false, retry).reverse()) {
+        supersedePageRevisions(db, claim.claim_id, claim.created_at);
+      }
+    })();
+    scanCache.legacySupersededAtDataVersion = dataVersion;
+    scanCache.legacyQueue = null;
+    scanCache.legacyQueueIndex = 0;
+  }
+  if (
+    scanCache.legacyQueue === null ||
+    scanCache.legacyQueueDataVersion !== dataVersion ||
+    scanCache.legacyQueueIndex >= scanCache.legacyQueue.length
+  ) {
+    scanCache.legacyQueue = listUnwrittenLiveClaims(db, WRITE_PASS_SCAN, true, retry);
+    scanCache.legacyQueueIndex = 0;
+    scanCache.legacyQueueDataVersion = dataVersion;
+  }
+  while (scanCache.legacyQueueIndex < scanCache.legacyQueue.length) {
+    const queued = scanCache.legacyQueue[scanCache.legacyQueueIndex++]!;
+    if (attempted.has(queued.claim_id)) continue;
+    const claim = getClaim(db, queued.claim_id);
+    if (claim === null || claim.status !== "live" || claim.receipt_id !== null) continue;
     attempted.add(claim.claim_id);
     try {
       if (requiresSourceTombstoneBinding(db, claim)) requireSourceTombstoneProposal(db, claim, io);

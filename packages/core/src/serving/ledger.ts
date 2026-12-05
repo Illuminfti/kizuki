@@ -22,7 +22,8 @@ import type { TimelineEntry, TimelineOptions } from "../query/timeline";
 import { bareRetrievalId, retrievalDocId } from "../retrieval/ids";
 import type { SearchHit } from "../search/query";
 import { placeholders } from "../util/sql";
-import { asSensitivity } from "./canon";
+import { registerServingCacheTrimmer } from "./cache-registry";
+import { asSensitivity, ownerDbStamp } from "./canon";
 import { redactorOf } from "./redact";
 import { boundScrubText } from "../producer/scrub";
 import type { QuotedChunk } from "./types";
@@ -134,6 +135,11 @@ export function createSourceGrantLookup(db: Database): SourceGrantLookup {
   };
 }
 
+let ownerNoDeniedEventsCache = new WeakMap<Database, { stamp: string; byPurpose: Map<string, boolean> }>();
+registerServingCacheTrimmer(() => {
+  ownerNoDeniedEventsCache = new WeakMap();
+});
+
 /**
  * Owner-only fast-path check: true only when every live event in the ledger is
  * provably authorized under an unconstrained owner grant, so separate owner
@@ -157,18 +163,37 @@ export function ownerCannotHaveDeniedEvents(
     return false;
   }
   const db = ctx.db;
+  const purpose = ctx.sourcePurpose ?? "recall";
+  const stamp = ownerDbStamp(db);
+  if (stamp !== null) {
+    const cached = ownerNoDeniedEventsCache.get(db);
+    if (cached !== undefined && cached.stamp === stamp) {
+      const hit = cached.byPurpose.get(purpose);
+      if (hit !== undefined) return hit;
+    }
+  }
+  const record = (value: boolean): boolean => {
+    if (stamp !== null) {
+      let entry = ownerNoDeniedEventsCache.get(db);
+      if (entry === undefined || entry.stamp !== stamp) {
+        entry = { stamp, byPurpose: new Map() };
+        ownerNoDeniedEventsCache.set(db, entry);
+      }
+      entry.byPurpose.set(purpose, value);
+    }
+    return value;
+  };
   if (
     db.query(
       "SELECT 1 FROM events WHERE deleted = 0 AND (sensitivity_hint IS NULL OR sensitivity_hint NOT IN ('public', 'personal', 'private')) LIMIT 1",
     ).get() !== null
   ) {
-    return false;
+    return record(false);
   }
-  if (sourcePolicyEpoch(db) === 0) return true;
+  if (sourcePolicyEpoch(db) === 0) return record(true);
   if (!tableExists(db, "source_grants") || !tableExists(db, "source_event_bindings")) {
-    return false;
+    return record(false);
   }
-  const purpose = ctx.sourcePurpose ?? "recall";
   const lookup = grantOf ?? createSourceGrantLookup(db);
   const rows = db.query<{ source_key: string }, []>("SELECT source_key FROM source_grants").all();
   for (const row of rows) {
@@ -179,7 +204,7 @@ export function ownerCannotHaveDeniedEvents(
       !loaded.policy.purposes.includes(purpose) ||
       !SOURCE_FIELDS.every((field) => loaded.policy.allowed_fields.includes(field))
     ) {
-      return false;
+      return record(false);
     }
   }
   if (
@@ -187,9 +212,9 @@ export function ownerCannotHaveDeniedEvents(
       "SELECT 1 FROM source_event_bindings b WHERE NOT EXISTS (SELECT 1 FROM source_grants g WHERE g.source_key = b.source_key) LIMIT 1",
     ).get() !== null
   ) {
-    return false;
+    return record(false);
   }
-  return true;
+  return record(true);
 }
 
 export type EventDecisionResult = ReturnType<typeof eventDecision>;
@@ -488,14 +513,10 @@ export function collectAuthorizedTimeline(
       ...(after === undefined ? {} : { after }),
     });
     if (entries.length === 0) break;
-    const live = liveEventIds(
-      ctx.db,
-      entries.map((entry) => entry.event_id),
-    );
+    // `timeline()` already applies LIVE_PREDICATE on `events`, so every returned row is live.
     const liveSources: { entry: TimelineEntry; source: QuotedSource }[] = [];
     for (const entry of entries) {
       seen.add(entry.event_id);
-      if (!live.has(entry.event_id)) continue;
       liveSources.push({ entry, source: timelineSource(entry) });
     }
     const decisions = authorizeEventsBatch(
@@ -529,8 +550,18 @@ export function collectAuthorizedTimeline(
       for (const { source, sensitivity } of allowed) {
         const text = texts.get(source.event_id);
         if (text === undefined) continue;
-        const chunk = quotedChunk({ ...source, text }, sensitivity, ctx);
-        quoted.push({ ...chunk, text: redactor.text(chunk.text, { offset: 0, span: PREVIEW_CODE_POINTS, inline: true }) });
+        const bounded = boundScrubText(text, 4096);
+        quoted.push({
+          event_id: source.event_id,
+          connector_id: redactor.text(source.connector_id),
+          kind: redactor.text(source.kind),
+          occurred_at: source.occurred_at,
+          sensitivity,
+          subjects: source.subjects.map((subject) => redactor.text(subject)),
+          text: redactor.text(bounded.text, { offset: 0, span: PREVIEW_CODE_POINTS, inline: true }),
+          ...(bounded.truncated ? { truncated: true as const } : {}),
+          tainted: true,
+        });
         if (quoted.length >= limit) break;
       }
     }
