@@ -13,6 +13,7 @@ import {
   inline,
   loadSubjectConflicts,
   loadSubjectGaps,
+  ownerHasKeyedClaims,
 } from "./candidates";
 import type { Piece } from "./candidates";
 import { claimReader } from "./claims";
@@ -192,6 +193,7 @@ interface Readable {
 function readable(
   ctx: ServeContext,
   reader: ReturnType<typeof claimReader>,
+  permitted: ReturnType<typeof claimReadSql>,
   at: string,
   where: string,
   bindings: (string | number)[],
@@ -203,7 +205,6 @@ function readable(
   // Keep the owner's existing bounded-window availability diagnostic. Scoped
   // windows must contain only candidates the caller may actually use.
   const scoped = ctx.principal.kind === "agent";
-  const permitted = claimReadSql(ctx.db, reader.scope);
   const valid = scoped ? `AND ${instantPairSql("claims.valid_from")} <= (?,?) AND
     (claims.valid_to IS NULL OR ${instantPairSql("claims.valid_to")} > (?,?))` : "";
   const atPair = instantBoundPair(at, "at");
@@ -242,6 +243,7 @@ export function collectSessionPieces(
     owner: ctx.principal.kind === "owner",
     purpose: ctx.sourcePurpose ?? "session",
   }, ctx.selection);
+  const permittedSql = claimReadSql(ctx.db, reader.scope);
   const inSubjects = (claim: Claim): boolean =>
     request.subjects === undefined ||
     request.subjects.length === 0 ||
@@ -288,6 +290,7 @@ export function collectSessionPieces(
     const { claims: facts, truncated } = readable(
       ctx,
       reader,
+      permittedSql,
       request.at,
       `authority IN (${marks(OWNER_TIERS)}) AND polarity='positive' AND subject IS NOT NULL AND predicate IN (${marks(OWNER_PREDICATES)})`,
       [...OWNER_TIERS, ...OWNER_PREDICATES],
@@ -337,6 +340,7 @@ export function collectSessionPieces(
     const { claims: changes, truncated } = readable(
       ctx,
       reader,
+      permittedSql,
       request.at,
       `claim_key IS NOT NULL AND is_world_typed=0 AND asserted_at >= ? AND predicate NOT IN (${marks(COMMITMENT_PREDICATES)})`,
       [request.since, ...COMMITMENT_PREDICATES],
@@ -375,6 +379,7 @@ export function collectSessionPieces(
     const { claims, truncated } = readable(
       ctx,
       reader,
+      permittedSql,
       request.at,
       `polarity='positive' ${request.typed === false ? 'AND is_world_typed=0' : ''} AND predicate IN (${marks(COMMITMENT_PREDICATES)})`,
       [...COMMITMENT_PREDICATES],
@@ -411,51 +416,53 @@ export function collectSessionPieces(
       request.subjects === undefined || request.subjects.length === 0
         ? undefined
         : [...request.subjects];
-    for (const conflict of loadSubjectConflicts(
-      ctx.db,
-      wanted,
-      reader.canRead,
-      reader.scope,
-    )) {
-      // Members are re-read whole so each carries the taint and sensitivity stamps of its own text.
-      const members = conflict.claims.flatMap((member) => {
-        const claim = getClaim(ctx.db, member.claim_id);
-        return claim === null ? [] : [claim];
-      });
-      const first = members[0];
-      const values = members.map(
-        (member) =>
-          redactor.join([
-            member.polarity === "negative" ? "not " : "",
-            redactor.format(member.object ?? "", (value) => JSON.stringify(clamp(value))),
-            ` [claim:${inline(member.claim_id)}] ${stamps(member)} status=${member.status}`,
-          ]),
-      );
-      lines.push(
-        piece(
-          "uncertain",
-          "## uncertain (contradictions and open questions)",
-          redactor.join([
-            `- conflict key=${inline(conflict.claim_key.slice(0, 12))} live=${members.length} :: `,
-            redactor.format(first?.subject ?? "-", inline), " ",
-            redactor.format(first?.predicate ?? "-", inline), " ",
-            ...values.flatMap((value, index) => index === 0 ? [value] : [" vs ", value]), "\n",
-          ]),
-          members.map((member) => member.claim_id),
-          reader,
-        ),
-      );
-    }
-    for (const gap of loadSubjectGaps(ctx.db, wanted, reader.canRead, reader.scope)) {
-      lines.push(
-        piece(
-          "uncertain",
-          "## uncertain (contradictions and open questions)",
-          `- gap key=${inline(gap.claim_key.slice(0, 12))} ${inline(redactor.text(gap.predicate ?? "-"))} unknown between ${inline(gap.after)} and ${inline(gap.before)}\n`,
-          reader.auditGroup(gap.claim_key).map(item => item.id),
-          reader,
-        ),
-      );
+    if (ownerHasKeyedClaims(ctx)) {
+      for (const conflict of loadSubjectConflicts(
+        ctx.db,
+        wanted,
+        reader.canRead,
+        reader.scope,
+      )) {
+        // Members are re-read whole so each carries the taint and sensitivity stamps of its own text.
+        const members = conflict.claims.flatMap((member) => {
+          const claim = getClaim(ctx.db, member.claim_id);
+          return claim === null ? [] : [claim];
+        });
+        const first = members[0];
+        const values = members.map(
+          (member) =>
+            redactor.join([
+              member.polarity === "negative" ? "not " : "",
+              redactor.format(member.object ?? "", (value) => JSON.stringify(clamp(value))),
+              ` [claim:${inline(member.claim_id)}] ${stamps(member)} status=${member.status}`,
+            ]),
+        );
+        lines.push(
+          piece(
+            "uncertain",
+            "## uncertain (contradictions and open questions)",
+            redactor.join([
+              `- conflict key=${inline(conflict.claim_key.slice(0, 12))} live=${members.length} :: `,
+              redactor.format(first?.subject ?? "-", inline), " ",
+              redactor.format(first?.predicate ?? "-", inline), " ",
+              ...values.flatMap((value, index) => index === 0 ? [value] : [" vs ", value]), "\n",
+            ]),
+            members.map((member) => member.claim_id),
+            reader,
+          ),
+        );
+      }
+      for (const gap of loadSubjectGaps(ctx.db, wanted, reader.canRead, reader.scope)) {
+        lines.push(
+          piece(
+            "uncertain",
+            "## uncertain (contradictions and open questions)",
+            `- gap key=${inline(gap.claim_key.slice(0, 12))} ${inline(redactor.text(gap.predicate ?? "-"))} unknown between ${inline(gap.after)} and ${inline(gap.before)}\n`,
+            reader.auditGroup(gap.claim_key).map(item => item.id),
+            reader,
+          ),
+        );
+      }
     }
     if (lines.length === 0 && !worldGranted) reasons.uncertain = "not_granted";
     return lines.slice(0, SECTION_ITEMS);

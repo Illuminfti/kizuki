@@ -152,3 +152,51 @@ test("include_body: false and track_capacity: false preserve hashes, frontmatter
   const fullAfter = listCanonPagesReport(root, cache);
   expect(fullAfter.pages.find((p) => p.id === "fact:lf")?.body).toContain("\u2603");
 });
+
+test("settled archived pages (normal and oversized) are cached across live-only walks and expand cleanly for include_archived", async () => {
+  const root = scratch();
+  put(root, "live", "fact:live", "active content");
+  const archivedPath = join(root, "facts", "archived.md");
+  writeFileSync(
+    archivedPath,
+    serializePage({
+      data: { id: "fact:archived", title: "Archived", type: "fact", status: "archived", sensitivity: "public", taint: "clean" },
+      body: "archived body\n",
+    }),
+    "utf8",
+  );
+  const oversizedArchivedPath = join(root, "facts", "oversized-archived.md");
+  writeFileSync(
+    oversizedArchivedPath,
+    serializePage({
+      data: { id: "fact:big-arch", title: "Big Archived", type: "fact", status: "archived", sensitivity: "public", taint: "clean" },
+      body: "x".repeat(1_100_000),
+    }),
+    "utf8",
+  );
+  utimesSync(archivedPath, LONG_AGO, LONG_AGO);
+  utimesSync(oversizedArchivedPath, LONG_AGO, LONG_AGO);
+  await Bun.sleep(2_100);
+
+  const cache = createCanonPageCache();
+  const firstLive = listCanonPagesReport(root, cache, undefined, { include_archived: false });
+  expect(firstLive.pages.map((p) => p.id)).toEqual(["fact:live"]);
+  expect(firstLive.skipped).toEqual([]);
+  const archivedStub = cache.files.get(archivedPath);
+  const oversizedStub = cache.files.get(oversizedArchivedPath);
+  expect(archivedStub).toBeDefined();
+  expect(oversizedStub).toBeDefined();
+  expect(archivedStub?.body).toBe("");
+  expect(oversizedStub?.body).toBe("");
+
+  // Second live-only walk reuses the exact archived stubs (O(1) stat hits, zero disk re-read).
+  const secondLive = listCanonPagesReport(root, cache, undefined, { include_archived: false });
+  expect(secondLive.pages.map((p) => p.id)).toEqual(["fact:live"]);
+  expect(cache.files.get(archivedPath)).toBe(archivedStub);
+  expect(cache.files.get(oversizedArchivedPath)).toBe(oversizedStub);
+
+  // Maintenance walk (include_archived: true) on the same cache still loads full archived pages and reports oversized ones.
+  const full = listCanonPagesReport(root, cache, undefined, { include_archived: true });
+  expect(full.pages.find((p) => p.id === "fact:archived")?.body.trim()).toBe("archived body");
+  expect(full.skipped.some((s) => s.relPath === "facts/oversized-archived.md" && s.code === "oversize")).toBe(true);
+});

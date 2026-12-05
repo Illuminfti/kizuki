@@ -50,6 +50,41 @@ interface ParsedFile {
   body: string;
   /** First schema error, so an unchanged file is not validated again. */
   invalid: string | null;
+  /** True when frontmatter status is "archived". */
+  archived?: boolean;
+  /** False for lightweight archived stubs remembered during live-only walks. */
+  full?: boolean;
+}
+
+const ARCHIVED_STUB_DATA: Record<string, unknown> = Object.freeze({ status: "archived" });
+
+/** Fast deep clone for YAML frontmatter values (replaces slow structuredClone). */
+export function cloneFrontmatter(data: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key in data) {
+    if (Object.prototype.hasOwnProperty.call(data, key)) {
+      out[key] = cloneFrontmatterValue(data[key]);
+    }
+  }
+  return out;
+}
+
+function cloneFrontmatterValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    const copy = new Array(value.length);
+    for (let i = 0; i < value.length; i++) copy[i] = cloneFrontmatterValue(value[i]);
+    return copy;
+  }
+  if (value instanceof Date) return new Date(value.getTime());
+  const out: Record<string, unknown> = {};
+  const rec = value as Record<string, unknown>;
+  for (const key in rec) {
+    if (Object.prototype.hasOwnProperty.call(rec, key)) {
+      out[key] = cloneFrontmatterValue(rec[key]);
+    }
+  }
+  return out;
 }
 
 /**
@@ -275,8 +310,33 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
   state.signatures.set(relPath, signature);
   if (state.statOnly) return;
 
+  const remembered = state.cache?.files.get(path);
+  // O(1) stat hit for unchanged archived files (normal or oversized) during live-only walks.
+  if (!state.includeArchived && remembered !== undefined && remembered.signature === signature && remembered.archived === true) {
+    state.signatures.delete(relPath);
+    if (state.cache !== null && state.includeBody) state.remembered.set(path, remembered);
+    return;
+  }
+
   if (size > MAX_CANON_PAGE_BYTES) {
-    if (!state.includeArchived && hasArchivedHeader(path)) { state.signatures.delete(relPath); return; }
+    if (!state.includeArchived) {
+      const readAtMs = state.cache !== null && state.includeBody ? Date.now() : 0;
+      if (hasArchivedHeader(path)) {
+        state.signatures.delete(relPath);
+        if (state.cache !== null && state.includeBody && changedMs + RACY_WINDOW_MS <= readAtMs) {
+          state.remembered.set(path, {
+            signature,
+            contentHash: "",
+            data: ARCHIVED_STUB_DATA,
+            body: "",
+            invalid: null,
+            archived: true,
+            full: false,
+          });
+        }
+        return;
+      }
+    }
     if (!state.includeArchived && !reserveFile(state)) return;
     state.skipped.push(
       skip(relPath, "oversize", `exceeds ${MAX_CANON_PAGE_BYTES} bytes`),
@@ -291,9 +351,8 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
     return;
   }
 
-  const remembered = state.cache?.files.get(path);
   let file: ParsedFile;
-  if (remembered?.signature === signature) {
+  if (remembered !== undefined && remembered.signature === signature && remembered.full !== false) {
     file = remembered;
     if (state.includeArchived) state.bytes += size;
   } else {
@@ -304,22 +363,50 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
       size = bytes.byteLength;
       if (state.includeBody) {
         const parsed = parseFrontmatter(bytes.toString("utf8"));
+        const isArchived = parsed.data["status"] === "archived";
+        const settledSig = state.cache !== null && changedMs + RACY_WINDOW_MS <= readAtMs ? signature : "";
+        if (!state.includeArchived && isArchived) {
+          // Classify archived files without hashing bytes or validating live schema,
+          // and remember their stat signature so subsequent walks avoid re-reading disk.
+          state.signatures.delete(relPath);
+          if (state.cache !== null && settledSig !== "") {
+            state.remembered.set(path, {
+              signature: settledSig,
+              contentHash: "",
+              data: ARCHIVED_STUB_DATA,
+              body: "",
+              invalid: null,
+              archived: true,
+              full: false,
+            });
+          }
+          return;
+        }
         file = {
           // An empty signature never matches: see RACY_WINDOW_MS.
-          signature: state.cache !== null && changedMs + RACY_WINDOW_MS > readAtMs ? "" : signature,
+          signature: settledSig,
           contentHash: hashBytes(bytes),
           data: parsed.data,
           body: parsed.body,
           invalid: validatePage(parsed.data)[0] ?? null,
+          archived: isArchived,
+          full: true,
         };
       } else {
         const data = parseFrontmatterHeader(bytes);
+        const isArchived = data["status"] === "archived";
+        if (!state.includeArchived && isArchived) {
+          state.signatures.delete(relPath);
+          return;
+        }
         file = {
           signature: "",
           contentHash: hashBytes(bytes),
           data,
           body: "",
           invalid: validatePage(data)[0] ?? null,
+          archived: isArchived,
+          full: true,
         };
       }
     } catch (error) {
@@ -336,7 +423,21 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
   // Each classification is bounded by MAX_CANON_PAGE_BYTES; excluded bytes
   // are never retained in the live memo or reported as live scan work.
   if (!state.includeArchived) {
-    if (file.data["status"] === "archived") { state.signatures.delete(relPath); return; }
+    if (file.data["status"] === "archived") {
+      state.signatures.delete(relPath);
+      if (state.cache !== null && state.includeBody && file.signature !== "") {
+        state.remembered.set(path, {
+          signature: file.signature,
+          contentHash: "",
+          data: ARCHIVED_STUB_DATA,
+          body: "",
+          invalid: null,
+          archived: true,
+          full: false,
+        });
+      }
+      return;
+    }
     if (!reserveFile(state)) return;
     if (state.bytes + size > state.limits.walk_bytes) {
       state.truncated = true;
@@ -349,7 +450,7 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
   // walk is given.
   const parsed = state.cache === null
     ? file
-    : { data: structuredClone(file.data), body: state.includeBody ? file.body : "" };
+    : { data: cloneFrontmatter(file.data), body: state.includeBody ? file.body : "" };
   if (state.cache !== null && state.includeBody && file.signature !== "") state.remembered.set(path, file);
   const { contentHash } = file;
 

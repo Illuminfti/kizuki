@@ -1,15 +1,15 @@
-import { Tiktoken } from "js-tiktoken/lite";
-import ranks from "js-tiktoken/ranks/cl100k_base";
+import type { Tiktoken, TiktokenBPE } from "js-tiktoken/lite";
 
 /** This packet's encoding, not a promise about the downstream model's tokenizer. */
 export const PACKET_TOKENIZER_ID = "js-tiktoken@1.0.21/cl100k_base";
 
-const PAT_REGEX = new RegExp(ranks.pat_str, "ug");
 const PIECE_CACHE_MAX = 32_768;
 const SEGMENT_CACHE_MAX = 4_096;
 const EXACT_CACHE_MAX = 256;
 const EXACT_CACHE_MAX_CHARS = 16_384;
 
+let loadedRanks: TiktokenBPE | undefined;
+let patRegexCached: RegExp | undefined;
 let encoding: Tiktoken | undefined;
 let binRanks: Map<string, number> | undefined;
 
@@ -17,14 +17,35 @@ const pieceCountCache = new Map<string, number>();
 const segmentCountCache = new Map<string, number>();
 const exactCountCache = new Map<string, number>();
 
+function loadRanks(): TiktokenBPE {
+  if (loadedRanks === undefined) {
+    // Static require inside a function is bundled by `bun build --compile` while
+    // staying lazily evaluated until the first tokenization call.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require("js-tiktoken/ranks/cl100k_base") as { default?: TiktokenBPE } & TiktokenBPE;
+    loadedRanks = mod.default ?? mod;
+  }
+  return loadedRanks;
+}
+
+function patRegex(): RegExp {
+  patRegexCached ??= new RegExp(loadRanks().pat_str, "ug");
+  return patRegexCached;
+}
+
 function vocabulary(): Tiktoken {
   // Most hosts never need token decoding. Build Tiktoken only on prefix truncation.
-  encoding ??= new Tiktoken(ranks);
+  if (encoding === undefined) {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { Tiktoken: TiktokenCtor } = require("js-tiktoken/lite") as { Tiktoken: typeof Tiktoken };
+    encoding = new TiktokenCtor(loadRanks());
+  }
   return encoding;
 }
 
 function rankTable(): Map<string, number> {
   if (binRanks !== undefined) return binRanks;
+  const ranks = loadRanks();
   const table = new Map<string, number>();
   const lines = ranks.bpe_ranks.split("\n");
   for (let li = 0; li < lines.length; li += 1) {
@@ -108,10 +129,11 @@ function bpePieceEncode(piece: string, table: Map<string, number>): number[] {
 function countSegment(segment: string, table: Map<string, number>): number {
   const cached = segmentCountCache.get(segment);
   if (cached !== undefined) return cached;
-  PAT_REGEX.lastIndex = 0;
+  const regex = patRegex();
+  regex.lastIndex = 0;
   let total = 0;
   let match: RegExpExecArray | null;
-  while ((match = PAT_REGEX.exec(segment)) !== null) {
+  while ((match = regex.exec(segment)) !== null) {
     total += bpePieceCount(match[0], table);
   }
   if (segment.length <= 4_096) {
@@ -164,9 +186,10 @@ export function packetPrefix(value: string, budget: number): string {
   if (packetTokens(value) <= budget) return value;
   const table = rankTable();
   const tokens: number[] = [];
-  PAT_REGEX.lastIndex = 0;
+  const regex = patRegex();
+  regex.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = PAT_REGEX.exec(value)) !== null) {
+  while ((match = regex.exec(value)) !== null) {
     const pieceTokens = bpePieceEncode(match[0], table);
     for (let i = 0; i < pieceTokens.length; i += 1) {
       tokens.push(pieceTokens[i]!);

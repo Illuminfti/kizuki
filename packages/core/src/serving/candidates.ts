@@ -21,12 +21,14 @@ import type { SearchOptions } from "../search/query";
 import { compareText } from "../util/order";
 import { stringArray } from "../vault/pages";
 import type { CanonPage } from "../vault/pages";
+import { registerServingCacheTrimmer } from "./cache-registry";
 import {
   canonChunk,
   createPageReadAccess,
   eligible,
   excerptOf,
   loadCanon,
+  ownerDbStamp,
   pageDecision,
 } from "./canon";
 import { CanonAccessPhase } from "./canon-access";
@@ -218,6 +220,24 @@ function loadWorkingClaims(db: Database, wanted: string[] | undefined, reader: R
     if (out.length === CANDIDATE_LIMIT) break;
   }
   return out;
+}
+
+let ownerKeyedClaimsCache = new WeakMap<Database, { stamp: string; hasKeyed: boolean }>();
+registerServingCacheTrimmer(() => {
+  ownerKeyedClaimsCache = new WeakMap();
+});
+
+/** Owner-only fast check: false only when zero rows in `claims` have a non-null `claim_key`. */
+export function ownerHasKeyedClaims(ctx: ServeContext): boolean {
+  if (ctx.principal.kind !== "owner" || ctx.selection !== undefined) return true;
+  const stamp = ownerDbStamp(ctx.db);
+  if (stamp !== null) {
+    const cached = ownerKeyedClaimsCache.get(ctx.db);
+    if (cached !== undefined && cached.stamp === stamp) return cached.hasKeyed;
+  }
+  const hasKeyed = ctx.db.query("SELECT 1 FROM claims WHERE claim_key IS NOT NULL LIMIT 1").get() !== null;
+  if (stamp !== null) ownerKeyedClaimsCache.set(ctx.db, { stamp, hasKeyed });
+  return hasKeyed;
 }
 
 export function loadSubjectConflicts(db: Database, wanted: string[] | undefined, canRead: (claim: Claim) => boolean, scope?: ClaimReadScope) {
@@ -579,7 +599,7 @@ export async function collectPieces(
       });
     }
     const events = [...matched, ...recent];
-    const cited = eventsCitedByPages(
+    const cited = index === null ? new Set<string>() : eventsCitedByPages(
       pieces.flatMap(piece => piece.canon === undefined ? [] : index.byId.get(piece.canon.page_id) ?? []),
       events.map(chunk => chunk.event_id),
     );
@@ -594,7 +614,7 @@ export async function collectPieces(
     }
   }
 
-  if (request.include.includes("claims")) {
+  if (request.include.includes("claims") && ownerHasKeyedClaims(ctx)) {
     const wanted = request.subjects;
     const reader = claimReader(ctx.db, grant, { owner: ctx.principal.kind === "owner", purpose: ctx.sourcePurpose ?? "recall" }, ctx.selection);
     const live = loadWorkingClaims(ctx.db, wanted, reader, request.query);

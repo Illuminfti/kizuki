@@ -53,8 +53,9 @@ export function assessLivePageEvidence(
       // A correction diff can include an archived after image, whose retained
       // body belongs to the before basis. Normal serving admits only live after bases.
       const basis = receipt.basis.after ?? (historicalSnapshot ? receipt.basis.before : null);
-      if (basis === null || !worldBasisAllowed(context ?? {db,vaultPath:"",principal:OWNER,sourcePurpose:"derive"},basis,historicalSnapshot)) return {admitted:false,reason:"sources_unavailable"};
-      return {admitted:true,sourceIds,revision};
+      const effectiveCtx = context ?? { db, vaultPath: "", principal: OWNER, sourcePurpose: "derive" };
+      if (basis === null || !worldBasisAllowed(effectiveCtx, basis, historicalSnapshot, effectiveCtx.worldReadBudget)) return { admitted: false, reason: "sources_unavailable" };
+      return { admitted: true, sourceIds, revision };
     }
     for (const id of sourceIds) {
       const valid = liveExternalEvent === undefined

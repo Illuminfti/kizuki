@@ -143,8 +143,20 @@ function canonSurfaceReady(db: Database): boolean {
   });
 }
 
+const readyCanonSchemaVersion = new WeakMap<Database, number>();
+
+function currentSchemaVersion(db: Database): number {
+  return db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()?.schema_version ?? -1;
+}
+
 /** Cheap no-op once v4 exists. `applyCanonV4` stays the migration path. */
 export function initCanon(db: Database): void {
-  if (canonSurfaceReady(db)) return;
+  const sv = currentSchemaVersion(db);
+  if (sv >= 0 && readyCanonSchemaVersion.get(db) === sv) return;
+  if (canonSurfaceReady(db)) {
+    readyCanonSchemaVersion.set(db, sv);
+    return;
+  }
   applyCanonV4(db);
+  readyCanonSchemaVersion.set(db, currentSchemaVersion(db));
 }

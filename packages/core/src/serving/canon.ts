@@ -35,6 +35,7 @@ import type { PageTaint } from "../vault/schema";
 import { purgeReadEpoch } from "../derived-holds";
 import { sourcePolicyEpoch } from "../ledger/source-grants";
 import { claimsEpoch } from "./epoch";
+import { registerServingCacheTrimmer, runServingCacheTrimmers } from "./cache-registry";
 import { redactorOf } from "./redact";
 import { ServeError } from "./types";
 import type { CanonChunk, ServeContext } from "./types";
@@ -105,14 +106,57 @@ interface VaultMemo {
 const MEMO_VAULTS = 4;
 const MEMO_SCOPES = 8;
 const MAX_MEMO_PAGES = 16_384;
+const MAX_MEMO_ARCHIVED = 100_000;
 const MAX_MEMO_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_SINGLE_CACHED_BODY_BYTES = 131_072;
 const MEMO_IDLE_TTL_MS = 120_000;
 const MAX_OWNER_DECISION_CACHE = 512;
 const memos = new Map<string, VaultMemo>();
 let ownerDecisionByDb = new WeakMap<Database, Map<string, ReturnType<typeof pageSnapshotDecision>>>();
-const servingCacheTrimmers: (() => void)[] = [];
+interface OwnerCanonDbCache {
+  stamp: string;
+  purgePending: boolean;
+  activeHolds: Set<string>;
+  deniedByScope: Map<string, Set<string>>;
+}
+let ownerCanonDbCache = new WeakMap<Database, OwnerCanonDbCache>();
 let memoIdleTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Owner-only global content version stamp (ignores committed `agent_audit` writes).
+ * Never used for scoped agents so hidden mutations cannot invalidate agent caches.
+ */
+export function ownerDbStamp(db: Database, allowReadTransaction = false): string | null {
+  if (!allowReadTransaction && db.inTransaction) return null;
+  const ver = db.query<{ dv: number; sv: number; tc: number }, []>(
+    "SELECT (SELECT data_version FROM pragma_data_version) AS dv, (SELECT schema_version FROM pragma_schema_version) AS sv, total_changes() AS tc",
+  ).get();
+  if (ver === null) return null;
+  return `${ver.dv}:${ver.sv}:${ver.tc - auditRowChanges(db)}:${canonReadGeneration(db)}:${sourcePolicyEpoch(db)}:${purgeReadEpoch(db)}:${claimsEpoch(db)}`;
+}
+
+function loadOwnerCanonDbCache(db: Database, stamp: string): OwnerCanonDbCache {
+  const existing = ownerCanonDbCache.get(db);
+  if (existing !== undefined && existing.stamp === stamp) return existing;
+  const purgePending = purgeDiscoveryPending(db);
+  const activeHolds = new Set<string>();
+  if (tableExists(db, "canon_holds")) {
+    const rows = db.query<{ page_path: string }, []>(`
+      SELECT page_path FROM canon_holds
+      UNION SELECT page_path FROM canon_write_intents
+      UNION SELECT page_path FROM canon_projection_obligations
+    `).all();
+    for (const row of rows) activeHolds.add(row.page_path);
+  }
+  const created: OwnerCanonDbCache = {
+    stamp,
+    purgePending,
+    activeHolds,
+    deniedByScope: new Map(),
+  };
+  ownerCanonDbCache.set(db, created);
+  return created;
+}
 
 function ownerDecisionMap(db: Database): Map<string, ReturnType<typeof pageSnapshotDecision>> {
   let cache = ownerDecisionByDb.get(db);
@@ -123,9 +167,7 @@ function ownerDecisionMap(db: Database): Map<string, ReturnType<typeof pageSnaps
   return cache;
 }
 
-export function registerServingCacheTrimmer(trimmer: () => void): void {
-  servingCacheTrimmers.push(trimmer);
-}
+export { registerServingCacheTrimmer };
 
 function scheduleMemoIdleTrim(): void {
   if (memoIdleTimer !== null) clearTimeout(memoIdleTimer);
@@ -133,7 +175,8 @@ function scheduleMemoIdleTrim(): void {
     memoIdleTimer = null;
     memos.clear();
     ownerDecisionByDb = new WeakMap();
-    for (const trimmer of servingCacheTrimmers) trimmer();
+    ownerCanonDbCache = new WeakMap();
+    runServingCacheTrimmers();
   }, MEMO_IDLE_TTL_MS);
   memoIdleTimer.unref?.();
 }
@@ -145,23 +188,41 @@ export function trimServingCaches(): void {
   }
   memos.clear();
   ownerDecisionByDb = new WeakMap();
-  for (const trimmer of servingCacheTrimmers) trimmer();
+  ownerCanonDbCache = new WeakMap();
+  runServingCacheTrimmers();
 }
 
 function boundCanonPageCache(cache: CanonPageCache): void {
+  let liveCount = 0;
+  let archivedCount = 0;
   let totalBytes = 0;
   for (const [relPath, entry] of cache.files) {
+    if (entry.archived === true && entry.full === false) {
+      archivedCount += 1;
+      continue;
+    }
     const len = entry.body.length;
     if (len > MAX_SINGLE_CACHED_BODY_BYTES) {
       cache.files.delete(relPath);
       continue;
     }
+    liveCount += 1;
     totalBytes += len;
   }
-  if (cache.files.size > MAX_MEMO_PAGES || totalBytes > MAX_MEMO_BODY_BYTES) {
+  if (liveCount > MAX_MEMO_PAGES || totalBytes > MAX_MEMO_BODY_BYTES) {
     for (const [relPath, entry] of cache.files) {
-      if (cache.files.size <= MAX_MEMO_PAGES && totalBytes <= MAX_MEMO_BODY_BYTES) break;
+      if (liveCount <= MAX_MEMO_PAGES && totalBytes <= MAX_MEMO_BODY_BYTES) break;
+      if (entry.archived === true && entry.full === false) continue;
+      liveCount -= 1;
       totalBytes -= entry.body.length;
+      cache.files.delete(relPath);
+    }
+  }
+  if (archivedCount > MAX_MEMO_ARCHIVED) {
+    for (const [relPath, entry] of cache.files) {
+      if (archivedCount <= MAX_MEMO_ARCHIVED) break;
+      if (entry.archived !== true || entry.full !== false) continue;
+      archivedCount -= 1;
       cache.files.delete(relPath);
     }
   }
@@ -204,7 +265,27 @@ function deniedCanonPaths(ctx: ServeContext): Set<string> {
   // counters by adding returned rows or per-page authorization queries.
   const grant = ctx.principal.grant;
   const ceiling = requireCeiling(grant.ceiling);
-  const source = ctx.principal.kind === "owner" ? null : sourceServingSql(ctx.db, { owner: false, purpose: ctx.sourcePurpose ?? "recall", deny_classes: denyClassesOf(grant) }, ceiling);
+  const denyClasses = denyClassesOf(grant);
+  if (
+    ctx.principal.kind === "owner" &&
+    grant.ceiling === "private" &&
+    grant.types === null &&
+    grant.subjects === null &&
+    grant.since === null &&
+    grant.until === null &&
+    denyClasses.length === 0
+  ) {
+    // Unconstrained owner permits every standard sensitivity tier; only malformed/unlabeled latest receipts can deny.
+    const row = ctx.db.query<{ paths: string }, []>(`
+      SELECT json_group_array(page_path) AS paths FROM canon_receipts r
+      WHERE page_path <> ''
+        AND r.sensitivity NOT IN ('public', 'personal', 'private')
+        AND NOT EXISTS (SELECT 1 FROM canon_receipts newer WHERE newer.page_path=r.page_path
+          AND (newer.at, newer.receipt_id) > (r.at, r.receipt_id))
+    `).get()!;
+    return new Set(JSON.parse(row.paths) as string[]);
+  }
+  const source = ctx.principal.kind === "owner" ? null : sourceServingSql(ctx.db, { owner: false, purpose: ctx.sourcePurpose ?? "recall", deny_classes: denyClasses }, ceiling);
   const deniedSource = source === null ? "0" : `EXISTS (
     SELECT 1 FROM json_each(r.provenance) p WHERE NOT EXISTS (
       SELECT 1 FROM events WHERE events.event_id=CASE WHEN p.value LIKE 'event:%' THEN substr(p.value,7) ELSE p.value END
@@ -288,8 +369,15 @@ export function deniedPageAudit(index: CanonIndex, selector: { id: string } | { 
 }
 
 /** Resolves only the pages whose bytes, or the receipt history, changed since the last call. */
-function resolveAuthorities(db: Database, memo: AuthorityMemo, pages: readonly CanonPage[]): Map<string, AuthorityTier> {
-  const stamp = receiptStamp(db, pages);
+function resolveAuthorities(
+  db: Database,
+  memo: AuthorityMemo,
+  pages: readonly CanonPage[],
+  ownerStamp?: string | null,
+): Map<string, AuthorityTier> {
+  const stamp = ownerStamp !== undefined && ownerStamp !== null
+    ? `owner:${ownerStamp}`
+    : receiptStamp(db, pages);
   if (memo.authorityStamp !== stamp) {
     memo.authority = new Map();
     memo.authorityStamp = stamp;
@@ -319,24 +407,43 @@ function resolveAuthorities(db: Database, memo: AuthorityMemo, pages: readonly C
  * and reported by doctor.
  */
 export function loadCanon(ctx: ServeContext, options: { readonly include_archived?: boolean } = {}): CanonIndex {
+  const isOwnerFast = ctx.principal.kind === "owner" && ctx.selection === undefined;
+  const ownerStampBefore = isOwnerFast ? ownerDbStamp(ctx.db) : null;
+  const ownerDb = ownerStampBefore === null ? null : loadOwnerCanonDbCache(ctx.db, ownerStampBefore);
   const generation = canonReadGeneration(ctx.db);
-  assertCanonReadAdmission(ctx);
+  if (ownerDb !== null) {
+    if (ownerDb.purgePending) throw new ServeError("held", "canon unavailable during purge recovery");
+  } else {
+    assertCanonReadAdmission(ctx);
+  }
   const grant = ctx.principal.grant;
   const includeArchived = options.include_archived === true;
-  const reqKey = JSON.stringify([includeArchived, ctx.principal.kind, ctx.sourcePurpose ?? "recall", grant.ceiling, grant.types, grant.subjects, grant.since, grant.until, denyClassesOf(grant)]);
+  const denyClasses = denyClassesOf(grant);
+  const scopeKey = JSON.stringify([ctx.principal.kind, ctx.sourcePurpose ?? "recall", grant.ceiling, grant.types, grant.subjects, grant.since, grant.until, denyClasses]);
+  const reqKey = `${includeArchived ? "1" : "0"}:${scopeKey}`;
   const cachedIndex = ctx.requestCanon?.get(reqKey);
   if (cachedIndex !== undefined && cachedIndex.generation === generation) {
     return cachedIndex;
   }
   const memo = vaultMemo(ctx.vaultPath);
-  const denied = deniedCanonPaths(ctx);
+  let denied: Set<string>;
+  if (ownerDb !== null) {
+    const cachedDenied = ownerDb.deniedByScope.get(scopeKey);
+    if (cachedDenied !== undefined) {
+      denied = new Set(cachedDenied);
+    } else {
+      denied = deniedCanonPaths(ctx);
+      ownerDb.deniedByScope.set(scopeKey, new Set(denied));
+    }
+  } else {
+    denied = deniedCanonPaths(ctx);
+  }
   const report = listCanonPagesReport(ctx.vaultPath, memo.pages, denied, { include_archived: includeArchived });
   boundCanonPageCache(memo.pages);
   const { fatal, withheld } = splitServingSkips(report.skipped);
   if (fatal.length > 0) {
     throw new CanonUnreadableError(fatal);
   }
-  const scopeKey = JSON.stringify([ctx.principal.kind, ctx.sourcePurpose ?? "recall", grant.ceiling, grant.types, grant.subjects, grant.since, grant.until, denyClassesOf(grant)]);
   let authorityMemo = memo.authorities.get(scopeKey);
   if (authorityMemo === undefined) {
     if (memo.authorities.size >= MEMO_SCOPES) memo.authorities.delete(memo.authorities.keys().next().value!);
@@ -350,14 +457,32 @@ export function loadCanon(ctx: ServeContext, options: { readonly include_archive
     byPath.set(page.relPath, page);
   }
   const permitted = report.pages.filter(page => !denied.has(page.relPath) && authorize(grant, pageScope(ctx, page, grant)).allow);
-  const holds = tableExists(ctx.db, "canon_holds") ? ctx.db.query<{ page_path: string }, [string]>(`
-    SELECT page_path FROM (
-      SELECT page_path FROM canon_holds UNION SELECT page_path FROM canon_write_intents
-      UNION SELECT page_path FROM canon_projection_obligations
-    ) WHERE page_path IN (SELECT value FROM json_each(?))
-  `).all(JSON.stringify(permitted.map(page => page.relPath))) : [];
-  assertCanonReadAdmission(ctx);
-  if (canonReadGeneration(ctx.db) !== generation) throw new ServeError("held", "canon changed during request; retry");
+  let holdsSet: Set<string>;
+  if (ownerDb !== null) {
+    if (ownerDb.activeHolds.size === 0) {
+      holdsSet = new Set();
+    } else {
+      holdsSet = new Set();
+      for (const page of permitted) {
+        if (ownerDb.activeHolds.has(page.relPath)) holdsSet.add(page.relPath);
+      }
+    }
+  } else {
+    const holds = tableExists(ctx.db, "canon_holds") ? ctx.db.query<{ page_path: string }, [string]>(`
+      SELECT page_path FROM (
+        SELECT page_path FROM canon_holds UNION SELECT page_path FROM canon_write_intents
+        UNION SELECT page_path FROM canon_projection_obligations
+      ) WHERE page_path IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify(permitted.map(page => page.relPath))) : [];
+    holdsSet = new Set(holds.map(hold => hold.page_path));
+  }
+  const ownerStampAfter = isOwnerFast ? ownerDbStamp(ctx.db) : null;
+  if (ownerStampBefore !== null && ownerStampAfter === ownerStampBefore) {
+    // Same DB snapshot as entry: purgePending and canonReadGeneration are unchanged.
+  } else {
+    assertCanonReadAdmission(ctx);
+    if (canonReadGeneration(ctx.db) !== generation) throw new ServeError("held", "canon changed during request; retry");
+  }
   const index: CanonIndex = {
     sourceContext: ctx,
     generation,
@@ -365,8 +490,8 @@ export function loadCanon(ctx: ServeContext, options: { readonly include_archive
     byId,
     byPath,
     deniedPaths: denied,
-    holds: new Set(holds.map(hold => hold.page_path)),
-    authority: resolveAuthorities(ctx.db, authorityMemo, permitted),
+    holds: holdsSet,
+    authority: resolveAuthorities(ctx.db, authorityMemo, permitted, ownerStampAfter),
     withheld,
   };
   ctx.requestCanon?.set(reqKey, index);

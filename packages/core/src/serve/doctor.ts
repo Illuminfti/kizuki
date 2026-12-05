@@ -1,3 +1,4 @@
+import { OWNER } from "../agents";
 import { attentionDoctor } from "./doctor-attention";
 import { consolidationDoctor } from "./doctor-consolidation";
 import type { Database } from "bun:sqlite";
@@ -758,8 +759,15 @@ function assessWalkEvidenceForDoctor(
         db,
         fallbackPages.map((page) => page.relPath),
       );
+      const sharedVerified = new WeakMap();
       for (const page of fallbackPages) {
-        const evidence = assessLivePageEvidence(db, page, resolver);
+        const evidence = assessLivePageEvidence(db, page, resolver, {
+          db,
+          vaultPath: "",
+          principal: OWNER,
+          sourcePurpose: "derive",
+          worldReadBudget: { bytes: 0, verifiedClaims: sharedVerified },
+        });
         const derivable =
           evidence.admitted &&
           (policyEpoch === 0

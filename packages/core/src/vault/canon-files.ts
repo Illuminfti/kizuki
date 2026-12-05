@@ -357,7 +357,8 @@ class NativeCanonFiles implements CanonFiles {
         // Absence is enforced by the native no-replace operation, including
         // entries appearing after directory resolution. No overwrite fallback.
         try {
-          fsyncSync(source.parent); fsyncSync(parent);
+          fsyncSync(source.parent);
+          if (!sameIdentity(directoryStat(source.parent), directoryStat(parent))) fsyncSync(parent);
           const published = this.read(path); if (!published) fail("changed");
           const observed = this.#record(published);
           if (!sameIdentity(observed.stat, source.stat) || !observed.bytes.equals(source.bytes)) {
@@ -378,7 +379,8 @@ class NativeCanonFiles implements CanonFiles {
       // renameat publishes by entry name, not compare-and-swap. Cooperating
       // writer exclusion is supplied by the separate mutation scope.
       try {
-        fsyncSync(source.parent); fsyncSync(target.parent);
+        fsyncSync(source.parent);
+        if (!sameIdentity(directoryStat(source.parent), directoryStat(target.parent))) fsyncSync(target.parent);
         const published = this.read(target.path);
         if (!published) fail("changed");
         const observed = this.#record(published);
