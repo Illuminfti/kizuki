@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { registerConnection } from "../../src/ledger/connections";
+import { setSourceGrant, sourceServingSql } from "../../src/ledger/source-grants";
 import { indexDocument, indexEvent, removeSearchForPurge } from "../../src/search/indexer";
 import { search, searchAuditCandidates, searchResult } from "../../src/search/query";
+import { isCurrentVersion } from "../../src/search/versions";
 import { searchDb, storedEvent } from "./helpers";
 
 function insertRawSearchRow(
@@ -210,6 +213,95 @@ describe("fast zero-IDF-leak FTS5 ranking", () => {
       expect(removed).toEqual([`event:${second.event_id}`]);
       expect(search(db, "beta", { ceiling: "private" })).toEqual([]);
       expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM search_docs").get()?.n).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("owner sourcePolicyServingSql fast-path matches full policy semantics and invalidates isCurrentVersion on grant updates", () => {
+    const db = searchDb();
+    try {
+      const allowedKey = "01ARZ3NDEKTSV4RRFFQ69G5FA1";
+      const restrictedKey = "01ARZ3NDEKTSV4RRFFQ69G5FA2";
+      const partialKey = "01ARZ3NDEKTSV4RRFFQ69G5FA3";
+      const basePolicy = {
+        purposes: ["capture", "recall"],
+        allowed_fields: ["text", "subjects", "attachments", "metadata"],
+        retention: "persistent_owned_until_revoked",
+        egress: "local_only",
+        sensitivity_floor: "personal",
+      } as const;
+
+      registerConnection(db, "fixture", allowedKey);
+      registerConnection(db, "fixture", restrictedKey);
+      registerConnection(db, "fixture", partialKey);
+      setSourceGrant(db, {
+        source_key: allowedKey,
+        expected_revision: 0,
+        operation_id: "op-allow-1",
+        policy: basePolicy,
+      });
+      setSourceGrant(db, {
+        source_key: restrictedKey,
+        expected_revision: 0,
+        operation_id: "op-restrict-1",
+        policy: { ...basePolicy, sensitivity_floor: "private" },
+      });
+
+      const evAllowed = storedEvent(db, "rec-allow", { text: "alpha beacon" });
+      const evRestricted = storedEvent(db, "rec-restrict", { text: "alpha beacon" });
+      const evUnbound = storedEvent(db, "rec-unbound", { text: "alpha beacon" });
+      db.query("INSERT INTO source_event_bindings (event_id, source_key, grant_revision, policy_digest) VALUES (?, ?, 1, 'd')").run(evAllowed.event_id, allowedKey);
+      db.query("INSERT INTO source_event_bindings (event_id, source_key, grant_revision, policy_digest) VALUES (?, ?, 1, 'd')").run(evRestricted.event_id, restrictedKey);
+      indexEvent(db, evAllowed);
+      indexEvent(db, evRestricted);
+      indexEvent(db, evUnbound);
+
+      // Owner fast-path skips json_each when all active eligible grants allow all fields.
+      const ownerFast = sourceServingSql(db, { owner: true, purpose: "recall" }, 1);
+      expect(ownerFast).not.toBeNull();
+      expect(ownerFast!.sql).not.toContain("json_each");
+      expect(ownerFast!.bindings).toEqual([allowedKey]);
+
+      // Under ceiling=personal (1), evAllowed + evUnbound are admitted; evRestricted (floor=private) is excluded.
+      const personalHits = searchAuditCandidates(db, "beacon", {
+        scope: "ledger",
+        ceiling: "personal",
+        source: { owner: true, purpose: "recall" },
+      }).candidates.map((c) => c.doc_id);
+      expect(personalHits).toContain(`event:${evAllowed.event_id}`);
+      expect(personalHits).toContain(`event:${evUnbound.event_id}`);
+      expect(personalHits).not.toContain(`event:${evRestricted.event_id}`);
+
+      // Scoped callers never use the owner fast-path (preserves noninterference SQL footprint).
+      const scopedSql = sourceServingSql(db, { owner: false, purpose: "recall" }, 1);
+      expect(scopedSql!.sql).toContain("json_each");
+
+      // isCurrentVersion caches owner predicates but invalidates when a grant is updated.
+      const v1 = storedEvent(db, "rec-ver", { text: "version one", sensitivity_hint: "personal" });
+      const v2 = storedEvent(db, "rec-ver", { text: "version two", sensitivity_hint: "personal" });
+      db.query("INSERT INTO source_event_bindings (event_id, source_key, grant_revision, policy_digest) VALUES (?, ?, 1, 'd')").run(v1.event_id, restrictedKey);
+      db.query("INSERT INTO source_event_bindings (event_id, source_key, grant_revision, policy_digest) VALUES (?, ?, 1, 'd')").run(v2.event_id, restrictedKey);
+      // With ceiling=personal, v2 is above ceiling (restrictedKey floor=private), so v1 is current.
+      expect(isCurrentVersion(db, v1.event_id, { ceiling: 1, source: { owner: true, purpose: "recall" } })).toBe(true);
+      // Lower restrictedKey floor to personal -> v2 becomes visible and supersedes v1!
+      setSourceGrant(db, {
+        source_key: restrictedKey,
+        expected_revision: 1,
+        operation_id: "op-restrict-2",
+        policy: { ...basePolicy, sensitivity_floor: "personal" },
+      });
+      expect(isCurrentVersion(db, v1.event_id, { ceiling: 1, source: { owner: true, purpose: "recall" } })).toBe(false);
+
+      // Partial allowed_fields grant falls back cleanly to per-field SQL.
+      setSourceGrant(db, {
+        source_key: partialKey,
+        expected_revision: 0,
+        operation_id: "op-partial-1",
+        policy: { ...basePolicy, allowed_fields: ["text"] },
+      });
+      const fallbackSql = sourceServingSql(db, { owner: true, purpose: "recall" }, 1);
+      expect(fallbackSql!.sql).toContain("json_each");
     } finally {
       db.close();
     }

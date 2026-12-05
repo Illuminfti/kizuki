@@ -30,6 +30,7 @@ import { sha256Hex } from "../util/hash";
 import { isUlid, ulid } from "../util/ulid";
 import { isRfc3339 } from "../util/time";
 import { isPlainObject } from "../util/validate";
+import { placeholders } from "../util/sql";
 import { isOwnerMappedConnector } from "../sensitivity/policy";
 import { SensitivityError } from "../sensitivity/errors";
 import { getConnectorSensitivity, setGrantSensitivityDefault } from "../sensitivity/store";
@@ -1070,6 +1071,67 @@ function sourcePolicyServingSql(
   const purpose = scope.purpose ?? "recall";
   if (!(SOURCE_PURPOSES as readonly string[]).includes(purpose)) {
     return { sql: "0", bindings: [] };
+  }
+  // Owner fast-path: inspect the small source_grants table once per query and
+  // avoid 6 correlated json_each() scans per candidate row when every active
+  // eligible grant permits all four event fields. Scoped readers never enter
+  // this branch so hidden grants cannot alter their statement/row footprint.
+  if (scope.owner) {
+    const grantRows = db
+      .query<{ source_key: string; status: string; policy: string }, []>(
+        "SELECT source_key, status, policy FROM source_grants LIMIT 257",
+      )
+      .all();
+    if (grantRows.length <= 256) {
+      const fullyAllowedKeys: string[] = [];
+      let fallbackToFullSql = false;
+      for (const row of grantRows) {
+        if (row.status !== "active") continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(row.policy);
+        } catch {
+          fallbackToFullSql = true;
+          break;
+        }
+        if (!isPlainObject(parsed)) {
+          fallbackToFullSql = true;
+          break;
+        }
+        const purposes = parsed["purposes"];
+        if (!Array.isArray(purposes) || !purposes.includes(purpose)) continue;
+        const floorLabel = parsed["sensitivity_floor"];
+        const floorOrder =
+          floorLabel === "public"
+            ? SENSITIVITY_ORDER.public
+            : floorLabel === "personal"
+              ? SENSITIVITY_ORDER.personal
+              : SENSITIVITY_ORDER.private;
+        if (ceiling !== null && floorOrder > ceiling) continue;
+        const allowedFields = parsed["allowed_fields"];
+        if (
+          Array.isArray(allowedFields) &&
+          SOURCE_FIELDS.every((field) => allowedFields.includes(field))
+        ) {
+          fullyAllowedKeys.push(row.source_key);
+        } else {
+          fallbackToFullSql = true;
+          break;
+        }
+      }
+      if (!fallbackToFullSql) {
+        if (fullyAllowedKeys.length === 0) {
+          return {
+            sql: "NOT EXISTS (SELECT 1 FROM source_event_bindings AS b WHERE b.event_id = events.event_id)",
+            bindings: [],
+          };
+        }
+        return {
+          sql: `NOT EXISTS (SELECT 1 FROM source_event_bindings AS b WHERE b.event_id = events.event_id AND b.source_key NOT IN (${placeholders(fullyAllowedKeys.length)}))`,
+          bindings: fullyAllowedKeys,
+        };
+      }
+    }
   }
   const floor =
     ceiling === null

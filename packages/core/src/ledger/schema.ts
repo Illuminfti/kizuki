@@ -4,7 +4,6 @@ type SqlValue = string | number | boolean | bigint | null;
 
 interface SchemaCache {
   schemaVersion: number;
-  tables: Map<string, boolean>;
   columns: Map<string, string[]>;
 }
 
@@ -27,33 +26,25 @@ function schemaCacheState(db: Database): { sv: number; cached: SchemaCache | und
 
 function storeSchemaCache(db: Database, sv: number, inTx: boolean): SchemaCache | null {
   if (inTx) return null;
-  const fresh: SchemaCache = { schemaVersion: sv, tables: new Map(), columns: new Map() };
+  const fresh: SchemaCache = { schemaVersion: sv, columns: new Map() };
   schemaCaches.set(db, fresh);
   return fresh;
 }
 
 /**
- * Cached: one SQL string, used on the hot path. Memoized per connection
- * against committed `PRAGMA schema_version` so cross-connection DDL and rolled-
- * back uncommitted DDL are always observed accurately without repeating
- * `pragma_table_list` on every hot-path call.
+ * Cached prepared lookup: one SQL string, used on the hot path. Runs directly
+ * against SQLite's in-memory schema table (no connection-level `schema_version`
+ * cache) so an overlapping hidden DDL change can never cause an observable
+ * cache-miss query-count delta for a scoped reader.
  */
 export function tableExists(db: Database, name: string): boolean {
-  const state = schemaCacheState(db);
-  if (state !== null && state.cached !== undefined) {
-    const hit = state.cached.tables.get(name);
-    if (hit !== undefined) return hit;
-  }
-  const exists = db
-    .query<{ name: string }, [string]>(
-      "SELECT name FROM pragma_table_list(?1) WHERE schema = 'main' AND name = ?1 AND type <> 'view' AND name <> 'sqlite_schema'",
-    )
-    .get(name) !== null;
-  if (state !== null) {
-    const target = state.cached ?? storeSchemaCache(db, state.sv, state.inTx);
-    if (target !== null) target.tables.set(name, exists);
-  }
-  return exists;
+  return (
+    db
+      .query<{ name: string }, [string]>(
+        "SELECT name FROM pragma_table_list(?1) WHERE schema = 'main' AND name = ?1 AND type <> 'view' AND name <> 'sqlite_schema'",
+      )
+      .get(name) !== null
+  );
 }
 
 /** Prepare, read one row, finalize. Migrate/assert SQL must not fill Bun's query cache. */

@@ -1,12 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  isPlainObject,
-  loadConfiguredModelRef,
-  loadConfiguredRetrieval,
-  loadServeConfig,
-  type ServeConfig,
-} from "@kizuki/core";
+import { loadConfiguredRetrieval } from "../../core/src/retrieval/config";
+import { loadConfiguredModelRef, loadServeConfig } from "../../core/src/serve/config";
+import type { ServeConfig } from "../../core/src/serve/types";
+import { isPlainObject } from "../../core/src/util/validate";
 
 export const VAULT_CONFIG_PATH = ".kizuki/serve.toml";
 

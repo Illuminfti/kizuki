@@ -1,4 +1,4 @@
-import { normalizeSourceModelEndpoint, normalizeSourceModelName } from "@kizuki/core";
+import { normalizeSourceModelEndpoint, normalizeSourceModelName } from "../../core/src/ledger/source-grants";
 import { parseSystemOneJevConfig } from "@kizuki/llm";
 import { loadSystemOneBinding } from "./vault-config";
 
