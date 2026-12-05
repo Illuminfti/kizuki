@@ -89,6 +89,8 @@ export interface ServeCall {
   ctx: ServeContext;
   /** The audit row's instant, so a rendered brief and its row agree. */
   at: string;
+  /** Pre-read claims epoch from the gate's entry snapshot when already fetched. */
+  claimsEpoch?: number;
 }
 
 /**
@@ -171,6 +173,34 @@ function boundedValue(value: unknown, depth: number, budget: Budget): unknown {
 function boundedArguments(
   args: Record<string, unknown>,
 ): Record<string, unknown> {
+  // Fast path for flat plain-object arguments (typical read tool calls):
+  // zero recursive allocations, preserves descriptor safety (never invokes getters).
+  if (isPlainObject(args)) {
+    const keys = Object.keys(args);
+    if (keys.length <= AUDIT_KEY_CAP) {
+      let fast = true;
+      const shaped = Object.create(null) as Record<string, unknown>;
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i]!;
+        if (key === TRUNCATION_KEY) {
+          fast = false;
+          break;
+        }
+        const property = Object.getOwnPropertyDescriptor(args, key);
+        if (property === undefined || !Object.hasOwn(property, "value")) {
+          fast = false;
+          break;
+        }
+        const v = property.value;
+        if (v !== null && typeof v === "object") {
+          fast = false;
+          break;
+        }
+        shaped[key] = v;
+      }
+      if (fast) return shaped;
+    }
+  }
   const budget: Budget = { leaves: AUDIT_LEAF_CAP, dropped: 0 };
   const shaped = boundedValue(args, 0, budget) as Record<string, unknown>;
   if (budget.dropped === 0) return shaped;
@@ -279,6 +309,34 @@ interface GateEpochs {
   purgeEpoch: number;
   canonGeneration: number | null;
   claimsEpoch: number | null;
+  /** Owner-only SQLite change token captured atomically with `before` epochs. */
+  changeToken?: { dv: number; sv: number; tc: number };
+}
+
+interface GateStatements {
+  queryOnly: ReturnType<Database["query"]>;
+  changeToken: ReturnType<Database["query"]>;
+  epochsFull?: ReturnType<Database["query"]>;
+  epochsFullToken?: ReturnType<Database["query"]>;
+  epochsCanon?: ReturnType<Database["query"]>;
+  epochsCanonToken?: ReturnType<Database["query"]>;
+  epochsBase?: ReturnType<Database["query"]>;
+  epochsBaseToken?: ReturnType<Database["query"]>;
+}
+
+const gateStatementsByDb = new WeakMap<Database, GateStatements>();
+
+function gateStatements(db: Database): GateStatements {
+  let cached = gateStatementsByDb.get(db);
+  if (cached !== undefined) return cached;
+  cached = {
+    queryOnly: db.query<{ query_only: number }, []>("PRAGMA query_only"),
+    changeToken: db.query<{ dv: number; sv: number; tc: number }, []>(
+      "SELECT (SELECT data_version FROM pragma_data_version) AS dv, (SELECT schema_version FROM pragma_schema_version) AS sv, total_changes() AS tc",
+    ),
+  };
+  gateStatementsByDb.set(db, cached);
+  return cached;
 }
 
 function isReadOnlyTool(tool: Tool): boolean {
@@ -298,31 +356,60 @@ function canDeferOwnerReadAudit(
   // across a separate private writer with mid-call custody checks.
   if (hasBoundServingAudit(ctx.db)) return false;
   // Query-only handles without a bound audit writer must fail before `run()`.
-  if (ctx.db.query<{ query_only: number }, []>("PRAGMA query_only").get()?.query_only !== 0) {
+  const qo = gateStatements(ctx.db).queryOnly.get() as { query_only: number } | null;
+  if (qo?.query_only !== 0) {
     return false;
   }
   return true;
 }
 
+function ownerDbUnchanged(
+  db: Database,
+  before: GateEpochs,
+): boolean {
+  const prior = before.changeToken;
+  if (prior === undefined) return false;
+  const now = gateStatements(db).changeToken.get() as { dv: number; sv: number; tc: number } | null;
+  return now !== null && now.dv === prior.dv && now.sv === prior.sv && now.tc === prior.tc;
+}
+
 function readGateEpochs(
   db: Database,
-  options: { includeClaims: boolean; includeCanon: boolean },
+  options: { includeClaims: boolean; includeCanon: boolean; captureToken?: boolean },
 ): GateEpochs {
+  const stmts = gateStatements(db);
+  const withToken = options.captureToken === true;
   try {
     if (options.includeClaims && options.includeCanon) {
-      const row = db
-        .query<
-          { source_epoch: number; purge_epoch: number; canon_generation: number | null; claims_delta: number },
-          []
-        >(
-          `SELECT
-             (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
-             (SELECT count(*) FROM purge_batches) AS purge_epoch,
-             (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation,
-             (SELECT count(*) FROM claims WHERE authority = 'owner_correction')
-               + (SELECT count(*) FROM claim_supersessions) AS claims_delta`,
-        )
-        .get();
+      const stmt = withToken
+        ? (stmts.epochsFullToken ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch,
+               (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation,
+               (SELECT count(*) FROM claims WHERE authority = 'owner_correction')
+                 + (SELECT count(*) FROM claim_supersessions) AS claims_delta,
+               (SELECT data_version FROM pragma_data_version) AS dv,
+               (SELECT schema_version FROM pragma_schema_version) AS sv,
+               total_changes() AS tc`,
+          ))
+        : (stmts.epochsFull ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch,
+               (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation,
+               (SELECT count(*) FROM claims WHERE authority = 'owner_correction')
+                 + (SELECT count(*) FROM claim_supersessions) AS claims_delta`,
+          ));
+      const row = stmt.get() as {
+        source_epoch: number;
+        purge_epoch: number;
+        canon_generation: number | null;
+        claims_delta: number;
+        dv?: number;
+        sv?: number;
+        tc?: number;
+      } | null;
       if (row !== null) {
         const canonGeneration =
           row.canon_generation !== null && Number.isSafeInteger(row.canon_generation) && row.canon_generation >= 0
@@ -333,17 +420,34 @@ function readGateEpochs(
           purgeEpoch: row.purge_epoch,
           canonGeneration,
           claimsEpoch: row.source_epoch + row.claims_delta,
+          ...(withToken && row.dv !== undefined ? { changeToken: { dv: row.dv, sv: row.sv!, tc: row.tc! } } : {}),
         };
       }
     } else if (!options.includeClaims && options.includeCanon) {
-      const row = db
-        .query<{ source_epoch: number; purge_epoch: number; canon_generation: number | null }, []>(
-          `SELECT
-             (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
-             (SELECT count(*) FROM purge_batches) AS purge_epoch,
-             (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation`,
-        )
-        .get();
+      const stmt = withToken
+        ? (stmts.epochsCanonToken ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch,
+               (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation,
+               (SELECT data_version FROM pragma_data_version) AS dv,
+               (SELECT schema_version FROM pragma_schema_version) AS sv,
+               total_changes() AS tc`,
+          ))
+        : (stmts.epochsCanon ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch,
+               (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation`,
+          ));
+      const row = stmt.get() as {
+        source_epoch: number;
+        purge_epoch: number;
+        canon_generation: number | null;
+        dv?: number;
+        sv?: number;
+        tc?: number;
+      } | null;
       if (row !== null) {
         const canonGeneration =
           row.canon_generation !== null && Number.isSafeInteger(row.canon_generation) && row.canon_generation >= 0
@@ -354,22 +458,38 @@ function readGateEpochs(
           purgeEpoch: row.purge_epoch,
           canonGeneration,
           claimsEpoch: null,
+          ...(withToken && row.dv !== undefined ? { changeToken: { dv: row.dv, sv: row.sv!, tc: row.tc! } } : {}),
         };
       }
     } else if (!options.includeClaims && !options.includeCanon) {
-      const row = db
-        .query<{ source_epoch: number; purge_epoch: number }, []>(
-          `SELECT
-             (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
-             (SELECT count(*) FROM purge_batches) AS purge_epoch`,
-        )
-        .get();
+      const stmt = withToken
+        ? (stmts.epochsBaseToken ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch,
+               (SELECT data_version FROM pragma_data_version) AS dv,
+               (SELECT schema_version FROM pragma_schema_version) AS sv,
+               total_changes() AS tc`,
+          ))
+        : (stmts.epochsBase ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch`,
+          ));
+      const row = stmt.get() as {
+        source_epoch: number;
+        purge_epoch: number;
+        dv?: number;
+        sv?: number;
+        tc?: number;
+      } | null;
       if (row !== null) {
         return {
           sourceEpoch: row.source_epoch,
           purgeEpoch: row.purge_epoch,
           canonGeneration: null,
           claimsEpoch: null,
+          ...(withToken && row.dv !== undefined ? { changeToken: { dv: row.dv, sv: row.sv!, tc: row.tc! } } : {}),
         };
       }
     }
@@ -649,24 +769,33 @@ function gated<T, C extends ResponseContract, V = T | null, Q extends readonly u
         failed(live, tool, args, at, audit_id, error);
       }
     }
-    const epochOpts = { includeClaims: tool === "query_entities", includeCanon: isReadOnlyTool(tool) };
+    const ownerReadToken = live.principal.kind === "owner" && isReadOnlyTool(tool);
+    const epochOpts = {
+      includeClaims: tool === "query_entities",
+      includeCanon: isReadOnlyTool(tool),
+      captureToken: ownerReadToken,
+    };
     const before = readGateEpochs(live.db, epochOpts);
     let served: Served<T>;
     let postSourceEpoch: number;
     try {
-      served = run({ ctx: live, at });
-      const after = readGateEpochs(live.db, epochOpts);
-      if (after.purgeEpoch !== before.purgeEpoch) throw new ServeError("held", "canon unavailable during purge recovery");
-      if (before.canonGeneration !== null && after.canonGeneration !== before.canonGeneration) throw new ServeError("held", "canon changed during request; retry");
-      if (after.sourceEpoch !== before.sourceEpoch) throw new ServeError("error", "source authorization changed during serving");
-      if (before.claimsEpoch !== null) {
-        if (after.claimsEpoch !== before.claimsEpoch) throw new ServeError("error", "memory changed during request; retry");
-        const current = liveContext(ctx);
-        if (current === null) throw new ServeError("unknown_agent", "unknown agent");
-        if (live.principal.kind === "agent" && current.principal.kind === "agent" &&
-            live.principal.grant_epoch !== current.principal.grant_epoch) throw new ServeError("error", "authority changed during request; retry");
+      served = run({ ctx: live, at, ...(before.claimsEpoch === null ? {} : { claimsEpoch: before.claimsEpoch }) });
+      if (ownerReadToken && ownerDbUnchanged(live.db, before)) {
+        postSourceEpoch = before.sourceEpoch;
+      } else {
+        const after = readGateEpochs(live.db, { includeClaims: epochOpts.includeClaims, includeCanon: epochOpts.includeCanon });
+        if (after.purgeEpoch !== before.purgeEpoch) throw new ServeError("held", "canon unavailable during purge recovery");
+        if (before.canonGeneration !== null && after.canonGeneration !== before.canonGeneration) throw new ServeError("held", "canon changed during request; retry");
+        if (after.sourceEpoch !== before.sourceEpoch) throw new ServeError("error", "source authorization changed during serving");
+        if (before.claimsEpoch !== null) {
+          if (after.claimsEpoch !== before.claimsEpoch) throw new ServeError("error", "memory changed during request; retry");
+          const current = liveContext(ctx);
+          if (current === null) throw new ServeError("unknown_agent", "unknown agent");
+          if (live.principal.kind === "agent" && current.principal.kind === "agent" &&
+              live.principal.grant_epoch !== current.principal.grant_epoch) throw new ServeError("error", "authority changed during request; retry");
+        }
+        postSourceEpoch = after.sourceEpoch;
       }
-      postSourceEpoch = after.sourceEpoch;
     } catch (error) {
       failed(live, tool, args, at, audit_id, error);
     }
@@ -718,31 +847,37 @@ async function gatedAsync<T, C extends ResponseContract, V = T | null, Q extends
       failed(live, tool, args, at, audit_id, error);
     }
   }
+  const ownerReadToken = live.principal.kind === "owner" && isReadOnlyTool(tool);
   const epochOpts = {
     includeClaims: tool === "search" || tool === "context_packet",
     includeCanon: isReadOnlyTool(tool),
+    captureToken: ownerReadToken,
   };
   const before = readGateEpochs(live.db, epochOpts);
   let served: Served<T>;
   let postSourceEpoch: number;
   try {
-    served = await run({ ctx: live, at });
-    const after = readGateEpochs(live.db, epochOpts);
-    if (after.purgeEpoch !== before.purgeEpoch) throw new ServeError("held", "canon unavailable during purge recovery");
-    if (before.canonGeneration !== null && after.canonGeneration !== before.canonGeneration) throw new ServeError("held", "canon changed during request; retry");
-    if (before.sourceEpoch !== after.sourceEpoch) throw new ServeError("error", "source authorization changed during request; retry");
-    // Async reads may overlap grant changes. Refuse the entire result rather
-    // than returning a packet assembled under withdrawn authority.
-    if (before.claimsEpoch !== null && after.claimsEpoch !== before.claimsEpoch) {
-      throw new ServeError("error", "memory changed during request; retry");
+    served = await run({ ctx: live, at, ...(before.claimsEpoch === null ? {} : { claimsEpoch: before.claimsEpoch }) });
+    if (ownerReadToken && ownerDbUnchanged(live.db, before)) {
+      postSourceEpoch = before.sourceEpoch;
+    } else {
+      const after = readGateEpochs(live.db, { includeClaims: epochOpts.includeClaims, includeCanon: epochOpts.includeCanon });
+      if (after.purgeEpoch !== before.purgeEpoch) throw new ServeError("held", "canon unavailable during purge recovery");
+      if (before.canonGeneration !== null && after.canonGeneration !== before.canonGeneration) throw new ServeError("held", "canon changed during request; retry");
+      if (before.sourceEpoch !== after.sourceEpoch) throw new ServeError("error", "source authorization changed during request; retry");
+      // Async reads may overlap grant changes. Refuse the entire result rather
+      // than returning a packet assembled under withdrawn authority.
+      if (before.claimsEpoch !== null && after.claimsEpoch !== before.claimsEpoch) {
+        throw new ServeError("error", "memory changed during request; retry");
+      }
+      const current = liveContext(ctx);
+      if (current === null) throw new ServeError("unknown_agent", "unknown agent");
+      if (live.principal.kind === "agent" && current.principal.kind === "agent" &&
+          live.principal.grant_epoch !== current.principal.grant_epoch) {
+        throw new ServeError("error", "authority changed during request; retry");
+      }
+      postSourceEpoch = after.sourceEpoch;
     }
-    const current = liveContext(ctx);
-    if (current === null) throw new ServeError("unknown_agent", "unknown agent");
-    if (live.principal.kind === "agent" && current.principal.kind === "agent" &&
-        live.principal.grant_epoch !== current.principal.grant_epoch) {
-      throw new ServeError("error", "authority changed during request; retry");
-    }
-    postSourceEpoch = after.sourceEpoch;
   } catch (error) {
     failed(live, tool, args, at, audit_id, error);
   }

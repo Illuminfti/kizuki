@@ -22,6 +22,7 @@ import { CanonAuthorityResolver } from "./authority";
 import { citedSources, recitedSources } from "./citations";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { Database } from "bun:sqlite";
 import type { Sensitivity } from "../agents/types";
 import { SENSITIVITY_ORDER } from "../agents/types";
 import { getClaim } from "../claims/store";
@@ -73,6 +74,41 @@ export interface ApplyCanonWriteOptions {
 const RESERVED_KEYS = ["id", "status", "sensitivity", "sources", "taint"] as const;
 const MAX_CLAIMS_PER_WRITE = 64;
 const MAX_PAGE_CLAIMS = 256;
+
+interface ApplyStatements {
+  isWorldTyped: ReturnType<Database["query"]>;
+  eventExists: ReturnType<Database["query"]>;
+  changeToken: ReturnType<Database["query"]>;
+  reservationCount?: ReturnType<Database["query"]>;
+  deniedBinding?: ReturnType<Database["query"]>;
+}
+
+const applyStatementsByDb = new WeakMap<Database, ApplyStatements>();
+
+function applyStatements(db: Database): ApplyStatements {
+  let cached = applyStatementsByDb.get(db);
+  if (cached !== undefined) return cached;
+  cached = {
+    isWorldTyped: db.query<{ is_world_typed: number }, [string]>("SELECT is_world_typed FROM claims WHERE claim_id = ?"),
+    eventExists: db.query<{ hit: number }, [string]>("SELECT 1 AS hit FROM events WHERE event_id = ?"),
+    changeToken: db.query<{ dv: number; sv: number; tc: number }, []>(
+      "SELECT (SELECT data_version FROM pragma_data_version) AS dv, (SELECT schema_version FROM pragma_schema_version) AS sv, total_changes() AS tc",
+    ),
+  };
+  applyStatementsByDb.set(db, cached);
+  return cached;
+}
+
+function readApplyChangeToken(db: Database): { dv: number; sv: number; tc: number } | null {
+  return applyStatements(db).changeToken.get() as { dv: number; sv: number; tc: number } | null;
+}
+
+function readReservationCount(db: Database): number | null {
+  if (!tableExists(db, "canon_write_reservations")) return null;
+  const stmts = applyStatements(db);
+  const stmt = (stmts.reservationCount ??= db.query<{ n: number }, []>("SELECT count(*) AS n FROM canon_write_reservations"));
+  return (stmt.get() as { n: number } | null)?.n ?? null;
+}
 
 interface Prepared {
   page: VaultPage;
@@ -227,6 +263,15 @@ function assertProvenance(io: CanonIo, provenance: readonly string[]): void {
   requireSourceEvents(io.db, provenance, { owner: true, purpose: "derive" });
   if (provenance.length === 0 || !tableExists(io.db, "events")) {
     throw new CanonWriteError("provenance_unresolved", "a canon write needs provenance that resolves");
+  }
+  if (provenance.length === 1) {
+    if (applyStatements(io.db).eventExists.get(provenance[0]!) === null) {
+      throw new CanonWriteError(
+        "provenance_unresolved",
+        "provenance: one or more event_ids do not resolve in the ledger",
+      );
+    }
+    return;
   }
   const placeholders = provenance.map(() => "?").join(", ");
   const row = io.db
@@ -450,8 +495,8 @@ export function applyCanonWriteOwned(
   const supplied: Claim[] = Array.isArray(claim) ? [...(claim as readonly Claim[])] : [claim as Claim];
   const target = targetOf(decision);
   if (canonPageRecoveryPending(io.db, target.rel_path)) recoveryFailure("projection_pending");
-  const typedStmt = io.db.query<{is_world_typed:number},[string]>("SELECT is_world_typed FROM claims WHERE claim_id=?");
-  const typedFlags = supplied.map(item => typedStmt.get(item.claim_id)?.is_world_typed === 1);
+  const typedStmt = applyStatements(io.db).isWorldTyped;
+  const typedFlags = supplied.map(item => (typedStmt.get(item.claim_id) as { is_world_typed: number } | null)?.is_world_typed === 1);
   const typed = typedFlags.some(Boolean);
   if (typed && !typedFlags.every(Boolean)) throw new CanonWriteError("batch_mismatch", "typed and legacy claims require separate writes");
   assertBatch(supplied, typed);
@@ -509,9 +554,12 @@ export function applyCanonWriteOwned(
   if (invalid.length > 0) {
     throw new CanonWriteError("frontmatter_invalid", invalid[0] ?? "invalid page");
   }
-  requireSourceEvents(io.db, Array.isArray(prepared.page.data["sources"]) ? prepared.page.data["sources"].filter((id): id is string => typeof id === "string") : [], { owner: true, purpose: "derive" });
+  if (existing !== null || typed) {
+    requireSourceEvents(io.db, Array.isArray(prepared.page.data["sources"]) ? prepared.page.data["sources"].filter((id): id is string => typeof id === "string") : [], { owner: true, purpose: "derive" });
+  }
   prepared.sensitivity = sourceSensitivity(io.db, provenance, prepared.sensitivity);
   prepared.page.data["sensitivity"] = prepared.sensitivity;
+  const preAdmitToken = readApplyChangeToken(io.db);
   // Reserve positive inventory growth for every forward mutation, including
   // edits and archive transitions. Only creation/reactivation needs a live slot.
   const serializedAfter = Buffer.from(serializePage(prepared.page));
@@ -525,23 +573,53 @@ export function applyCanonWriteOwned(
       : [{ store: io.retrieval_store, op: "upsert", doc: `page:${pageId}` }];
 
   const expectedAfter = hashBytes(serializedAfter);
+  let afterFirstAdmit: { dv: number; sv: number; tc: number; resCount: number | null } | null = null;
   const admit = (): void => {
-    assertPositiveAuthorityMutationAllowed(io.db);
-    persistedClaims(io, persisted, typed);
-    if (worldBasis !== null) {
-      const current = latestWorldReceiptRecord(io.db, target.rel_path);
-      if ((current?.receipt_id ?? null) !== worldPriorId ||
-        (current === null || isErasedReceipt(current)
-          ? existing !== null || worldBasis.before !== null
-          : !isWorldCanonReceipt(current) || current.after_hash !== (existing?.hash ?? ABSENT_PAGE_HASH) || canonicalJson(current.basis.after) !== canonicalJson(worldBasis.before))) {
-        throw new CanonWriteError("decision_stale", "typed canon predecessor changed before byte admission");
+    const nowToken = readApplyChangeToken(io.db);
+    // `commitCanonWrite` invokes `admit()` immediately before and after `charge()`
+    // inside one IMMEDIATE transaction. If zero external commits/DDL occurred and the
+    // only row changes came from inserting `canon_write_reservations`, every claim,
+    // event, grant, receipt, and authority invariant from the first pass still holds.
+    if (
+      afterFirstAdmit !== null &&
+      nowToken !== null &&
+      nowToken.dv === afterFirstAdmit.dv &&
+      nowToken.sv === afterFirstAdmit.sv
+    ) {
+      const tcDelta = nowToken.tc - afterFirstAdmit.tc;
+      if (tcDelta === 0) return;
+      if (tcDelta > 0 && afterFirstAdmit.resCount !== null) {
+        const resCountNow = readReservationCount(io.db);
+        if (resCountNow !== null && resCountNow - afterFirstAdmit.resCount === tcDelta) {
+          return;
+        }
       }
-      assertRetainedWorldBasis(io.db,worldBasis.before);assertWorldBasis(io.db,worldBasis.after);
     }
-    assertProvenance(io, provenance);
-    requireSourceEvents(io.db, existingSources(prepared.page), { owner: true, purpose: "derive" });
-    if (sourceSensitivity(io.db, provenance, prepared.sensitivity) !== prepared.page.data["sensitivity"]) {
-      throw new CanonWriteError("decision_stale", "source sensitivity changed before byte admission");
+    assertPositiveAuthorityMutationAllowed(io.db);
+    const sameAsPre =
+      afterFirstAdmit === null &&
+      preAdmitToken !== null &&
+      nowToken !== null &&
+      nowToken.dv === preAdmitToken.dv &&
+      nowToken.sv === preAdmitToken.sv &&
+      nowToken.tc === preAdmitToken.tc;
+    if (!sameAsPre) {
+      persistedClaims(io, persisted, typed);
+      if (worldBasis !== null) {
+        const current = latestWorldReceiptRecord(io.db, target.rel_path);
+        if ((current?.receipt_id ?? null) !== worldPriorId ||
+          (current === null || isErasedReceipt(current)
+            ? existing !== null || worldBasis.before !== null
+            : !isWorldCanonReceipt(current) || current.after_hash !== (existing?.hash ?? ABSENT_PAGE_HASH) || canonicalJson(current.basis.after) !== canonicalJson(worldBasis.before))) {
+          throw new CanonWriteError("decision_stale", "typed canon predecessor changed before byte admission");
+        }
+        assertRetainedWorldBasis(io.db,worldBasis.before);assertWorldBasis(io.db,worldBasis.after);
+      }
+      assertProvenance(io, provenance);
+      requireSourceEvents(io.db, existingSources(prepared.page), { owner: true, purpose: "derive" });
+      if (sourceSensitivity(io.db, provenance, prepared.sensitivity) !== prepared.page.data["sensitivity"]) {
+        throw new CanonWriteError("decision_stale", "source sensitivity changed before byte admission");
+      }
     }
     const sourceDeletion = claims.some((item) => requiresSourceTombstoneBinding(io.db, item));
     if (sourceDeletion) {
@@ -555,6 +633,10 @@ export function applyCanonWriteOwned(
     }
     if (!sourceDeletion && !typed) requireExternalEvents(io.db, union([provenance, existingSources(prepared.page)]));
     if (existing !== null && new CanonAuthorityResolver(io.db, [target.rel_path]).basis(target.rel_path, existing.hash) === null) recoveryFailure("historical_orphan");
+    const postToken = readApplyChangeToken(io.db);
+    if (postToken !== null) {
+      afterFirstAdmit = { ...postToken, resCount: readReservationCount(io.db) };
+    }
   };
   const typedMetadata=worldBasis===null?null:worldBasisMetadata(io.db,worldBasis.after);
   const receipt: CanonReceipt = {

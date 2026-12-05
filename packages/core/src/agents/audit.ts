@@ -295,7 +295,66 @@ function shapeObject(
   }
 }
 
+/**
+ * Fast path for small flat plain objects (typical tool arguments like `{ id }` or `{ query, limit }`).
+ * Preserves the exact scalar-first key ordering, descriptor safety (never invokes getters),
+ * node/string caps, and dangerous-key rejection of `shapeObject`. Returns `undefined` to
+ * delegate any non-trivial shape to the general walker.
+ */
+function tryFastShapeArguments(args: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!isPlainObject(args)) return undefined;
+  const keys = Object.keys(args);
+  if (keys.length > MAX_OBJECT_KEYS) return undefined;
+  const scalars: [string, unknown][] = [];
+  const strings: [string, string][] = [];
+  let nodes = 1;
+  let hashedChars = 0;
+  let approxBytes = 2;
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]!;
+    if (key.length > MAX_KEY_CODE_UNITS || DANGEROUS_KEY.test(key)) return undefined;
+    const desc = Object.getOwnPropertyDescriptor(args, key);
+    if (desc === undefined || !desc.enumerable || !Object.hasOwn(desc, "value")) return undefined;
+    const val = desc.value;
+    // A single code unit can serialize up to 6 UTF-8 bytes when JSON-escaped (e.g. \u0000).
+    const keyMaxBytes = key.length * 6;
+    if (val === null || typeof val === "boolean" || val === "") {
+      nodes += 1;
+      scalars.push([key, val]);
+      approxBytes += keyMaxBytes + 12;
+    } else if (typeof val === "number") {
+      if (!Number.isFinite(val)) return undefined;
+      nodes += 1;
+      scalars.push([key, val]);
+      approxBytes += keyMaxBytes + 28;
+    } else if (typeof val === "string") {
+      if (val.length > MAX_STRING_CODE_UNITS) return undefined;
+      hashedChars += val.length;
+      if (hashedChars > MAX_HASHED_TEXT_CODE_UNITS) return undefined;
+      nodes += 3;
+      strings.push([key, val]);
+      approxBytes += keyMaxBytes + 100;
+    } else {
+      return undefined;
+    }
+    if (nodes > MAX_SHAPE_NODES - 4) return undefined;
+  }
+  if (approxBytes > MAX_QUERY_SHAPE_BYTES) return undefined;
+  const shaped = emptyObject();
+  for (let i = 0; i < scalars.length; i += 1) {
+    const entry = scalars[i]!;
+    shaped[entry[0]] = entry[1];
+  }
+  for (let i = 0; i < strings.length; i += 1) {
+    const entry = strings[i]!;
+    shaped[entry[0]] = { len: entry[1].length, sha256: sha256(entry[1]) };
+  }
+  return shaped;
+}
+
 export function shapeArguments(args: Record<string, unknown>): Record<string, unknown> {
+  const fast = tryFastShapeArguments(args);
+  if (fast !== undefined) return fast;
   const budget = { nodes: 0, hashedTextCodeUnits: 0 };
   const root: RootShape = { value: emptyObject(), reserved: new Set() };
   let shaped: Record<string, unknown>;
@@ -393,6 +452,80 @@ function grantEpochOf(principal: Principal): number | null {
 
 const auditChangesByDb = new WeakMap<Database, number>();
 
+interface AuditStatements {
+  insert: ReturnType<Database["query"]>;
+  insertPlaceholder: ReturnType<Database["query"]>;
+  update: ReturnType<Database["query"]>;
+  changes: ReturnType<Database["query"]>;
+  totalChanges: ReturnType<Database["query"]>;
+  schemaVersion: ReturnType<Database["query"]>;
+  hasTriggers: ReturnType<Database["query"]>;
+  windowCount: ReturnType<Database["query"]>;
+  thresholdAt: ReturnType<Database["query"]>;
+}
+
+const auditStatementsByDb = new WeakMap<Database, AuditStatements>();
+const auditTriggersCache = new WeakMap<Database, { sv: number; hasTriggers: boolean }>();
+
+const ACCESS_TOOLS_SQL = TOOLS.map(() => "?").join(", ");
+
+function auditStatements(db: Database): AuditStatements {
+  let cached = auditStatementsByDb.get(db);
+  if (cached !== undefined) return cached;
+  cached = {
+    insert: db.query<
+      never,
+      [string, string, string, string, string, string, number, number, number | null, string]
+    >(
+      `INSERT INTO agent_audit
+         (audit_id, agent_id, tool, query_shape, served, denied,
+          served_count, denied_count, grant_epoch, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ),
+    insertPlaceholder: db.query<never, [string, string, string, number | null, string]>(
+      `INSERT INTO agent_audit
+         (audit_id, agent_id, tool, query_shape, served, denied,
+          served_count, denied_count, grant_epoch, at)
+       VALUES (?, ?, ?, '{}', '[]', '[]', 0, 0, ?, ?)`,
+    ),
+    update: db.query<never, [string, string, string, number, number, string]>(
+      `UPDATE agent_audit
+          SET query_shape = ?, served = ?, denied = ?,
+              served_count = ?, denied_count = ?
+        WHERE audit_id = ?`,
+    ),
+    changes: db.query<{ n: number }, []>("SELECT changes() AS n"),
+    totalChanges: db.query<{ n: number }, []>("SELECT total_changes() AS n"),
+    schemaVersion: db.query<{ sv: number }, []>("PRAGMA schema_version"),
+    hasTriggers: db.query<{ hit: number }, []>(
+      "SELECT 1 AS hit FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'agent_audit' LIMIT 1",
+    ),
+    windowCount: db.query<{ count: number }, string[]>(
+      `SELECT count(*) AS count FROM agent_audit
+        WHERE agent_id = ? AND at > ? AND at <= ?
+          AND tool IN (${ACCESS_TOOLS_SQL})`,
+    ),
+    thresholdAt: db.query<{ at: string }, (string | number)[]>(
+      `SELECT at FROM agent_audit
+        WHERE agent_id = ? AND at > ? AND at <= ?
+          AND tool IN (${ACCESS_TOOLS_SQL})
+        ORDER BY at ASC, audit_id ASC
+        LIMIT 1 OFFSET ?`,
+    ),
+  };
+  auditStatementsByDb.set(db, cached);
+  return cached;
+}
+
+function hasAgentAuditTriggers(db: Database, stmts: AuditStatements): boolean {
+  const sv = (stmts.schemaVersion.get() as { sv: number } | null)?.sv ?? -1;
+  const cached = auditTriggersCache.get(db);
+  if (sv >= 0 && cached !== undefined && cached.sv === sv) return cached.hasTriggers;
+  const hasTriggers = stmts.hasTriggers.get() !== null;
+  if (sv >= 0) auditTriggersCache.set(db, { sv, hasTriggers });
+  return hasTriggers;
+}
+
 function isInTransaction(db: Database): boolean {
   try {
     return db.inTransaction;
@@ -402,7 +535,7 @@ function isInTransaction(db: Database): boolean {
 }
 
 function sqliteTotalChanges(db: Database): number {
-  return db.query<{ n: number }, []>("SELECT total_changes() AS n").get()?.n ?? 0;
+  return (auditStatements(db).totalChanges.get() as { n: number } | null)?.n ?? 0;
 }
 
 function addAuditRowChanges(db: Database, delta: number): void {
@@ -432,26 +565,20 @@ function insertAudit(
   grantEpoch: number | null,
   creditChanges: boolean = !isInTransaction(db),
 ): string {
-  const lists = assertAuditLists(served, denied);
-  const servedCount = assertCount(lists.served.length, "served_count");
-  const deniedCount = assertCount(lists.denied.length, "denied_count");
+  const empty = served.length === 0 && denied.length === 0;
+  const lists = empty ? null : assertAuditLists(served, denied);
+  const servedCount = lists === null ? 0 : assertCount(lists.served.length, "served_count");
+  const deniedCount = lists === null ? 0 : assertCount(lists.denied.length, "denied_count");
   const auditId = ulid();
+  const stmts = auditStatements(db);
   const before = creditChanges ? sqliteTotalChanges(db) : 0;
-  db.query<
-    never,
-    [string, string, string, string, string, string, number, number, number | null, string]
-  >(
-    `INSERT INTO agent_audit
-       (audit_id, agent_id, tool, query_shape, served, denied,
-        served_count, denied_count, grant_epoch, at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
+  stmts.insert.run(
     auditId,
     agentId,
     tool,
     JSON.stringify(shapeArguments(args)),
-    JSON.stringify(lists.served),
-    JSON.stringify(lists.denied),
+    lists === null ? "[]" : JSON.stringify(lists.served),
+    lists === null ? "[]" : JSON.stringify(lists.denied),
     servedCount,
     deniedCount,
     grantEpoch,
@@ -463,21 +590,18 @@ function insertAudit(
   return auditId;
 }
 
-const ACCESS_TOOLS_SQL = TOOLS.map(() => "?").join(", ");
-
 function windowCount(
   db: Database,
   agentId: string,
   lowerBound: string,
   upperBound: string,
 ): number {
-  const row = db
-    .query<{ count: number }, (string)[]>(
-      `SELECT count(*) AS count FROM agent_audit
-        WHERE agent_id = ? AND at > ? AND at <= ?
-          AND tool IN (${ACCESS_TOOLS_SQL})`,
-    )
-    .get(agentId, lowerBound, upperBound, ...TOOLS);
+  const row = auditStatements(db).windowCount.get(
+    agentId,
+    lowerBound,
+    upperBound,
+    ...TOOLS,
+  ) as { count: number } | null;
   return row?.count ?? 0;
 }
 
@@ -489,15 +613,13 @@ function thresholdAt(
   offset: number,
 ): string | null {
   return (
-    db
-      .query<{ at: string }, (string | number)[]>(
-        `SELECT at FROM agent_audit
-          WHERE agent_id = ? AND at > ? AND at <= ?
-            AND tool IN (${ACCESS_TOOLS_SQL})
-          ORDER BY at ASC, audit_id ASC
-          LIMIT 1 OFFSET ?`,
-      )
-      .get(agentId, lowerBound, upperBound, ...TOOLS, offset)?.at ?? null
+    (auditStatements(db).thresholdAt.get(
+      agentId,
+      lowerBound,
+      upperBound,
+      ...TOOLS,
+      offset,
+    ) as { at: string } | null)?.at ?? null
   );
 }
 
@@ -694,31 +816,43 @@ export function recordImmediateAudit(
   const stamped = new Date(rfc3339Millis(at, "at")).toISOString();
   const agentId = principal.kind === "owner" ? "owner" : principal.agent.agent_id;
   const grantEpoch = grantEpochOf(principal);
-  const lists = assertAuditLists(served, denied);
-  const servedCount = assertCount(lists.served.length, "served_count");
-  const deniedCount = assertCount(lists.denied.length, "denied_count");
+  const empty = served.length === 0 && denied.length === 0;
+  const lists = empty ? null : assertAuditLists(served, denied);
+  const servedCount = lists === null ? 0 : assertCount(lists.served.length, "served_count");
+  const deniedCount = lists === null ? 0 : assertCount(lists.denied.length, "denied_count");
   const shaped = JSON.stringify(shapeArguments(args));
-  const servedJson = JSON.stringify(lists.served);
-  const deniedJson = JSON.stringify(lists.denied);
+  const servedJson = lists === null ? "[]" : JSON.stringify(lists.served);
+  const deniedJson = lists === null ? "[]" : JSON.stringify(lists.denied);
   const auditId = ulid();
   const trackChanges = !isInTransaction(db);
+  const stmts = auditStatements(db);
   const committed = runImmediate(
     db,
     () => {
+      // When no triggers exist on `agent_audit` (verified under current schema_version),
+      // a single INSERT produces the exact same row and WAL durability as INSERT + UPDATE
+      // with half the SQLite DML overhead. If any trigger is present, run INSERT + UPDATE
+      // so BEFORE/AFTER UPDATE audit guards fail closed before commit.
+      if (!hasAgentAuditTriggers(db, stmts)) {
+        stmts.insert.run(
+          auditId,
+          agentId,
+          tool,
+          shaped,
+          servedJson,
+          deniedJson,
+          servedCount,
+          deniedCount,
+          grantEpoch,
+          stamped,
+        );
+        options?.beforeCommit?.();
+        return { auditId, delta: trackChanges ? 1 : 0 };
+      }
       const before = trackChanges ? sqliteTotalChanges(db) : 0;
-      db.query<never, [string, string, string, number | null, string]>(
-        `INSERT INTO agent_audit
-           (audit_id, agent_id, tool, query_shape, served, denied,
-            served_count, denied_count, grant_epoch, at)
-         VALUES (?, ?, ?, '{}', '[]', '[]', 0, 0, ?, ?)`,
-      ).run(auditId, agentId, tool, grantEpoch, stamped);
-      db.query<never, [string, string, string, number, number, string]>(
-        `UPDATE agent_audit
-            SET query_shape = ?, served = ?, denied = ?,
-                served_count = ?, denied_count = ?
-          WHERE audit_id = ?`,
-      ).run(shaped, servedJson, deniedJson, servedCount, deniedCount, auditId);
-      const changed = db.query<{ n: number }, []>("SELECT changes() AS n").get();
+      stmts.insertPlaceholder.run(auditId, agentId, tool, grantEpoch, stamped);
+      stmts.update.run(shaped, servedJson, deniedJson, servedCount, deniedCount, auditId);
+      const changed = stmts.changes.get() as { n: number } | null;
       if (changed?.n !== 1) {
         throw new Error("serving audit update was not recorded");
       }
@@ -799,20 +933,17 @@ export function updateAudit(
   served: AuditItem[],
   denied: AuditDenial[],
 ): void {
-  const lists = assertAuditLists(served, denied);
+  const empty = served.length === 0 && denied.length === 0;
+  const lists = empty ? null : assertAuditLists(served, denied);
   const trackChanges = !isInTransaction(db);
+  const stmts = auditStatements(db);
   const before = trackChanges ? sqliteTotalChanges(db) : 0;
-  db.query<never, [string, string, string, number, number, string]>(
-    `UPDATE agent_audit
-        SET query_shape = ?, served = ?, denied = ?,
-            served_count = ?, denied_count = ?
-      WHERE audit_id = ?`,
-  ).run(
+  stmts.update.run(
     JSON.stringify(shapeArguments(args)),
-    JSON.stringify(lists.served),
-    JSON.stringify(lists.denied),
-    lists.served.length,
-    lists.denied.length,
+    lists === null ? "[]" : JSON.stringify(lists.served),
+    lists === null ? "[]" : JSON.stringify(lists.denied),
+    lists === null ? 0 : lists.served.length,
+    lists === null ? 0 : lists.denied.length,
     auditId,
   );
   if (trackChanges) {

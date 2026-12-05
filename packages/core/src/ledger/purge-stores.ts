@@ -266,6 +266,7 @@ function eraseArchiveCopies(
   ids: ReadonlySet<string>,
   bodies: readonly string[],
 ): string[] {
+  if (ids.size === 0 && bodies.length === 0) return [];
   const erased: string[] = [];
   for (const relPath of listArchive(vaultPath).readable) {
     const snapshot = files.read(relPath);
@@ -306,38 +307,53 @@ export function erasePurgedPayloads(
     new Set(eventIds),
     purgedBodies(db, claimIds),
   );
-  db.transaction(() => {
-    const blankClaim = db.query(
-      `UPDATE claims SET body='', object=NULL, target=NULL, subject=NULL, predicate=NULL,
-         subjects='[]', frontmatter='{}', model_ref=NULL, claim_key=NULL, producer='deterministic' WHERE claim_id=?`,
-    );
-    for (const id of claimIds) blankClaim.run(id);
-    if (claimV2TablesPresent(db)) {
-      const dropSemantics = db.query(
-        "DELETE FROM claim_v2_semantics WHERE claim_id=?",
-      );
-      for (const id of claimIds) dropSemantics.run(id);
-      // Support anchors are offsets into the purged event; a claim that lost
-      // all its evidence keeps none, and one that kept some loses only the
-      // anchors whose event links are gone.
-      const dropSupport = db.query("DELETE FROM claim_v2_support WHERE claim_id=?");
-      for (const id of claimIds) dropSupport.run(id);
-      if (tableExists(db, "purge_claim_scope")) {
+  const hasV2 = claimV2TablesPresent(db);
+  const hasScopeCleanup =
+    hasV2 &&
+    tableExists(db, "purge_claim_scope") &&
+    db.query("SELECT 1 FROM purge_claim_scope WHERE batch_id = ? LIMIT 1").get(batchId) !== null;
+  if (claimIds.length > 0 || proposalIds.length > 0 || hasScopeCleanup) {
+    db.transaction(() => {
+      if (claimIds.length > 0) {
+        const blankClaim = db.query(
+          `UPDATE claims SET body='', object=NULL, target=NULL, subject=NULL, predicate=NULL,
+             subjects='[]', frontmatter='{}', model_ref=NULL, claim_key=NULL, producer='deterministic' WHERE claim_id=?`,
+        );
+        for (const id of claimIds) blankClaim.run(id);
+        if (hasV2) {
+          const dropSemantics = db.query(
+            "DELETE FROM claim_v2_semantics WHERE claim_id=?",
+          );
+          for (const id of claimIds) dropSemantics.run(id);
+          // Support anchors are offsets into the purged event; a claim that lost
+          // all its evidence keeps none, and one that kept some loses only the
+          // anchors whose event links are gone.
+          const dropSupport = db.query("DELETE FROM claim_v2_support WHERE claim_id=?");
+          for (const id of claimIds) dropSupport.run(id);
+        }
+      }
+      if (hasScopeCleanup) {
         db.query(
           `DELETE FROM claim_v2_support
             WHERE claim_id IN (SELECT claim_id FROM purge_claim_scope WHERE batch_id = ?)
               AND NOT EXISTS (SELECT 1 FROM claim_v2_support_events e WHERE e.support_key = claim_v2_support.support_key)`,
         ).run(batchId);
       }
-    }
-    const blankProposal = db.query(
-      "UPDATE proposals SET body='', target=NULL, frontmatter='{}', subjects='[]', status='withdrawn' WHERE proposal_id=?",
-    );
-    for (const id of proposalIds) blankProposal.run(id);
-  }).immediate();
+      if (proposalIds.length > 0) {
+        const blankProposal = db.query(
+          "UPDATE proposals SET body='', target=NULL, frontmatter='{}', subjects='[]', status='withdrawn' WHERE proposal_id=?",
+        );
+        for (const id of proposalIds) blankProposal.run(id);
+      }
+    }).immediate();
+  }
   // Deleting a search row leaves its tokens in older FTS5 segments, and every
   // page revision the purged text ever passed through left one behind.
-  if (tableExists(db, "search_docs")) db.exec("INSERT INTO search_docs(search_docs) VALUES ('rebuild')");
+  // FTS5 `optimize` merges all b-tree levels into a single clean segment with
+  // zero tombstones without re-tokenizing every surviving document.
+  if (tableExists(db, "search_docs")) {
+    db.exec("INSERT INTO search_docs(search_docs) VALUES ('optimize')");
+  }
   return {
     archive_copies,
     claims: claimIds.length,
@@ -364,6 +380,7 @@ function proof(
 }
 
 function searchFound(db: Database, eventIds: readonly string[]): string[] {
+  if (eventIds.length === 0) return [];
   const events = JSON.stringify(eventIds);
   const documents = JSON.stringify(eventIds.map((id) => `event:${id}`));
   const found: string[] = [];
@@ -385,7 +402,7 @@ function searchFound(db: Database, eventIds: readonly string[]): string[] {
 }
 
 function graphFound(db: Database, eventIds: readonly string[]): string[] {
-  if (!tableExists(db, "graph_edges")) return [];
+  if (eventIds.length === 0 || !tableExists(db, "graph_edges")) return [];
   return db
     .query<{ edge: string }, [string]>(
       `WITH erased(id) AS (SELECT value FROM json_each(?))

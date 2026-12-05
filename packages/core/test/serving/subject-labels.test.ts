@@ -303,3 +303,40 @@ test('the real draft materializer needs no frontmatter subjects for current hash
   expect(result.canon[0]?.subject_labels?.[0]).toMatchObject({ subject: SUBJECT, display_name: LABEL });
   expect(result.canon[0]?.taint).toBe('quoted');
 });
+
+test('owner serveSearch fast path picks up newly added identity labels and keeps subject overflow semantics', async () => {
+  const f = fixture();
+  const base = await recordedPage(
+    f.db,
+    f.vault,
+    'facts/owner-label-fastpath.md',
+    { id: 'fact:owner-label-fastpath', title: 'Orchard fastpath note', type: 'fact', status: 'active', sensitivity: 'public', taint: 'clean', subjects: [SUBJECT] },
+    'Orchard fastpath prose.',
+  );
+  rebuildDerived(f.db, f.vault);
+
+  const before = await serveSearch(owner(f), { query: 'orchard', scope: 'canon' });
+  expect(before.canon.find((c) => c.page_id === 'fact:owner-label-fastpath')?.subject_labels).toBeUndefined();
+  expect(before.data?.degraded ?? []).not.toContain('subject-labels-overflow');
+
+  // Adding a live identity label claim invalidates the owner empty-label cache immediately.
+  await writeIdentity(f.io);
+  rebuildDerived(f.db, f.vault);
+  const after = await serveSearch(owner(f), { query: 'orchard', scope: 'canon' });
+  expect(after.canon.find((c) => c.page_id === 'fact:owner-label-fastpath')?.subject_labels?.[0]?.display_name).toBe(LABEL);
+
+  // Even with zero identity label claims, >50 unique subjects still reports subject-labels-overflow.
+  const overflowFixture = fixture();
+  const manySubjects = Array.from({ length: 51 }, (_, i) => `person:many-${i}`);
+  await recordedPage(
+    overflowFixture.db,
+    overflowFixture.vault,
+    'facts/owner-overflow.md',
+    { id: 'fact:owner-overflow', title: 'Orchard overflow note', type: 'fact', status: 'active', sensitivity: 'public', taint: 'clean', subjects: manySubjects },
+    'Orchard overflow prose.',
+  );
+  rebuildDerived(overflowFixture.db, overflowFixture.vault);
+  const overflowed = await serveSearch(owner(overflowFixture), { query: 'orchard', scope: 'canon' });
+  expect(overflowed.data?.degraded).toContain('subject-labels-overflow');
+  expect(base.receipt.page_path).toBe('facts/owner-label-fastpath.md');
+});

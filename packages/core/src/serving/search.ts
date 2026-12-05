@@ -8,12 +8,13 @@ import type { AuditDenial, AuditItem, Grant, Sensitivity } from "../agents";
 import { canonReadGeneration } from "../canon/write-intent";
 import { MAX_RETRIEVAL_LIMIT } from "../contracts/retrieval";
 import { purgeReadEpoch } from "../derived-holds";
+import { tableExists } from "../ledger/schema";
 import { sourcePolicyEpoch, type SourceGrantLookup } from "../ledger/source-grants";
 import { requireCeiling } from "../query/sql";
 import { bareRetrievalId } from "../retrieval/ids";
 import { NO_MATCH_LABEL, RELAXED_LABEL, searchAuditCandidates } from "../search/query";
 import type { SearchHit, SearchOptions } from "../search/query";
-import type { CanonPage } from "../vault/pages";
+import { stringArray, type CanonPage } from "../vault/pages";
 import {
   enumOf,
   flag,
@@ -26,7 +27,8 @@ import {
   scopedWindow,
   text,
 } from "./arguments";
-import { canonChunk, createPageReadAccess, eligible, excerptOf, loadCanon, pageDecision } from "./canon";
+import { registerServingCacheTrimmer } from "./cache-registry";
+import { canonChunk, createPageReadAccess, eligible, excerptOf, loadCanon, ownerDbStamp, pageDecision } from "./canon";
 import type { CanonIndex, CanonReadAccess } from "./canon";
 import { CanonAccessPhase } from "./canon-access";
 import { CanonicalQuoteCollector, eventsCitedByPages } from "./dedupe";
@@ -61,6 +63,70 @@ const DEFAULT_LIMIT = 20;
 const LEDGER_EXCERPT = 600;
 /** Identity sample kept while paging; matches the serving audit row bound. */
 const SEARCH_WITHHELD_CAP = 200;
+/** Mirrors `MAX_SUBJECTS` in `subject-labels.ts` so overflow behavior stays exact. */
+const SUBJECT_LABEL_MAX_SUBJECTS = 50;
+
+let ownerIdentityLabelCache = new WeakMap<Database, { stamp: string; hasLabels: boolean }>();
+registerServingCacheTrimmer(() => {
+  ownerIdentityLabelCache = new WeakMap();
+});
+
+/**
+ * Owner-only fast check: false only when `claims` exists and holds zero live
+ * `identity.display_name` / `identity.handle_on` claims under the current DB stamp.
+ * Never used for scoped agents so hidden mutations cannot affect their work counters.
+ */
+function ownerHasIdentityLabelClaims(db: Database): boolean {
+  const stamp = ownerDbStamp(db);
+  if (stamp !== null) {
+    const cached = ownerIdentityLabelCache.get(db);
+    if (cached !== undefined && cached.stamp === stamp) return cached.hasLabels;
+  }
+  let hasLabels = true;
+  if (tableExists(db, "claims")) {
+    try {
+      hasLabels =
+        db
+          .query(
+            "SELECT 1 FROM claims WHERE status = 'live' AND predicate IN ('identity.display_name','identity.handle_on') LIMIT 1",
+          )
+          .get() !== null;
+    } catch {
+      hasLabels = true;
+    }
+  }
+  if (stamp !== null) ownerIdentityLabelCache.set(db, { stamp, hasLabels });
+  return hasLabels;
+}
+
+function batchedCanonSubjects(
+  index: CanonIndex,
+  canon: readonly CanonChunk[],
+): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  if (canon.length === 0) return out;
+  const subjectByPageId = new Map<string, { rel_path: string; last_hash: string; subject_key: string | null }>();
+  if (tableExists(index.sourceContext.db, "page_index")) {
+    const ids = canon.map((chunk) => chunk.page_id);
+    const rows = index.sourceContext.db
+      .query<{ page_id: string; rel_path: string; last_hash: string; subject_key: string | null }, [string]>(
+        "SELECT page_id, rel_path, last_hash, subject_key FROM page_index WHERE page_id IN (SELECT value FROM json_each(?))",
+      )
+      .all(JSON.stringify(ids));
+    for (const row of rows) subjectByPageId.set(row.page_id, row);
+  }
+  for (const chunk of canon) {
+    const page = index.byId.get(chunk.page_id)!;
+    const row = subjectByPageId.get(page.id);
+    const matchedSubject =
+      row !== undefined && row.rel_path === page.relPath && row.last_hash === page.contentHash && row.subject_key
+        ? row.subject_key
+        : null;
+    const base = stringArray(page.data["subjects"]);
+    out.set(chunk.page_id, matchedSubject === null ? [...new Set(base)] : [...new Set([...base, matchedSubject])]);
+  }
+  return out;
+}
 
 export interface SearchArgs {
   query: string;
@@ -366,7 +432,7 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       };
       const degraded = new Set<string>();
       const coverage = new Map<string, number>();
-      const read = contract === ENVELOPE_V2_SCHEMA ? null : snapshotSearchRead(ctx, index.generation);
+      let read: SearchReadSnapshot | null = null;
       let offset = 0;
       let previousPage = "";
       // Page the same rank order until MAX_RETRIEVAL_LIMIT authorized hits or the
@@ -393,6 +459,9 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
           ranked.candidates.length < MAX_RETRIEVAL_LIMIT
         ) {
           break;
+        }
+        if (offset === 0 && contract !== ENVELOPE_V2_SCHEMA) {
+          read = snapshotSearchRead(ctx, index.generation);
         }
         offset += ranked.candidates.length;
       }
@@ -424,12 +493,18 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       }
       // Permission denials remain owner audit data, outside the visible rank window.
       if (ctx.principal.kind === "owner") {
-        const canonIdSet = new Set(canonIds);
-        const allEligibleCanonAdmitted = scope === "ledger" || index.pages.every((page) => !eligible(page) || canonIdSet.has(`page:${page.id}`));
-        const skipWithheldScan =
-          classified.withheld.length === 0 &&
-          allEligibleCanonAdmitted &&
-          (scope === "canon" || ownerCannotHaveDeniedEvents(ctx, narrowed, grantOf));
+        let skipWithheldScan = false;
+        if (classified.withheld.length === 0) {
+          const allEligibleCanonAdmitted =
+            scope === "ledger" ||
+            (() => {
+              const canonIdSet = new Set(canonIds);
+              return index.pages.every((page) => !eligible(page) || canonIdSet.has(`page:${page.id}`));
+            })();
+          skipWithheldScan =
+            allEligibleCanonAdmitted &&
+            (scope === "canon" || ownerCannotHaveDeniedEvents(ctx, narrowed, grantOf));
+        }
         if (!skipWithheldScan) {
           // One statement ranks every window of the bounded scan.
           const scanned = searchAuditCandidates(ctx.db, query, { ...base, limit: MAX_RETRIEVAL_LIMIT, source: rankedOpts.source, windows: WITHHELD_SCAN_BOUND / MAX_RETRIEVAL_LIMIT }).candidates;
@@ -447,23 +522,54 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
         const { excerpt, truncated } = excerptOf(page.body, LEDGER_EXCERPT, index.sourceContext);
         return canonChunk(index, page, decision, excerpt, truncated, true);
       });
-      const cited = eventsCitedByPages(canon.flatMap(chunk => index.byId.get(chunk.page_id) ?? []), classified.quoted.map(entry => entry.event_id));
-      const selectedQuotes = classified.quoted.filter(entry => !cited.has(entry.event_id)).slice(0, Math.max(0, rows - canon.length));
+      const cited = classified.quoted.length === 0
+        ? new Set<string>()
+        : eventsCitedByPages(canon.flatMap(chunk => index.byId.get(chunk.page_id) ?? []), classified.quoted.map(entry => entry.event_id));
+      const selectedQuotes = classified.quoted.length === 0
+        ? []
+        : classified.quoted.filter(entry => !cited.has(entry.event_id)).slice(0, Math.max(0, rows - canon.length));
       const quoted = selectedQuotes.map(({ source, sensitivity }) =>
         boundedQuote(quotedChunk(source, sensitivity, index.sourceContext, fullText ? source.text.length : 4096), fullText, index.sourceContext),
       );
       if (canon.length + quoted.length > 0) degraded.delete(NO_MATCH_LABEL);
       else if (question) degraded.add(NO_MATCH_LABEL);
       if ((scope !== "ledger" && visibleIndexDegraded(index, narrowed, "search", index.pages, access, canonStamp)) || (scope !== "canon" && visibleLedgerIndexMissing(ctx, narrowed))) degraded.add("index-degraded");
-      const canonicalSubjects = new Map(canon.map(chunk => [chunk.page_id, canonSubjects(index, index.byId.get(chunk.page_id)!)]));
-      const projection = projectSubjectLabels(index, narrowed, at, [...canonicalSubjects.values()].flat().concat(quoted.flatMap(chunk => chunk.subjects)), canon.length + quoted.length);
       const audit = new Map<string, AuditItem>();
-      for (const chunk of [...canon, ...quoted]) {
-        const subjects = "page_id" in chunk ? canonicalSubjects.get(chunk.page_id)! : chunk.subjects;
-        for (const item of attachSubjectLabels(projection, chunk, subjects)) audit.set(item.id, item);
+      if (ctx.principal.kind === "owner" && ctx.selection === undefined && !ownerHasIdentityLabelClaims(ctx.db)) {
+        // Each canon page can contribute at most 1 extra `subject_key` from `page_index`.
+        // When the upper bound on unique subjects cannot exceed `SUBJECT_LABEL_MAX_SUBJECTS`,
+        // we can skip both the `page_index` query and `projectSubjectLabels` completely.
+        const rawSubjects = new Set<string>();
+        for (const chunk of canon) {
+          const page = index.byId.get(chunk.page_id)!;
+          for (const s of stringArray(page.data["subjects"])) rawSubjects.add(s);
+        }
+        for (const chunk of quoted) {
+          for (const s of chunk.subjects) rawSubjects.add(s);
+        }
+        if (rawSubjects.size + canon.length > SUBJECT_LABEL_MAX_SUBJECTS) {
+          const canonicalSubjects = batchedCanonSubjects(index, canon);
+          const allSubjects = new Set<string>(rawSubjects);
+          for (const subjects of canonicalSubjects.values()) for (const s of subjects) allSubjects.add(s);
+          if (allSubjects.size > SUBJECT_LABEL_MAX_SUBJECTS) {
+            const projection = projectSubjectLabels(index, narrowed, at, [...allSubjects], canon.length + quoted.length);
+            for (const chunk of [...canon, ...quoted]) {
+              const subjects = "page_id" in chunk ? canonicalSubjects.get(chunk.page_id)! : chunk.subjects;
+              for (const item of attachSubjectLabels(projection, chunk, subjects)) audit.set(item.id, item);
+            }
+            for (const reason of projection.degraded) degraded.add(reason);
+          }
+        }
+      } else {
+        const canonicalSubjects = new Map(canon.map(chunk => [chunk.page_id, canonSubjects(index, index.byId.get(chunk.page_id)!)]));
+        const projection = projectSubjectLabels(index, narrowed, at, [...canonicalSubjects.values()].flat().concat(quoted.flatMap(chunk => chunk.subjects)), canon.length + quoted.length);
+        for (const chunk of [...canon, ...quoted]) {
+          const subjects = "page_id" in chunk ? canonicalSubjects.get(chunk.page_id)! : chunk.subjects;
+          for (const item of attachSubjectLabels(projection, chunk, subjects)) audit.set(item.id, item);
+        }
+        for (const reason of projection.degraded) degraded.add(reason);
       }
       for (const reason of nominated.degraded) degraded.add(reason);
-      for (const reason of projection.degraded) degraded.add(reason);
 
       // Coverage is evidence about released words, not the raw index's secrets.
       if (matcher !== undefined) {

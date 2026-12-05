@@ -665,4 +665,25 @@ describe("single-transaction owner read audit", () => {
     });
     expect(seenDuringCorrect).toBe(beforeCorrect + 1);
   });
+
+  test("owner read-only change-token fast path still detects mid-call canon and purge epoch mutations", async () => {
+    const ownerCtx = fixture.owner();
+    const bumpCanon = () => {
+      fixture.db.query("UPDATE canon_read_generation SET generation = generation + 1 WHERE singleton = 1").run();
+    };
+    const errSync = refusal(() =>
+      gate(ownerCtx, "get_page", { id: "person:ada" }, () => {
+        bumpCanon();
+        return emptyRun();
+      }),
+    );
+    expect(errSync.code).toBe("held");
+
+    await expect(
+      gateAsync(ownerCtx, "search", { query: "kettle" }, async () => {
+        bumpCanon();
+        return emptyRun();
+      }),
+    ).rejects.toMatchObject({ code: "held" });
+  });
 });
