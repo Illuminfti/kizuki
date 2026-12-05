@@ -1,31 +1,27 @@
 import type { Database } from "bun:sqlite";
-import { inspectSourceCoverage, type SourceCoverageReport } from "@kizuki/core/world";
-import { sourceCoverageLines } from "../source-coverage";
-import { closeHostConnector } from "../connections";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  CLAIM_STATUSES,
-  PURGE_SLA_SECONDS,
-  PortError,
-  count,
-  doctorVault,
-  getCheckpoint,
-  massWithdrawalHoldOf,
-  inspectLedgerHealth,
-  inspectCanonRecoveryDetail,
-  inspectPurgeHealth,
-  inspectServeDoctor,
-  latestReceiptForPage,
-  listCanonPagesReport,
-  readHolds,
-  readVaultId,
-} from "@kizuki/core";
-import type { CanonPageReport, CaptureFanoutCounts, ClaimStatus, LiveClaimProducers, MassWithdrawalHold } from "@kizuki/core";
-import { readSqliteRuntime } from "@kizuki/core/internal";
-import type { SqliteRuntime } from "@kizuki/core/internal";
+import { latestReceiptForPage } from "../../../core/src/canon/receipts";
+import { inspectCanonRecoveryDetail } from "../../../core/src/canon/stage-recovery";
+import type { CaptureFanoutCounts } from "../../../core/src/claims/capture-fanout";
+import type { LiveClaimProducers } from "../../../core/src/claims/store";
+import { PortError } from "../../../core/src/contracts/ports";
+import { CLAIM_STATUSES, type ClaimStatus } from "../../../core/src/contracts/proposal";
+import { massWithdrawalHoldOf, type MassWithdrawalHold } from "../../../core/src/ingest/withdrawal-hold";
+import { getCheckpoint } from "../../../core/src/ledger/connections";
+import { inspectOpenLedgerHealth as inspectLedgerHealth } from "../../../core/src/ledger/db";
+import { count } from "../../../core/src/ledger/ledger";
+import { inspectPurgeHealth, readHolds } from "../../../core/src/ledger/purge";
+import { PURGE_SLA_SECONDS } from "../../../core/src/ledger/purge-schema";
+import { readSqliteRuntime, type SqliteRuntime } from "../../../core/src/ledger/runtime";
+import { inspectServeDoctor } from "../../../core/src/serve/doctor";
+import { readAppModelConfiguration } from "../../../core/src/serve/model-settings";
+import { readVaultId } from "../../../core/src/serve/vault-id";
+import { doctorVault } from "../../../core/src/vault/doctor";
+import { listCanonPagesReport, type CanonPageReport } from "../../../core/src/vault/pages";
+import { inspectSourceCoverage, type SourceCoverageReport } from "../../../core/src/world/coverage";
+import { sourceCoverageLines } from "../source-coverage";
 import { UsageError, parseArguments } from "../args";
-import { listHostConnections, loadConnector } from "../connections";
 import { sourceConsentPurged } from "../source-consent";
 import { INVOCATION } from "../runtime";
 import { withReadVault } from "../context";
@@ -37,13 +33,48 @@ import { clean, errorText, jsonEnvelope } from "../output";
 import { embeddingConfigured } from "../retrieval-runtime";
 import { effectiveVaultConfig, loadVaultConfig } from "../vault-config";
 import { serveTomlModeHint } from "../config-custody";
-import { configuredModelBinding, inspectModelBinding, type ModelBindingSummary } from "../serve-runtime";
+import type { ModelBindingSummary } from "../serve-runtime";
 import { serveSupervisorHost } from "../service-host";
 import { withdrawalHoldLine } from "../withdrawal-hold";
 import { supervisorFailureLine } from "../service-custody";
 import { nextStep } from "./doctor-next";
-import { inspectMemtForDoctor, type DoctorMemtReport } from "./memt";
+import type { DoctorMemtReport } from "./memt";
 import type { CliIo, Command, CommandHelpSchema } from "./index";
+
+const DEFAULT_DOCTOR_MEMT: DoctorMemtReport = {
+  mode: "local-hybrid",
+  gpu_backend: "offline",
+  gpu_configured: false,
+  endpoint_host: null,
+  model: null,
+  protocol: null,
+  epoch: null,
+  experiences: 0,
+  uninternalized: 0,
+  snapshots: 0,
+  clean_snapshots: 0,
+  stale_snapshots: 0,
+  invalidated_snapshots: 0,
+  detail: "memt native layer: mode=local-hybrid gpu=offline experiences=0 uninternalized=0 snapshots=0",
+};
+
+function needsFullMemtDoctor(vaultPath: string, env: Record<string, string | undefined>): boolean {
+  if (existsSync(join(vaultPath, ".kizuki", "memt", "registry.sqlite"))) return true;
+  for (const key in env) {
+    if (Object.hasOwn(env, key) && key.startsWith("KIZUKI_MEMT_") && env[key] !== undefined && env[key] !== "") {
+      return true;
+    }
+  }
+  const tomlPath = join(vaultPath, ".kizuki", "serve.toml");
+  if (existsSync(tomlPath)) {
+    try {
+      if (readFileSync(tomlPath, "utf8").toLowerCase().includes("memt")) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
 
 const HEALTH_DEADLINE_MS = 3_000;
 const HASH_DRIFT_CAP = 64;
@@ -443,67 +474,70 @@ async function collect(
 
   const connections: DoctorConnection[] = [];
   const coverage = new Map(inspectSourceCoverage(ctx.db).map(report => [report.source_key, report]));
-  for (const host of listHostConnections(ctx.db, ctx.store, undefined, { includeDisconnected: true })) {
-    const checkpoint = getCheckpoint(
-      ctx.db,
-      host.connection.connector_id,
-      host.connection.source_key,
-    );
-    const base = {
-      coverage: coverage.get(host.connection.source_key)!,
-      connector_id: host.connection.connector_id,
-      source_key: host.connection.source_key,
-      checkpoint: checkpoint?.last_run_at ?? "never",
-      stored: checkpoint?.last_result.stored ?? 0,
-      errors: checkpoint?.last_result.errors.length ?? 0,
-      last_error: scrubDetail(checkpoint?.last_result.errors[0] ?? null),
-      backfill_complete: checkpoint?.backfill_complete === true,
-      last_run_clean: checkpoint !== null && checkpoint.last_result.errors.length === 0,
-      hold: massWithdrawalHoldOf(ctx.db, host.connection.connector_id, host.connection.source_key),
-    };
-    if (host.connection.disconnected_at !== null) {
-      connections.push({ ...base, path: "-", state: "disconnected", health: "disabled", problem: null });
-      continue;
-    }
-    if (sourceConsentPurged(ctx.db, host.connection.source_key)) {
-      connections.push({ ...base, path: "-", state: "paused", health: "disabled", problem: `consent purged; capture paused. To resume see: ${INVOCATION} connect status --source ${host.connection.source_key}` });
-      continue;
-    }
-    if (host.state === null) {
-      connections.push({
-        ...base,
-        path: "-",
-        state: "missing",
-        health: "misconfigured",
-        problem: scrubDetail(host.problem),
-      });
-      continue;
-    }
-    try {
-      const health = await withDeadline(HEALTH_DEADLINE_MS, async () => {
-        const connector = await loadConnector(host, ctx.store, ctx.db, env);
-        try {
-          return await connector.health();
-        } finally {
-          await closeHostConnector(connector);
-        }
-      });
-      connections.push({
-        ...base,
-        path: host.state.config.path ?? host.state.config.base_url ?? "managed local state",
-        state: "present",
-        health: health.state,
-        problem: health.state === "ok" ? null : scrubDetail(health.detail ?? null),
-      });
-    } catch (error) {
-      const message = errorText(error);
-      connections.push({
-        ...base,
-        path: host.state.config.path ?? host.state.config.base_url ?? "managed local state",
-        state: "present",
-        health: message.includes("timed out") ? "timeout" : "misconfigured",
-        problem: scrubDetail(message),
-      });
+  if (ctx.db.query("SELECT 1 FROM connections LIMIT 1").get() !== null) {
+    const { listHostConnections, loadConnector, closeHostConnector } = await import("../connections");
+    for (const host of listHostConnections(ctx.db, ctx.store, undefined, { includeDisconnected: true })) {
+      const checkpoint = getCheckpoint(
+        ctx.db,
+        host.connection.connector_id,
+        host.connection.source_key,
+      );
+      const base = {
+        coverage: coverage.get(host.connection.source_key)!,
+        connector_id: host.connection.connector_id,
+        source_key: host.connection.source_key,
+        checkpoint: checkpoint?.last_run_at ?? "never",
+        stored: checkpoint?.last_result.stored ?? 0,
+        errors: checkpoint?.last_result.errors.length ?? 0,
+        last_error: scrubDetail(checkpoint?.last_result.errors[0] ?? null),
+        backfill_complete: checkpoint?.backfill_complete === true,
+        last_run_clean: checkpoint !== null && checkpoint.last_result.errors.length === 0,
+        hold: massWithdrawalHoldOf(ctx.db, host.connection.connector_id, host.connection.source_key),
+      };
+      if (host.connection.disconnected_at !== null) {
+        connections.push({ ...base, path: "-", state: "disconnected", health: "disabled", problem: null });
+        continue;
+      }
+      if (sourceConsentPurged(ctx.db, host.connection.source_key)) {
+        connections.push({ ...base, path: "-", state: "paused", health: "disabled", problem: `consent purged; capture paused. To resume see: ${INVOCATION} connect status --source ${host.connection.source_key}` });
+        continue;
+      }
+      if (host.state === null) {
+        connections.push({
+          ...base,
+          path: "-",
+          state: "missing",
+          health: "misconfigured",
+          problem: scrubDetail(host.problem),
+        });
+        continue;
+      }
+      try {
+        const health = await withDeadline(HEALTH_DEADLINE_MS, async () => {
+          const connector = await loadConnector(host, ctx.store, ctx.db, env);
+          try {
+            return await connector.health();
+          } finally {
+            await closeHostConnector(connector);
+          }
+        });
+        connections.push({
+          ...base,
+          path: host.state.config.path ?? host.state.config.base_url ?? "managed local state",
+          state: "present",
+          health: health.state,
+          problem: health.state === "ok" ? null : scrubDetail(health.detail ?? null),
+        });
+      } catch (error) {
+        const message = errorText(error);
+        connections.push({
+          ...base,
+          path: host.state.config.path ?? host.state.config.base_url ?? "managed local state",
+          state: "present",
+          health: message.includes("timed out") ? "timeout" : "misconfigured",
+          problem: scrubDetail(message),
+        });
+      }
     }
   }
 
@@ -577,25 +611,36 @@ async function collect(
   const unhealthy = connections.some((item) => item.state !== "disconnected" && item.state !== "paused" && (item.health !== "ok" || item.hold !== null));
   const host = serveSupervisorHost(env, vaultPath);
   let boundModel: ModelBindingSummary | null = null;
+  let configuredModel: ModelBindingSummary | null = null;
   let modelConfigError: string | null = null;
+  let modelInspectionNeeded = false;
   try {
-    boundModel = await withDeadline(HEALTH_DEADLINE_MS, () => inspectModelBinding(ctx.vaultPath, env), "model inspection");
-  } catch (error) {
-    // The port's config refusals are fixed text naming the key, never a value.
-    if (error instanceof PortError && error.code === "config_invalid") modelConfigError = clean(error.message);
-    // Existing invalid/unbound model configuration remains an explicit disabled
-    // writer diagnostic. Pending transactions, custody failures, and inspection
-    // deadlines need recovery rather than a silent unbound report.
-    const timedOut = errorText(error).includes("timed out");
-    if (timedOut || (error instanceof Error && "code" in error &&
-        ["transaction_unavailable", "custody_unavailable"].includes(String(error.code)))) {
-      const hint = serveTomlModeHint(vaultPath);
-      problems.push({ page: "-", error: `model configuration inspection unavailable${hint === null ? "" : `: ${hint}`}` });
-    }
+    const rawLlm = readAppModelConfiguration(ctx.vaultPath, () => {}, { reconcile: false }).llm;
+    modelInspectionNeeded = rawLlm !== undefined && rawLlm !== "kizuki.llm.none";
+  } catch {
+    modelInspectionNeeded = true;
   }
-  // Without the daemon's secret this process cannot bind the model, but the
-  // reference is still known, and the daemon's receipts are filed under it.
-  const configuredModel = boundModel ?? configuredModelBinding(ctx.vaultPath);
+  if (modelInspectionNeeded) {
+    const { inspectModelBinding, configuredModelBinding } = await import("../serve-runtime");
+    try {
+      boundModel = await withDeadline(HEALTH_DEADLINE_MS, () => inspectModelBinding(ctx.vaultPath, env), "model inspection");
+    } catch (error) {
+      // The port's config refusals are fixed text naming the key, never a value.
+      if (error instanceof PortError && error.code === "config_invalid") modelConfigError = clean(error.message);
+      // Existing invalid/unbound model configuration remains an explicit disabled
+      // writer diagnostic. Pending transactions, custody failures, and inspection
+      // deadlines need recovery rather than a silent unbound report.
+      const timedOut = errorText(error).includes("timed out");
+      if (timedOut || (error instanceof Error && "code" in error &&
+          ["transaction_unavailable", "custody_unavailable"].includes(String(error.code)))) {
+        const hint = serveTomlModeHint(vaultPath);
+        problems.push({ page: "-", error: `model configuration inspection unavailable${hint === null ? "" : `: ${hint}`}` });
+      }
+    }
+    // Without the daemon's secret this process cannot bind the model, but the
+    // reference is still known, and the daemon's receipts are filed under it.
+    configuredModel = boundModel ?? configuredModelBinding(ctx.vaultPath);
+  }
   const serve = inspectServeDoctor(ctx.db, vaultPath, {
     supervisor: host,
     model_ref: boundModel?.model_ref ?? null,
@@ -615,7 +660,9 @@ async function collect(
     problems.length === 0;
 
   const { live: liveClaims, filed: filedClaims } = readDoctorSampleClaims(ctx.db);
-  const memt = await inspectMemtForDoctor(vaultPath, env);
+  const memt = needsFullMemtDoctor(vaultPath, env)
+    ? await (await import("./memt")).inspectMemtForDoctor(vaultPath, env)
+    : DEFAULT_DOCTOR_MEMT;
 
   return {
     config,

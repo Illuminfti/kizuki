@@ -1,19 +1,46 @@
-import {
-  OWNER,
-  PACKET_PURPOSES,
-  compareRfc3339,
-  isRfc3339,
-  serveContextPacket,
-} from "@kizuki/core";
-import type { ContextPacketArgs, PacketPurpose } from "@kizuki/core";
-import { PACKET_V2_SCHEMA, ENVELOPE_V2_SCHEMA, isWorldWireToken } from "@kizuki/core/world";
-import type { ContextPacketDataV2 } from "@kizuki/core/world";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { compareRfc3339 } from "../../../core/src/agents/time";
+import { OWNER } from "../../../core/src/agents/types";
+import { PACKET_PURPOSES, serveContextPacket } from "../../../core/src/serving/packet";
+import type { ContextPacketArgs, ContextPacketData } from "../../../core/src/serving/packet";
+import type { PacketPurpose } from "../../../core/src/serving/sections";
+import { ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA } from "../../../core/src/serving/types";
+import { PACKET_V2_SCHEMA } from "../../../core/src/serving/v2/context-packet";
+import type { ContextPacketDataV2 } from "../../../core/src/serving/v2/context-packet";
+import { isRfc3339 } from "../../../core/src/util/time";
+import { isWorldWireToken } from "../../../core/src/world/ops/parse";
 import { UsageError, parseArguments } from "../args";
-import { withReadVault, withVault } from "../context";
-import { memtBriefingPort } from "../memt-briefing";
+import { configPath, readConfig } from "../config";
+import { resolveVault, withReadVault, withVault } from "../context";
 import { jsonEnvelope } from "../output";
-import { RESPONSE_CONTRACT_BOUND, RESPONSE_CONTRACT_OPTION, cliResultV2, contractFailure, responseContract, serveV2 } from "../response-contract";
 import type { CliIo, Command, CommandHelpSchema } from "./index";
+
+const RESPONSE_CONTRACT_OPTION = "--response-contract";
+const RESPONSE_CONTRACT_BOUND = `${ENVELOPE_SCHEMA}|${ENVELOPE_V2_SCHEMA}`;
+
+function mayHaveMemtBriefing(vaultPath: string, env: Record<string, string | undefined>): boolean {
+  const disabled = env.KIZUKI_MEMT_ENABLED?.trim().toLowerCase();
+  if (disabled === "0" || disabled === "false") return false;
+  const tomlPath = join(vaultPath, ".kizuki", "serve.toml");
+  let registryPath = join(vaultPath, ".kizuki", "memt", "registry.sqlite");
+  if (existsSync(tomlPath)) {
+    try {
+      const parsed = Bun.TOML.parse(readFileSync(tomlPath, "utf8")) as Record<string, unknown>;
+      const memt = parsed["memt"];
+      if (memt !== null && typeof memt === "object" && !Array.isArray(memt)) {
+        const table = memt as Record<string, unknown>;
+        if (disabled !== "1" && disabled !== "true" && table["enabled"] === false) return false;
+        if (typeof table["registry_path"] === "string" && table["registry_path"].trim().length > 0) {
+          registryPath = table["registry_path"].trim();
+        }
+      }
+    } catch {
+      // Malformed TOML falls through to default registry check.
+    }
+  }
+  return existsSync(registryPath);
+}
 
 function parseBudget(raw: string): number {
   if (!/^[0-9]+$/.test(raw)) throw new UsageError("invalid --budget");
@@ -93,7 +120,7 @@ export const CONTEXT_SCHEMA = {
   },
 } as const satisfies CommandHelpSchema;
 
-type Task = NonNullable<import("@kizuki/core").ContextPacketData["task"]>;
+type Task = NonNullable<ContextPacketData["task"]>;
 
 /** What stderr says about a packet, the same for either serving contract. */
 function reportPacket(
@@ -158,14 +185,20 @@ export const contextCommand: Command = {
       ...window,
     };
 
-    const contract = responseContract(parsed.options);
+    const requestedContract = parsed.options.get(RESPONSE_CONTRACT_OPTION);
+    const contract = requestedContract === ENVELOPE_SCHEMA ? undefined : requestedContract;
     if (contract === ENVELOPE_V2_SCHEMA && taskEvent !== undefined) throw new UsageError("use --task-event-version TOKEN under v2");
     if (contract !== ENVELOPE_V2_SCHEMA && taskVersion !== undefined) throw new UsageError("--task-event-version requires kizuki.envelope/v2");
+    const resolvedVault = resolveVault(io.env, readConfig(configPath(io.env)), io.vaultOverride);
+    const memtBriefing = mayHaveMemtBriefing(resolvedVault, io.env)
+      ? (await import("../memt-briefing")).memtBriefingPort(io.env)
+      : undefined;
     // The scoped envelope issues its principal reference, which is a ledger write.
     if (contract !== undefined) {
+      const { cliResultV2, contractFailure, serveV2 } = await import("../response-contract");
       return withVault(io, async (ctx) => {
         const envelope = await serveV2(
-          { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, memtBriefing: memtBriefingPort(io.env), ...(ctx.retrieval === undefined ? {} : { retrieval: ctx.retrieval }), ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}) },
+          { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, ...(memtBriefing === undefined ? {} : { memtBriefing }), ...(ctx.retrieval === undefined ? {} : { retrieval: ctx.retrieval }), ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}) },
           "context_packet",
           { ...request, ...(taskVersion === undefined ? {} : { taskEventVersion: { kind: "event_version", token: taskVersion } }) },
           contract,
@@ -183,7 +216,7 @@ export const contextCommand: Command = {
 
     return withReadVault(io, async (ctx) => {
       const envelope = await serveContextPacket(
-        { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, memtBriefing: memtBriefingPort(io.env), ...(ctx.retrieval === undefined ? {} : { retrieval: ctx.retrieval }), ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}) },
+        { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, ...(memtBriefing === undefined ? {} : { memtBriefing }), ...(ctx.retrieval === undefined ? {} : { retrieval: ctx.retrieval }), ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}) },
         request,
       );
       ctx.assertCurrent();

@@ -1,12 +1,19 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import {
-  ENVELOPE_SCHEMA, EVENT_LIMITS, SERVE_PID_PATH, SERVE_TOKEN_PATH, ServeError, assertVaultControl, isPlainObject,
-  readServeEndpoint, readServeProcessMarker,
-  type serveHealth, type serveSearch, type serveWorldView,
-} from "@kizuki/core";
-import { ENVELOPE_V2_SCHEMA, isWorldWireToken, unsupportedContract, type EnvelopeV2 } from "@kizuki/core/world";
-import { fetchTransport, type TransportRequest } from "@kizuki/llm";
+import { EVENT_LIMITS } from "../../../core/src/contracts/event";
+import { readServeEndpoint } from "../../../core/src/serve/endpoint";
+import { readServeProcessMarker } from "../../../core/src/serve/process-marker";
+import { SERVE_PID_PATH, SERVE_TOKEN_PATH } from "../../../core/src/serve/types";
+import { unsupportedContract } from "../../../core/src/serving/contract";
+import type { serveHealth } from "../../../core/src/serving/health";
+import type { serveSearch } from "../../../core/src/serving/search";
+import { ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA, ServeError } from "../../../core/src/serving/types";
+import type { EnvelopeV2 } from "../../../core/src/serving/types";
+import type { serveWorldView } from "../../../core/src/serving/world-view";
+import { isPlainObject } from "../../../core/src/util/validate";
+import { assertVaultControl } from "../../../core/src/vault/init";
+import { isWorldWireToken } from "../../../core/src/world/ops/parse";
+import type { TransportRequest, TransportResult } from "@kizuki/llm";
 import { configPath, readConfig } from "../config";
 import { resolveVault } from "../context";
 import { tokenResolver } from "../secrets";
@@ -16,6 +23,48 @@ type SearchResult = Awaited<ReturnType<typeof serveSearch<typeof ENVELOPE_SCHEMA
 type HealthResult = ReturnType<typeof serveHealth<typeof ENVELOPE_SCHEMA>>;
 type SearchRequest = Parameters<typeof serveSearch>[1];
 const ENVELOPE_BYTES = 8 * 1024 * 1024;
+
+export const DEFAULT_DAEMON_READ_TIMEOUT_MS = 3_000;
+export const MIN_DAEMON_READ_TIMEOUT_MS = 100;
+export const MAX_DAEMON_READ_TIMEOUT_MS = 30_000;
+
+export type DaemonReadUnavailableReason = "timeout" | "network" | "http" | "transport";
+
+export class DaemonReadUnavailableError extends Error {
+  override name = "DaemonReadUnavailableError";
+  readonly reason: DaemonReadUnavailableReason;
+  readonly timeoutMs: number;
+  readonly status?: number;
+  /** True only when the loopback daemon could not be reached or timed out, never on an explicit refusal. */
+  readonly fallbackEligible: boolean;
+
+  constructor(
+    reason: DaemonReadUnavailableReason,
+    timeoutMs: number,
+    options: { status?: number; failure?: string } = {},
+  ) {
+    const detail = reason === "timeout"
+      ? `daemon read unavailable (timed out after ${timeoutMs}ms); retry`
+      : reason === "network"
+        ? "daemon read unavailable (endpoint unreachable); retry"
+        : reason === "http"
+          ? `daemon read unavailable (http ${options.status ?? "error"}); retry`
+          : `daemon read unavailable (${options.failure ?? "transport"}); retry`;
+    super(detail);
+    this.reason = reason;
+    this.timeoutMs = timeoutMs;
+    if (options.status !== undefined) this.status = options.status;
+    this.fallbackEligible = reason === "timeout" || reason === "network";
+  }
+}
+
+export function resolveDaemonReadTimeoutMs(env: Record<string, string | undefined>): number {
+  const raw = env.KIZUKI_DAEMON_READ_TIMEOUT_MS?.trim();
+  if (raw === undefined || !/^[0-9]+$/.test(raw)) return DEFAULT_DAEMON_READ_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) return DEFAULT_DAEMON_READ_TIMEOUT_MS;
+  return Math.min(MAX_DAEMON_READ_TIMEOUT_MS, Math.max(MIN_DAEMON_READ_TIMEOUT_MS, parsed));
+}
 
 function searchResponseBytes(args: SearchRequest): number {
   if (!args.full_text || args.scope === "canon") return ENVELOPE_BYTES;
@@ -49,7 +98,8 @@ function currentEndpoint(vault: string) {
 }
 
 /** Bun selects its ambient proxy when fetch starts, before it yields. */
-function postLoopback(request: TransportRequest, host: string) {
+async function postLoopback(request: TransportRequest, host: string): Promise<TransportResult> {
+  const { fetchTransport } = await import("@kizuki/llm");
   const original = { no_proxy: process.env.no_proxy, NO_PROXY: process.env.NO_PROXY };
   const names = ["no_proxy", "NO_PROXY"] as const;
   try {
@@ -58,7 +108,7 @@ function postLoopback(request: TransportRequest, host: string) {
       bypass.add(host === "::1" ? "[::1]" : host);
       process.env[name] = [...bypass].join(",");
     }
-    return fetchTransport(request);
+    return await fetchTransport(request);
   } finally {
     for (const name of names) {
       if (original[name] === undefined) delete process.env[name];
@@ -73,6 +123,7 @@ export function liveReadDaemon(io: CliIo): DaemonReader | undefined {
   const selected = currentEndpoint(vaultPath);
   if (!selected) return undefined;
   const { url, instance, host } = selected;
+  const timeoutMs = resolveDaemonReadTimeoutMs(io.env);
   function assertCurrent(): void {
     const current = currentEndpoint(vaultPath);
     if (current?.instance !== instance || current.url !== url) throw new Error("daemon endpoint changed during read; retry");
@@ -86,7 +137,7 @@ export function liveReadDaemon(io: CliIo): DaemonReader | undefined {
     const route = tool === "system_health" ? "health" : tool;
     const response = await postLoopback({
       url: `${url}/v1/${route}`, api_key: bearer, body: { args, response_contract: contract },
-      timeout_ms: 10_000, max_response_bytes: maxBytes,
+      timeout_ms: timeoutMs, max_response_bytes: maxBytes,
     }, host);
     assertCurrent();
     if (!response.ok) {
@@ -94,8 +145,15 @@ export function liveReadDaemon(io: CliIo): DaemonReader | undefined {
         if (response.status === 400 && contract !== ENVELOPE_SCHEMA && contract !== ENVELOPE_V2_SCHEMA) throw unsupportedContract();
         if (response.status === 400 && tool === "world_view") throw new ServeError("invalid_arguments", "daemon refused world read");
         if (response.status === 401 || response.status === 403) throw new Error("daemon read authorization refused");
+        throw new DaemonReadUnavailableError("http", timeoutMs, { status: response.status });
       }
-      throw new Error("daemon read unavailable; retry");
+      if (response.failure === "timeout") {
+        throw new DaemonReadUnavailableError("timeout", timeoutMs, { failure: response.failure });
+      }
+      if (response.failure === "network") {
+        throw new DaemonReadUnavailableError("network", timeoutMs, { failure: response.failure });
+      }
+      throw new DaemonReadUnavailableError("transport", timeoutMs, { failure: response.failure });
     }
     const envelope = isPlainObject(response.body) && response.body.ok === true ? response.body.value : undefined;
     if (!isPlainObject(envelope) || envelope.schema !== contract || envelope.tool !== tool ||

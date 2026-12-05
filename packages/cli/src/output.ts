@@ -1,6 +1,6 @@
 import { writeSync } from "node:fs";
-import { sanitize } from "@kizuki/tui";
-import type { RunResult } from "@kizuki/core";
+import { sanitize } from "../../core/src/terminal-text";
+import type { RunResult } from "../../core/src/ingest/run";
 
 export type CliJsonStatus = "ok" | "degraded" | "error";
 

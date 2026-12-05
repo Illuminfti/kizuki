@@ -1,9 +1,14 @@
-import { OWNER, ServeError, serveWorldView } from "@kizuki/core";
-import { WorldViewError, isWorldWireToken } from "@kizuki/core/world";
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
+import { OWNER } from "../../../core/src/agents/types";
+import { ServeError } from "../../../core/src/serving/types";
+import { serveWorldView } from "../../../core/src/serving/world-view";
+import { isWorldWireToken } from "../../../core/src/world/ops/parse";
+import { WorldViewError } from "../../../core/src/world/ops/types";
 import { UsageError, parseArguments } from "../args";
-import { withReadVault, withVault } from "../context";
+import { configPath, readConfig } from "../config";
+import { resolveVault, withReadVault, withVault } from "../context";
 import { jsonEnvelope } from "../output";
-import { liveReadDaemon } from "./daemon-read";
 import type { CliIo, Command, CommandHelpSchema } from "./index";
 import { WORLD_CLI_OPS } from "./world/ops";
 import type { WorldCliEntry } from "./world/ops";
@@ -49,7 +54,9 @@ export function createWorldCommand(entries: readonly WorldCliEntry[]): Command {
         if ((op.name !== "concept" && op.name !== "situation") || prior !== undefined) throw new UsageError(usage);
         input = { operation: "share", of: { operation: op.name, [op.name]: built[op.name] }, valid: built.valid, knownAt: built.knownAt };
       }
-      const daemon = liveReadDaemon(io);
+      const resolvedVault = resolveVault(io.env, readConfig(configPath(io.env)), io.vaultOverride);
+      const hasEndpoint = lstatSync(join(resolvedVault, ".kizuki", "serve.endpoint"), { throwIfNoEntry: false }) !== undefined;
+      const daemon = hasEndpoint ? (await import("./daemon-read")).liveReadDaemon(io) : undefined;
       try {
         // The writer issuing the view references lives with the process serving the view.
         const envelope = daemon === undefined

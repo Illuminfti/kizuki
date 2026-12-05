@@ -1,7 +1,9 @@
-import { ENVELOPE_SCHEMA, ServeError, scopedWriterRefusal, dispatchServeTool } from "@kizuki/core";
-import type { ServeContext, Tool } from "@kizuki/core";
-import { ENVELOPE_V2_SCHEMA, unsupportedContract } from "@kizuki/core/world";
-import type { EnvelopeV2 } from "@kizuki/core/world";
+import type { Tool } from "../../core/src/agents/types";
+import { unsupportedContract } from "../../core/src/serving/contract";
+import { dispatchServeTool } from "../../core/src/serving/dispatch";
+import { ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA, ServeError } from "../../core/src/serving/types";
+import type { EnvelopeV2, ServeContext } from "../../core/src/serving/types";
+import { scopedWriterRefusal } from "../../core/src/serving/v2/writer-refusal";
 import type { CliIo } from "./commands/index";
 
 export const RESPONSE_CONTRACT_OPTION = "--response-contract";

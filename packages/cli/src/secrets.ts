@@ -1,7 +1,8 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { parseSecretRef, scopedSecretResolver } from "@kizuki/core";
-import type { SecretResolver } from "@kizuki/core";
+import { parseSecretRef } from "../../core/src/contracts/secret-ref";
+import type { SecretResolver } from "../../core/src/contracts/connector";
+import { scopedSecretResolver } from "../../core/src/ledger/secret-scope";
 
 const MAX_SECRET_BYTES = 16_384;
 

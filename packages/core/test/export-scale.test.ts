@@ -137,3 +137,71 @@ test("malformed backup canon limits refuse publication without echoing untrusted
     expect(readdirSync(root).filter(name => name.endsWith(".partial"))).toEqual([]);
   } finally { db.close(); }
 });
+
+test("export still rejects disallowed event fields and tampered small JSONL streams after scale optimizations", () => {
+  const root = mkdtempSync(join(tmpdir(), "kizuki-export-regression-"));
+  dirs.push(root);
+  const vault = join(root, "vault");
+  initVault(vault);
+  const db = openLedger(join(vault, ".kizuki", "kizuki.db"));
+  try {
+    const key = ulid();
+    registerConnection(db, "kizuki.fixture", key);
+    setSourceGrant(db, {
+      source_key: key,
+      expected_revision: 0,
+      operation_id: "grant-full",
+      policy,
+    });
+    db.transaction(() => {
+      for (let i = 0; i < 64; i++) {
+        const res = accept(
+          db,
+          {
+            ...validEvent(),
+            connector_id: "kizuki.fixture",
+            source_record_id: `rec-${i}`,
+            text: `Synthetic record ${i}`,
+            subjects: i === 63 ? [{ subject_id: "person:ada", role: "from", display_name: "Ada" }] : [],
+            attachments: [],
+            metadata: {},
+          },
+          { source: { source_key: key, expected_revision: 1 } },
+        );
+        if (res.status !== "stored") throw new Error("expected stored");
+      }
+    })();
+
+    // Narrow the grant to disallow subjects: SQL disallowed-field check must still refuse export.
+    setSourceGrant(db, {
+      source_key: key,
+      expected_revision: 1,
+      operation_id: "grant-no-subjects",
+      policy: { ...policy, allowed_fields: ["text"] },
+    });
+    expect(() => exportVault(db, vault, join(root, "refused-backup"))).toThrow();
+    expect(existsSync(join(root, "refused-backup"))).toBe(false);
+
+    // Re-allow subjects, export cleanly, and verify small-stream tamper detection + zero temp spool leakage.
+    setSourceGrant(db, {
+      source_key: key,
+      expected_revision: 2,
+      operation_id: "grant-restore-subjects",
+      policy,
+    });
+    const backup = join(root, "good-backup");
+    exportVault(db, vault, backup);
+    const spoolsBefore = readdirSync(tmpdir()).filter(name => name.startsWith("kizuki-restore-jsonl-"));
+    const restored = join(root, "restored-ok");
+    const report = restoreVault(backup, restored);
+    expect(report.events).toBe(64);
+    expect(readdirSync(tmpdir()).filter(name => name.startsWith("kizuki-restore-jsonl-"))).toEqual(spoolsBefore);
+
+    // Tamper a small stream (<= 128 KiB, verified in-memory) without updating manifest hash.
+    const grantsFile = join(backup, "ledger", "source_grants.jsonl");
+    const original = readFileSync(grantsFile);
+    writeFileSync(grantsFile, Buffer.concat([original, Buffer.from(" ")]));
+    expect(() => restoreVault(backup, join(root, "restored-tampered"))).toThrow();
+    expect(existsSync(join(root, "restored-tampered"))).toBe(false);
+  } finally { db.close(); }
+});

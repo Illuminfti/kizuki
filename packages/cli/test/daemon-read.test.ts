@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { readBootId, startServeHttp } from "@kizuki/core";
 import { openLedger } from "@kizuki/core/testing";
 import { storedEvent } from "../../core/test/search/helpers";
+import { startFakeEndpoint } from "../../llm/test/fake-endpoint";
 import { refreshDerived } from "../src/derived";
-import { liveReadDaemon } from "../src/commands/daemon-read";
+import { DaemonReadUnavailableError, liveReadDaemon } from "../src/commands/daemon-read";
 import { createHelpers } from "./helpers";
 
 const h = createHelpers();
@@ -92,4 +93,84 @@ test("proxied full-text search preserves complete ledger hits beyond eight MiB",
     expect(hits).toHaveLength(9);
     expect(hits.every(hit => hit.snippet === text)).toBe(true);
   } finally { await server.stop(); db.close(); }
+}, 30_000);
+
+test("stalled or unreachable daemon HTTP bounds timeout and falls back cleanly for query without replaying HTTP errors", async () => {
+  const { vault, env } = h.tempVault();
+  const control = join(vault, ".kizuki");
+  const db = openLedger(join(control, "kizuki.db"));
+  try {
+    storedEvent(db, "stalled-daemon-hit", { text: "saffron fallback resilience check" });
+    refreshDerived(db, vault);
+  } finally { db.close(); }
+
+  const token = `kzs_${randomBytes(32).toString("base64url")}`;
+  writeFileSync(join(control, "serve.token"), token, { mode: 0o600 });
+
+  const stalledServer = startFakeEndpoint(() => new Promise<Response>(() => {}));
+  const port = Number(new URL(stalledServer.origin).port);
+
+  try {
+    publishEndpoint(control, { host: "127.0.0.1", port });
+    const boundedEnv = { ...env, KIZUKI_DAEMON_READ_TIMEOUT_MS: "250" };
+
+    // 1. Direct reader enforces bounded timeout and marks transport timeout fallback-eligible.
+    const reader = liveReadDaemon({
+      env: boundedEnv, vaultOverride: vault, stdinIsTTY: false, stdoutIsTTY: false,
+      stderrIsTTY: false, out() {}, err() {}, prompt: async () => "",
+    })!;
+    const t0 = performance.now();
+    let caught: unknown;
+    try { await reader.health(); } catch (error) { caught = error; }
+    const elapsedMs = performance.now() - t0;
+    expect(caught).toBeInstanceOf(DaemonReadUnavailableError);
+    expect((caught as DaemonReadUnavailableError).reason).toBe("timeout");
+    expect((caught as DaemonReadUnavailableError).fallbackEligible).toBe(true);
+    expect((caught as Error).message).toContain("timed out after 250ms");
+    expect(elapsedMs).toBeLessThan(2_500);
+
+    // 2. Live CLI `query` falls back to the audited local SQLite lexical floor and labels degradation.
+    const queryStart = performance.now();
+    const fallback = await h.runCliAsync(boundedEnv, "query", "saffron", "--json");
+    expect(performance.now() - queryStart).toBeLessThan(4_000);
+    expect(fallback.exitCode, fallback.stderr).toBe(0);
+    expect(fallback.stderr).toContain("degraded=daemon-read-unavailable");
+    const parsed = JSON.parse(fallback.stdout);
+    expect(parsed.status).toBe("degraded");
+    expect(parsed.degraded).toContain("daemon-read-unavailable");
+    expect(parsed.data.hits).toContainEqual(expect.objectContaining({ snippet: "saffron fallback resilience check" }));
+
+    // 3. `serve health` against a stalled daemon fails fast instead of fabricating a healthy daemon reply.
+    const health = await h.runCliAsync(boundedEnv, "serve", "health", "--json");
+    expect(health.exitCode).toBe(1);
+    expect(health.stderr).toContain("timed out after 250ms");
+
+    // 4. An explicit HTTP 500 from a live daemon is NOT fallback-eligible and never replays locally.
+    stalledServer.reply = () => new Response(JSON.stringify({ ok: false, error: "internal" }), {
+      status: 500,
+      headers: { "content-type": "application/json" },
+    });
+    let httpErr: unknown;
+    try { await reader.search({ query: "saffron", scope: "all", limit: 10 }); } catch (error) { httpErr = error; }
+    expect(httpErr).toBeInstanceOf(DaemonReadUnavailableError);
+    expect((httpErr as DaemonReadUnavailableError).reason).toBe("http");
+    expect((httpErr as DaemonReadUnavailableError).fallbackEligible).toBe(false);
+    const failedQuery = await h.runCliAsync(boundedEnv, "query", "saffron", "--json");
+    expect(failedQuery.exitCode).toBe(1);
+    expect(failedQuery.stdout).toBe("");
+    expect(failedQuery.stderr).toContain("http 500");
+
+    // 5. Unreachable loopback port (ECONNREFUSED) is fallback-eligible for query.
+    stalledServer.stop();
+    let netErr: unknown;
+    try { await reader.health(); } catch (error) { netErr = error; }
+    expect(netErr).toBeInstanceOf(DaemonReadUnavailableError);
+    expect((netErr as DaemonReadUnavailableError).reason).toBe("network");
+    expect((netErr as DaemonReadUnavailableError).fallbackEligible).toBe(true);
+    const netFallback = await h.runCliAsync(boundedEnv, "query", "saffron", "--json");
+    expect(netFallback.exitCode, netFallback.stderr).toBe(0);
+    expect(JSON.parse(netFallback.stdout).degraded).toContain("daemon-read-unavailable");
+  } finally {
+    stalledServer.stop();
+  }
 }, 30_000);

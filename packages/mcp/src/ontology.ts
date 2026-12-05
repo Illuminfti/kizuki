@@ -35,40 +35,8 @@ import type {
   OntologyTerm,
 } from "@kizuki/ontology";
 
-export const ONTOLOGY_TOOL_NAMES = [
-  "ontology_status",
-  "ontology_search",
-  "ontology_check_answerable",
-  "ontology_certify",
-] as const;
-
-export type OntologyToolName = (typeof ONTOLOGY_TOOL_NAMES)[number];
-
-export function isOntologyToolName(name: string): name is OntologyToolName {
-  return (ONTOLOGY_TOOL_NAMES as readonly string[]).includes(name);
-}
-
-/**
- * Zero-widening derived grants: every ontology tool is authorized strictly by
- * existing core grants already held by the principal.
- */
-export function ontologyToolAllowed(
-  principal: Principal,
-  tool: OntologyToolName,
-): boolean {
-  if (principal.kind === "owner") return true;
-  const grant = principal.grant;
-  switch (tool) {
-    case "ontology_status":
-      return toolAllowed(grant, "system_health");
-    case "ontology_search":
-      return toolAllowed(grant, "search") && toolAllowed(grant, "context_packet");
-    case "ontology_check_answerable":
-      return toolAllowed(grant, "search") && toolAllowed(grant, "context_packet");
-    case "ontology_certify":
-      return toolAllowed(grant, "propose");
-  }
-}
+import { ONTOLOGY_TOOL_NAMES, isOntologyToolName, ontologyToolAllowed, type OntologyToolName } from "./tool-policy";
+export { ONTOLOGY_TOOL_NAMES, isOntologyToolName, ontologyToolAllowed, type OntologyToolName };
 
 function assertNoActivePurgeDiscovery(db: Database): void {
   const hasTable =
