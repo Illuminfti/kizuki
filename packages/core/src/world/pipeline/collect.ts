@@ -11,7 +11,8 @@ import { activeWorldRegistry } from "../../contracts/world-vocabulary";
 import { authorizedClaimSql } from "../policy-sql";
 import { knownPermittedAndUnheldSql, knownValidSql } from "../known/cutoff";
 import { recordWorldDependencies } from "../dependencies";
-import { eligibleWorldClaim, type Eligible } from "./eligible";
+import { identityGrouper } from "../identity";
+import { eligibleWorldClaim, prefetchWorldClaims, type Eligible } from "./eligible";
 import { claimVisibleSql, MAX_CARD_RELATIONS, WorldProjectionBudgetError, type ReadFrame } from "./frame";
 import { group, type Cluster, type Grouper } from "./group";
 
@@ -171,6 +172,9 @@ export function collectCard(
     frame.collectorOverflow = previousOverflow;
   }
   frame.stats.rowsExamined += candidates.length;
+  if (frame.cutoff.kind === "current" && candidates.length > 1) {
+    prefetchWorldClaims(frame.ctx, candidates, frame.budget);
+  }
   const items: Eligible[] = [];
   let overflow = collectorOverflow;
   for (const claimId of candidates) {
@@ -233,7 +237,7 @@ export function scanMatches(
   const { ctx, valid } = frame;
   const found: { handle: string; labels: string[] }[] = [];
   const wanted = foldLabel(label);
-  const preview = createRedactor(ctx.principal);
+  const preview = wanted.length > 0 ? createRedactor(ctx.principal) : null;
   let traversal = false;
   let next = false;
   let budgetSpent = false;
@@ -245,6 +249,37 @@ export function scanMatches(
   const admitted = knownPermittedAndUnheldSql(ctx, "base", cutoff),
     claim = authorizedClaimSql(ctx),
     time = knownValidSql(valid, cutoff);
+  const checkIdentity =
+    frame.cutoff.kind === "current" &&
+    groupers.length === 1 &&
+    groupers[0] === identityGrouper;
+  let skipIdentityGrouping = false;
+  let hasReportedAliases = false;
+  if (checkIdentity && wanted.length > 0) {
+    const flags = ctx.db
+      .query<{ has_ident: number; has_alias: number }, [string]>(
+        `SELECT
+           EXISTS(SELECT 1 FROM claim_v2_semantics WHERE discriminator='assertion' AND predicate IN ('concept.same_as','concept.distinguished_from')) AS has_ident,
+           EXISTS(SELECT 1 FROM claim_v2_semantics WHERE discriminator='assertion' AND predicate=? AND json_extract(payload,'$.perspective.mode')='reported') AS has_alias`,
+      )
+      .get(kind.labelPredicate)!;
+    skipIdentityGrouping = flags.has_ident === 0;
+    hasReportedAliases = flags.has_alias === 1;
+  } else if (checkIdentity) {
+    skipIdentityGrouping =
+      ctx.db
+        .query<{ found: number }, []>(
+          "SELECT 1 AS found FROM claim_v2_semantics WHERE discriminator='assertion' AND predicate IN ('concept.same_as','concept.distinguished_from') LIMIT 1",
+        )
+        .get() === null;
+  } else if (wanted.length > 0) {
+    hasReportedAliases =
+      ctx.db
+        .query<{ found: number }, [string]>(
+          "SELECT 1 AS found FROM claim_v2_semantics WHERE discriminator='assertion' AND predicate=? AND json_extract(payload,'$.perspective.mode')='reported' LIMIT 1",
+        )
+        .get(kind.labelPredicate) !== null;
+  }
   const related = filter === undefined ? null : {
     sql: `c.subject_kind=b.raw_kind AND c.subject_id=b.raw_id
       AND coalesce(json_extract(c.payload,'$.subject.namespace'),'')=b.raw_namespace
@@ -277,15 +312,43 @@ export function scanMatches(
   >(`SELECT b.handle_id ${joins} WHERE b.handle_id>? AND ${classification}
     GROUP BY b.handle_id ORDER BY b.handle_id LIMIT ${DISCOVERY_SCAN}`);
 
-  const candidates = ctx.db.query<{ claim_id: string }, (string | number)[]>(
-    `SELECT c.claim_id ${joins}
-      WHERE b.handle_id=? AND c.discriminator='assertion' AND c.predicate IN ('world.kind',?)
-      AND c.polarity='positive' AND json_extract(c.payload,'$.perspective.mode')='asserted'
-      AND ${claimVisibleSql(frame, "base")} AND ${claim.sql} AND ${time.sql}
-      AND ${admitted.sql}
-      ORDER BY CASE c.predicate WHEN 'world.kind' THEN 0 ELSE 1 END,c.claim_id LIMIT ${MAX_CARD_RELATIONS + 1}`,
-  );
-  const aliasCandidates = wanted.length === 0 ? null : ctx.db.query<{ claim_id: string }, (string | number)[]>(
+  let candidatesStmt: ReturnType<typeof ctx.db.query<{ claim_id: string }, (string | number)[]>> | null = null;
+  const getCandidatesStmt = () => {
+    if (candidatesStmt === null) {
+      candidatesStmt = ctx.db.query<{ claim_id: string }, (string | number)[]>(
+        `SELECT c.claim_id ${joins}
+          WHERE b.handle_id=? AND c.discriminator='assertion' AND c.predicate IN ('world.kind',?)
+          AND c.polarity='positive' AND json_extract(c.payload,'$.perspective.mode')='asserted'
+          AND ${claimVisibleSql(frame, "base")} AND ${claim.sql} AND ${time.sql}
+          AND ${admitted.sql}
+          ORDER BY CASE c.predicate WHEN 'world.kind' THEN 0 ELSE 1 END,c.claim_id LIMIT ${MAX_CARD_RELATIONS + 1}`,
+      );
+    }
+    return candidatesStmt;
+  };
+  let batchCandidatesStmt: ReturnType<typeof ctx.db.query<{ handle_id: string; claim_id: string }, (string | number)[]>> | null = null;
+  const getBatchCandidatesStmt = () => {
+    if (batchCandidatesStmt === null) {
+      batchCandidatesStmt = ctx.db.query<{ handle_id: string; claim_id: string }, (string | number)[]>(
+        `SELECT handle_id, claim_id FROM (
+          SELECT b.handle_id AS handle_id, c.claim_id AS claim_id,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY b.handle_id
+                   ORDER BY CASE c.predicate WHEN 'world.kind' THEN 0 ELSE 1 END, c.claim_id
+                 ) AS rn
+          ${joins}
+          WHERE b.handle_id IN (SELECT value FROM json_each(?))
+            AND c.discriminator='assertion' AND c.predicate IN ('world.kind',?)
+            AND c.polarity='positive' AND json_extract(c.payload,'$.perspective.mode')='asserted'
+            AND ${claimVisibleSql(frame, "base")} AND ${claim.sql} AND ${time.sql}
+            AND ${admitted.sql}
+        ) WHERE rn <= ${MAX_CARD_RELATIONS + 1}`,
+      );
+    }
+    return batchCandidatesStmt;
+  };
+  const prefetchedCandidates = new Map<string, { claim_id: string }[]>();
+  const aliasCandidates = !hasReportedAliases ? null : ctx.db.query<{ claim_id: string }, (string | number)[]>(
     `SELECT c.claim_id ${joins}
       WHERE b.handle_id=? AND c.discriminator='assertion' AND c.predicate=? AND c.polarity='positive'
       AND json_extract(c.payload,'$.perspective.mode')='reported'
@@ -298,7 +361,9 @@ export function scanMatches(
   const cache = new Map<string, { labels: string[]; searchAliases: string[]; overflow: boolean } | null>();
   const matchOf = (handle: string) => {
     if (cache.has(handle)) return cache.get(handle)!;
-    const rows = candidates.all(handle, kind.labelPredicate, ...claim.bindings, ...time.bindings, ...admitted.bindings);
+    const rows =
+      prefetchedCandidates.get(handle) ??
+      getCandidatesStmt().all(handle, kind.labelPredicate, ...claim.bindings, ...time.bindings, ...admitted.bindings);
     const aliasRows = aliasCandidates?.all(handle, kind.labelPredicate, ...claim.bindings, ...time.bindings,
       ...admitted.bindings) ?? [];
     frame.stats.rowsExamined += rows.length + aliasRows.length;
@@ -341,16 +406,57 @@ export function scanMatches(
 
   // A grouper may propose handles, never authorize them. Apply the same claim
   // and support policy before limiting members or reading any of their labels.
-  const grouped = ctx.db.query<{ handle_id: string }, (string | number)[]>(
-    `SELECT b.handle_id ${joins} WHERE b.handle_id IN (SELECT value FROM json_each(?)) AND ${classification}
-      GROUP BY b.handle_id ORDER BY b.handle_id LIMIT 257`,
-  );
+  let groupedStmt: ReturnType<typeof ctx.db.query<{ handle_id: string }, (string | number)[]>> | null = null;
+  const getGroupedStmt = () => {
+    if (groupedStmt === null) {
+      groupedStmt = ctx.db.query<{ handle_id: string }, (string | number)[]>(
+        `SELECT b.handle_id ${joins} WHERE b.handle_id IN (SELECT value FROM json_each(?)) AND ${classification}
+          GROUP BY b.handle_id ORDER BY b.handle_id LIMIT 257`,
+      );
+    }
+    return groupedStmt;
+  };
   scanning: for (;;) {
     const rows = scan.all(position, ...policyBindings);
-    for (const row of rows) {
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const row = rows[rowIndex]!;
       if (scanned === scanBudget) {
         budgetSpent = true;
         break scanning;
+      }
+      if (!prefetchedCandidates.has(row.handle_id) && !cache.has(row.handle_id)) {
+        const remainingBudget = scanBudget - scanned;
+        const maxChunk = wanted.length === 0
+          ? Math.min(32, remainingBudget, Math.max(1, MAX_WORLD_MATCHES + 1 - found.length))
+          : Math.min(32, remainingBudget);
+        if (maxChunk > 1 && rows.length - rowIndex > 1) {
+          const chunkEnd = Math.min(rows.length, rowIndex + maxChunk);
+          const chunkIds: string[] = [];
+          for (let j = rowIndex; j < chunkEnd; j++) {
+            const id = rows[j]!.handle_id;
+            if (!prefetchedCandidates.has(id) && !cache.has(id)) {
+              chunkIds.push(id);
+              prefetchedCandidates.set(id, []);
+            }
+          }
+          if (chunkIds.length > 0) {
+            const fetched = getBatchCandidatesStmt().all(
+              JSON.stringify(chunkIds),
+              kind.labelPredicate,
+              ...claim.bindings,
+              ...time.bindings,
+              ...admitted.bindings,
+            );
+            const claimIdsToPrefetch: string[] = [];
+            for (const item of fetched) {
+              prefetchedCandidates.get(item.handle_id)?.push({ claim_id: item.claim_id });
+              claimIdsToPrefetch.push(item.claim_id);
+            }
+            if (frame.cutoff.kind === "current" && claimIdsToPrefetch.length > 1) {
+              prefetchWorldClaims(ctx, claimIdsToPrefetch, frame.budget);
+            }
+          }
+        }
       }
       scanned += 1;
       frame.stats.rowsExamined += 1;
@@ -362,34 +468,40 @@ export function scanMatches(
       let searchAliases = own.searchAliases;
       let overflow = own.overflow;
       if (groupers.length > 0) {
-        const proposed = group(frame, row.handle_id, groupers);
-        overflow ||= proposed.overflow === true;
-        if (proposed.members.length === 1 && proposed.members[0] === row.handle_id) {
+        if (skipIdentityGrouping) {
           frame.stats.rowsExamined += 1;
           if (labels.length > MAX_MATCH_LABELS || (wanted.length > 0 && labels.length + searchAliases.length > MAX_MATCH_LABELS))
             throw new WorldProjectionBudgetError();
         } else {
-          const members = grouped.all(JSON.stringify(proposed.members), ...policyBindings);
-          frame.stats.rowsExamined += members.length;
-          if (members.length > 256) throw new WorldProjectionBudgetError();
-          const eligible = members.flatMap((member) => {
-            const match = matchOf(member.handle_id);
-            return match === null ? [] : [{ handle: member.handle_id, ...match }];
-          });
-          // The smallest authorized member represents the cluster on every page.
-          // Its wire token is still local to the reader's namespace.
-          if (eligible[0]?.handle !== row.handle_id) continue;
-          if (eligible.reduce((count, member) => count + member.labels.length, 0) > MAX_MATCH_LABELS)
-            throw new WorldProjectionBudgetError();
-          labels = eligible.flatMap((member) => member.labels);
-          searchAliases = eligible.flatMap((member) => member.searchAliases);
-          if (wanted.length > 0 && labels.length + searchAliases.length > MAX_MATCH_LABELS)
-            throw new WorldProjectionBudgetError();
-          overflow ||= eligible.some((member) => member.overflow);
+          const proposed = group(frame, row.handle_id, groupers);
+          overflow ||= proposed.overflow === true;
+          if (proposed.members.length === 1 && proposed.members[0] === row.handle_id) {
+            frame.stats.rowsExamined += 1;
+            if (labels.length > MAX_MATCH_LABELS || (wanted.length > 0 && labels.length + searchAliases.length > MAX_MATCH_LABELS))
+              throw new WorldProjectionBudgetError();
+          } else {
+            const members = getGroupedStmt().all(JSON.stringify(proposed.members), ...policyBindings);
+            frame.stats.rowsExamined += members.length;
+            if (members.length > 256) throw new WorldProjectionBudgetError();
+            const eligible = members.flatMap((member) => {
+              const match = matchOf(member.handle_id);
+              return match === null ? [] : [{ handle: member.handle_id, ...match }];
+            });
+            // The smallest authorized member represents the cluster on every page.
+            // Its wire token is still local to the reader's namespace.
+            if (eligible[0]?.handle !== row.handle_id) continue;
+            if (eligible.reduce((count, member) => count + member.labels.length, 0) > MAX_MATCH_LABELS)
+              throw new WorldProjectionBudgetError();
+            labels = eligible.flatMap((member) => member.labels);
+            searchAliases = eligible.flatMap((member) => member.searchAliases);
+            if (wanted.length > 0 && labels.length + searchAliases.length > MAX_MATCH_LABELS)
+              throw new WorldProjectionBudgetError();
+            overflow ||= eligible.some((member) => member.overflow);
+          }
         }
       }
       if (
-        wanted.length > 0 && ![...labels, ...searchAliases].some((text) => labelMatches(preview.text(text), wanted))
+        wanted.length > 0 && ![...labels, ...searchAliases].some((text) => labelMatches(preview!.text(text), wanted))
       )
         continue;
       if (found.length === MAX_WORLD_MATCHES) {

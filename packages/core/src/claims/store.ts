@@ -443,11 +443,22 @@ function resolveProvenance(db: Database, ids: readonly string[]): void {
   }
 }
 
-function loadEventFacts(db: Database, ids: readonly string[]): EventFacts[] {
+interface LoadedEventFact extends EventFacts {
+  sensitivity_hint: string | null;
+}
+
+function loadEventFacts(db: Database, ids: readonly string[]): LoadedEventFact[] {
+  if (ids.length === 0) return [];
   const placeholders = ids.map(() => "?").join(", ");
   return db
-    .query<EventRow, string[]>(
-      `SELECT * FROM events WHERE event_id IN (${placeholders})`,
+    .query<EventRow & { is_owner_native: number }, string[]>(
+      `SELECT events.*,
+              EXISTS (
+                SELECT 1 FROM native_owner_evidence n
+                 WHERE n.event_id = events.event_id AND n.origin = 'correction'
+              ) AS is_owner_native
+         FROM events
+        WHERE event_id IN (${placeholders})`,
     )
     .all(...ids)
     .map((row) => ({
@@ -455,22 +466,9 @@ function loadEventFacts(db: Database, ids: readonly string[]): EventFacts[] {
       connector_id: row.connector_id,
       text: row.text,
       origin: validateEventOrigin(db, eventFromRow(row, db)).origin,
-      taint: db.query("SELECT 1 FROM native_owner_evidence WHERE event_id=? AND origin='correction'").get(row.event_id) !== null ? "owner" : "untrusted",
+      taint: row.is_owner_native === 1 ? "owner" : "untrusted",
+      sensitivity_hint: row.sensitivity_hint,
     }));
-}
-
-function loadEventSensitivityHints(
-  db: Database,
-  ids: readonly string[],
-): unknown[] {
-  if (ids.length === 0) return [];
-  const placeholders = ids.map(() => "?").join(", ");
-  return db
-    .query<{ sensitivity_hint: string | null }, string[]>(
-      `SELECT sensitivity_hint FROM events WHERE event_id IN (${placeholders})`,
-    )
-    .all(...ids)
-    .map((row) => row.sensitivity_hint);
 }
 
 function insertRow(db: Database, claim: Claim, worldTyped = false): void {
@@ -564,19 +562,37 @@ function findExact(
   visibility?: ClaimVisibility,
   outcomeIdentity?: Claim,
 ): Claim | null {
+  const matchesRow = (row: ClaimRow): Claim | null => {
+    const claim = rowToClaim(row);
+    if (outcomeIdentity !== undefined && (claim.subject !== outcomeIdentity.subject || claim.predicate !== outcomeIdentity.predicate ||
+        claim.object !== outcomeIdentity.object || claim.producer !== outcomeIdentity.producer || claim.polarity !== outcomeIdentity.polarity ||
+        JSON.stringify([...claim.provenance].sort()) !== JSON.stringify([...outcomeIdentity.provenance].sort()))) return null;
+    return (visibility?.canRead(claim) ?? true) ? claim : null;
+  };
+  if (visibility === undefined) {
+    const rows = db
+      .query<ClaimRow, [string, string, string]>(
+        `SELECT * FROM claims
+          WHERE kind = ? AND coalesce(target, '') = ? AND body_hash = ?
+          ORDER BY created_at, claim_id`,
+      )
+      .all(kind, target ?? "", bodyHash);
+    for (const row of rows) {
+      const claim = matchesRow(row);
+      if (claim !== null) return claim;
+    }
+    return null;
+  }
   const statement = db.prepare<ClaimRow, (string | number)[]>(
     `SELECT * FROM claims
       WHERE kind = ? AND coalesce(target, '') = ? AND body_hash = ?
-        ${visibility === undefined ? "" : `AND (${visibility.sql})`}
+        AND (${visibility.sql})
       ORDER BY created_at, claim_id`,
   );
   try {
-    for (const row of statement.iterate(kind, target ?? "", bodyHash, ...(visibility?.bindings ?? []))) {
-      const claim = rowToClaim(row);
-      if (outcomeIdentity !== undefined && (claim.subject !== outcomeIdentity.subject || claim.predicate !== outcomeIdentity.predicate ||
-          claim.object !== outcomeIdentity.object || claim.producer !== outcomeIdentity.producer || claim.polarity !== outcomeIdentity.polarity ||
-          JSON.stringify([...claim.provenance].sort()) !== JSON.stringify([...outcomeIdentity.provenance].sort()))) continue;
-      if (visibility?.canRead(claim) ?? true) return claim;
+    for (const row of statement.iterate(kind, target ?? "", bodyHash, ...visibility.bindings)) {
+      const claim = matchesRow(row);
+      if (claim !== null) return claim;
     }
     return null;
   } finally {
@@ -1588,20 +1604,21 @@ export async function prepareClaimInsert(
         ).get(semanticKey(world.semantic));
       const existingClaim = existing === null ? null : getClaim(io.db, existing.claim_id);
       if (existing !== null && existingClaim === null) throw new ClaimError("schema_invalid", "world semantic parent is missing");
-      const result = applyClaimInsert(io, input, mode, nomineeIds, existingClaim);
+      const loadedOut: { events?: LoadedEventFact[] } = {};
+      const result = applyClaimInsert(io, input, mode, nomineeIds, existingClaim, loadedOut);
       if (world !== null && (result.outcome === "stored" || result.outcome === "contested")) {
         commitClaimV2(io.db, result.outcome === "stored" ? result.claim.claim_id : result.incoming.claim_id, {
           ...world,
           scope: { ...world.scope, ...(io.deny_classes === undefined ? {} : { deny_classes: io.deny_classes }) },
           ...(io.visibility === undefined ? {} : { visibility: io.visibility }),
-          accepted_world: acceptedWorldValues(input, loadEventFacts(io.db, input.provenance)),
+          accepted_world: acceptedWorldValues(input, loadedOut.events ?? loadEventFacts(io.db, input.provenance)),
         });
       } else if (world !== null && result.outcome === "duplicate") {
         commitClaimV2(io.db, result.claim.claim_id, {
           ...world,
           scope: { ...world.scope, ...(io.deny_classes === undefined ? {} : { deny_classes: io.deny_classes }) },
           ...(io.visibility === undefined ? {} : { visibility: io.visibility }),
-          accepted_world: acceptedWorldValues(input, loadEventFacts(io.db, input.provenance)),
+          accepted_world: acceptedWorldValues(input, loadedOut.events ?? loadEventFacts(io.db, input.provenance)),
         });
       }
       return result;
@@ -1616,6 +1633,7 @@ function applyClaimInsert(
   mode: DedupMode,
   semanticNomineeIds: readonly string[],
   worldSemanticMatch: Claim | null = null,
+  loadedOut?: { events?: LoadedEventFact[] },
 ): InsertClaimResult {
   const at = nowOf(io);
   const sourceScope = { owner: canonicalizeProducer(input.producer) !== "model" && !input.producer.startsWith("agent:"), model: canonicalizeProducer(input.producer) === "model", purpose: input.intent === "correct" ? "correction" as const : "derive" as const,
@@ -1652,15 +1670,17 @@ function applyClaimInsert(
       target.frontmatter["x-source-record-id"] as string, pageSource(io.db, target) ?? undefined);
   }
   const events = loadEventFacts(io.db, input.provenance);
+  if (loadedOut !== undefined) loadedOut.events = events;
   const ownerAttested = events.some(event => event.taint === "owner" && event.text === authorityBody);
   const authorityProducer = producer === "owner" && !ownerAttested ? "deterministic" : producer;
   const authorityIntent = input.intent === "correct" && !ownerAttested ? undefined : input.intent;
   const authorityEvents = events.map(event => ({...event, taint: ownerAttested ? event.taint : "untrusted" as const}));
   const incomingConnectors = new Set(events.map((event) => event.connector_id));
   const incomingWindow = { valid_from: input.valid_from ?? at, valid_to: input.valid_to ?? null };
+  const liveForKey = key === null ? [] : liveByKey(io.db, key, io.visibility);
   const hasCorroboration =
     key !== null &&
-    liveByKey(io.db, key, io.visibility).some(
+    liveForKey.some(
       (live) =>
         sourceEventsAllowed(io.db, live.provenance, sourceScope) &&
         externalEvidence(io.db, live.provenance) &&
@@ -1725,7 +1745,7 @@ function applyClaimInsert(
     confidence: assigned.confidence,
     sensitivity: labelClaimSensitivity(io.db, {
       events,
-      event_hints: loadEventSensitivityHints(io.db, input.provenance),
+      event_hints: events.map((event) => event.sensitivity_hint),
       ...(input.sensitivity === undefined
         ? {}
         : input.intent === "correct"
@@ -1779,7 +1799,7 @@ function applyClaimInsert(
   }
 
   const structuralCandidates = [
-    ...(claim.claim_key !== null ? liveByKey(io.db, claim.claim_key, io.visibility) : []),
+    ...liveForKey,
     ...semanticNomineeIds.map(id => getClaim(io.db, id)).filter((candidate): candidate is Claim => candidate !== null && candidate.status === "live" && (io.visibility?.canRead(candidate) ?? true)),
   ];
   const structural = structuralCandidates.find((live) =>
@@ -1796,10 +1816,7 @@ function applyClaimInsert(
     return { outcome: "duplicate", claim: confirmed, dedup: mode };
   }
 
-  const conflicts = (claim.claim_key === null
-    ? []
-    : liveByKey(io.db, claim.claim_key, io.visibility)
-  ).filter((live) =>
+  const conflicts = liveForKey.filter((live) =>
     sourceEventsAllowed(io.db, live.provenance, sourceScope) && externalEvidence(io.db, live.provenance) && claimsConflict(toConflict(claim), toConflict(live, provenanceGone(io.db, live))),
   );
 

@@ -125,12 +125,14 @@ export function assembleMatches<Schema extends string>(
     ref: issueWorldRef(db, frame.ns, "object", handle),
     labels,
   }));
-  const preview = createRedactor(frame.ctx.principal);
-  matches.sort(
-    (a, b) =>
-      preview.text(a.labels[0] ?? "").localeCompare(preview.text(b.labels[0] ?? "")) ||
-      a.ref.token.localeCompare(b.ref.token),
-  );
+  if (matches.length > 1) {
+    const preview = createRedactor(frame.ctx.principal);
+    matches.sort(
+      (a, b) =>
+        preview.text(a.labels[0] ?? "").localeCompare(preview.text(b.labels[0] ?? "")) ||
+        a.ref.token.localeCompare(b.ref.token),
+    );
+  }
   const dark = first && scan.visibleHandles === 0 && !populationEnabled(kind);
   const result = {
     schema,
