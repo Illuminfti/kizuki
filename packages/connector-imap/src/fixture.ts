@@ -1,5 +1,6 @@
 import type { CaptureEventInput } from "@kizuki/core";
 import { messageEvent } from "./events";
+import { UTF8_ENCODER } from "./text";
 
 export const FIXTURE_OBSERVED_AT = "2026-03-01T00:00:00.000Z";
 export const FIXTURE_FOLDER_WIRE = "INBOX";
@@ -9,292 +10,151 @@ export const FIXTURE_UIDVALIDITY = 42;
 export interface FixtureMessage {
   uid: number;
   internaldate: string;
-  /** Bytes when the message is not 7-bit; the wire carries bytes, not text. */
   raw: string | Uint8Array;
   section: "" | "HEADER";
 }
 
-const crlf = (lines: string[]): string => lines.join("\r\n");
-
-/** Latin-1 on the wire: one byte per character, as an 8bit body arrives. */
-function latin1Bytes(lines: string[]): Uint8Array {
-  const text = crlf(lines);
+function latin1Bytes(text: string): Uint8Array {
   const bytes = new Uint8Array(text.length);
-  for (let index = 0; index < text.length; index += 1) {
-    bytes[index] = text.charCodeAt(index) & 0xff;
-  }
+  for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i) & 0xff;
   return bytes;
 }
 
 export function fixtureBytes(message: FixtureMessage): Uint8Array {
-  return typeof message.raw === "string"
-    ? new TextEncoder().encode(message.raw)
-    : message.raw;
+  return typeof message.raw === "string" ? UTF8_ENCODER.encode(message.raw) : message.raw;
 }
 
-/**
- * Synthetic RFC 5322 messages that exercise every branch of the parser. They
- * are the connector's offline sample and the fake server's seed, so the
- * fixture and the wire path cannot drift apart.
- */
+interface FixtureSpec {
+  uid: number;
+  time: string;
+  from: string;
+  to: string;
+  cc?: string;
+  subject: string;
+  date?: string;
+  messageId: string;
+  extra?: string[];
+  contentType?: string;
+  encoding?: string;
+  body?: string[];
+  section?: "" | "HEADER";
+  latin1?: boolean;
+}
+
+function buildFixture(spec: FixtureSpec): FixtureMessage {
+  const lines = [
+    `From: ${spec.from}`,
+    `To: ${spec.to}`,
+    ...(spec.cc ? [`Cc: ${spec.cc}`] : []),
+    `Subject: ${spec.subject}`,
+    `Date: ${spec.date ?? `Sun, 01 Mar 2026 ${spec.time} +0000`}`,
+    `Message-ID: ${spec.messageId}`,
+    ...(spec.extra ?? []),
+    `Content-Type: ${spec.contentType ?? "text/plain; charset=utf-8"}`,
+    ...(spec.encoding ? [`Content-Transfer-Encoding: ${spec.encoding}`] : []),
+    "",
+    ...(spec.body ? [...spec.body, ""] : []),
+  ];
+  const wire = lines.join("\r\n");
+  return {
+    uid: spec.uid,
+    internaldate: `01-Mar-2026 ${spec.time} +0000`,
+    section: spec.section ?? "",
+    raw: spec.latin1 ? latin1Bytes(wire) : wire,
+  };
+}
+
+/** Synthetic RFC 5322 sample shared by offline fixtures and the fake IMAP server. */
 export const FIXTURE_MESSAGES: FixtureMessage[] = [
-  {
-    uid: 1,
-    internaldate: "01-Mar-2026 08:00:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Ada <ada@acme.example>",
-      "To: Grace <grace@acme.example>",
-      "Subject: Weekly sync",
-      "Date: Sun, 01 Mar 2026 08:00:00 +0000",
-      "Message-ID: <plain-1@acme.example>",
-      "Content-Type: text/plain; charset=us-ascii",
-      "",
-      "Notes are in the shared folder.",
-      "",
-    ]),
-  },
-  {
-    uid: 2,
-    internaldate: "01-Mar-2026 08:05:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Grace <grace@acme.example>",
-      "To: ada@acme.example",
-      "Cc: Linus <linus@example.org>",
-      "Subject: Release notes",
-      "Date: Sun, 01 Mar 2026 08:05:00 +0000",
-      "Message-ID: <html-1@acme.example>",
-      "Content-Type: text/html; charset=utf-8",
-      "",
-      "<html><body><p>Shipped</p><p>Tagged</p></body></html>",
-      "",
-    ]),
-  },
-  {
-    uid: 3,
-    internaldate: "01-Mar-2026 08:10:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Ada <ada@acme.example>",
-      "To: team@acme.example",
-      "Subject: Both flavours",
-      "Date: Sun, 01 Mar 2026 08:10:00 +0000",
-      "Message-ID: <alt-1@acme.example>",
-      "List-Id: Team list <team.acme.example>",
-      "Content-Type: multipart/alternative; boundary=ALT",
-      "",
-      "--ALT",
-      "Content-Type: text/plain; charset=utf-8",
-      "",
-      "Plain wins.",
-      "--ALT",
-      "Content-Type: text/html; charset=utf-8",
-      "",
-      "<p>HTML loses.</p>",
-      "--ALT--",
-      "",
-    ]),
-  },
-  {
-    uid: 4,
-    internaldate: "01-Mar-2026 08:15:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Linus <linus@example.org>",
-      "To: ada@acme.example",
-      "Subject: Celebration",
-      "Date: Sun, 01 Mar 2026 08:15:00 +0000",
-      "Message-ID: <b64-1@example.org>",
-      "Content-Type: text/plain; charset=utf-8",
-      "Content-Transfer-Encoding: base64",
-      "",
-      "V2Ugc2hpcHBlZCEg8J+Ygg==",
-      "",
-    ]),
-  },
-  {
-    uid: 5,
-    internaldate: "01-Mar-2026 08:20:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Grace <grace@acme.example>",
-      "To: ada@acme.example",
-      "Subject: Cafe notes",
-      "Date: Sun, 01 Mar 2026 08:20:00 +0000",
-      "Message-ID: <qp-1@acme.example>",
-      "Content-Type: text/plain; charset=windows-1252",
-      "Content-Transfer-Encoding: quoted-printable",
-      "",
-      "Met at the caf=E9 on the corner.",
-      "",
-    ]),
-  },
-  {
-    uid: 6,
-    internaldate: "01-Mar-2026 08:25:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: =?utf-8?B?w4RkYSBM?= <ada@acme.example>",
-      "To: grace@acme.example",
-      "Subject: =?utf-8?B?Q2Fmw6k=?= =?windows-1252?Q?_r=E9sum=E9?=",
-      "Date: Sun, 01 Mar 2026 08:25:00 +0000",
-      "Message-ID: <words-1@acme.example>",
-      "Content-Type: text/plain; charset=utf-8",
-      "",
-      "Encoded words above.",
-      "",
-    ]),
-  },
-  {
-    uid: 7,
-    internaldate: "01-Mar-2026 08:30:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Grace <grace@acme.example>",
-      "To: Ada <ada@acme.example>",
-      "Subject: Re: Weekly sync",
-      "Date: Sun, 01 Mar 2026 08:30:00 +0000",
-      "Message-ID: <reply-1@acme.example>",
-      "In-Reply-To: <plain-1@acme.example>",
-      "References: <plain-1@acme.example> <alt-1@acme.example>",
-      "Content-Type: text/plain; charset=utf-8",
-      "",
-      "Reading them now.",
-      "",
-    ]),
-  },
-  {
-    uid: 8,
-    internaldate: "01-Mar-2026 08:35:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Ada <ada@acme.example>",
-      "To: linus@example.org",
-      "Subject: Quarterly report",
-      "Date: Sun, 01 Mar 2026 08:35:00 +0000",
-      "Message-ID: <attach-1@acme.example>",
-      "Content-Type: multipart/mixed; boundary=MIX",
-      "",
-      "--MIX",
-      "Content-Type: text/plain; charset=utf-8",
-      "",
-      "Attached.",
-      "--MIX",
-      "Content-Type: application/pdf",
+  buildFixture({
+    uid: 1, time: "08:00:00", from: "Ada <ada@acme.example>", to: "Grace <grace@acme.example>",
+    subject: "Weekly sync", messageId: "<plain-1@acme.example>",
+    contentType: "text/plain; charset=us-ascii", body: ["Notes are in the shared folder."],
+  }),
+  buildFixture({
+    uid: 2, time: "08:05:00", from: "Grace <grace@acme.example>", to: "ada@acme.example",
+    cc: "Linus <linus@example.org>", subject: "Release notes", messageId: "<html-1@acme.example>",
+    contentType: "text/html; charset=utf-8", body: ["<html><body><p>Shipped</p><p>Tagged</p></body></html>"],
+  }),
+  buildFixture({
+    uid: 3, time: "08:10:00", from: "Ada <ada@acme.example>", to: "team@acme.example",
+    subject: "Both flavours", messageId: "<alt-1@acme.example>",
+    extra: ["List-Id: Team list <team.acme.example>"],
+    contentType: "multipart/alternative; boundary=ALT",
+    body: [
+      "--ALT", "Content-Type: text/plain; charset=utf-8", "", "Plain wins.",
+      "--ALT", "Content-Type: text/html; charset=utf-8", "", "<p>HTML loses.</p>", "--ALT--",
+    ],
+  }),
+  buildFixture({
+    uid: 4, time: "08:15:00", from: "Linus <linus@example.org>", to: "ada@acme.example",
+    subject: "Celebration", messageId: "<b64-1@example.org>",
+    encoding: "base64", body: ["V2Ugc2hpcHBlZCEg8J+Ygg=="],
+  }),
+  buildFixture({
+    uid: 5, time: "08:20:00", from: "Grace <grace@acme.example>", to: "ada@acme.example",
+    subject: "Cafe notes", messageId: "<qp-1@acme.example>",
+    contentType: "text/plain; charset=windows-1252", encoding: "quoted-printable",
+    body: ["Met at the caf=E9 on the corner."],
+  }),
+  buildFixture({
+    uid: 6, time: "08:25:00", from: "=?utf-8?B?w4RkYSBM?= <ada@acme.example>", to: "grace@acme.example",
+    subject: "=?utf-8?B?Q2Fmw6k=?= =?windows-1252?Q?_r=E9sum=E9?=", messageId: "<words-1@acme.example>",
+    body: ["Encoded words above."],
+  }),
+  buildFixture({
+    uid: 7, time: "08:30:00", from: "Grace <grace@acme.example>", to: "Ada <ada@acme.example>",
+    subject: "Re: Weekly sync", messageId: "<reply-1@acme.example>",
+    extra: ["In-Reply-To: <plain-1@acme.example>", "References: <plain-1@acme.example> <alt-1@acme.example>"],
+    body: ["Reading them now."],
+  }),
+  buildFixture({
+    uid: 8, time: "08:35:00", from: "Ada <ada@acme.example>", to: "linus@example.org",
+    subject: "Quarterly report", messageId: "<attach-1@acme.example>",
+    contentType: "multipart/mixed; boundary=MIX",
+    body: [
+      "--MIX", "Content-Type: text/plain; charset=utf-8", "", "Attached.",
+      "--MIX", "Content-Type: application/pdf",
       "Content-Disposition: attachment; filename*0*=utf-8''caf%C3%A9%20; filename*1*=report.pdf",
-      "Content-Transfer-Encoding: base64",
-      "",
-      "JVBERi0xLjQK",
-      "--MIX--",
-      "",
-    ]),
-  },
-  {
-    uid: 9,
-    internaldate: "01-Mar-2026 08:40:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Linus <linus@example.org>",
-      "To: ada@acme.example",
-      "Subject: Logo draft",
-      "Date: Sun, 01 Mar 2026 08:40:00 +0000",
-      "Message-ID: <inline-1@example.org>",
-      "Content-Type: multipart/related; boundary=REL",
-      "",
-      "--REL",
-      "Content-Type: text/plain; charset=utf-8",
-      "",
-      "See the mark below.",
-      "--REL",
-      "Content-Type: image/png; name=mark.png",
-      "Content-ID: <mark@example.org>",
-      "Content-Transfer-Encoding: base64",
-      "",
-      "iVBORw0KGgo=",
-      "--REL--",
-      "",
-    ]),
-  },
-  {
-    uid: 10,
-    internaldate: "01-Mar-2026 08:45:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Grace <grace@acme.example>",
-      "To: ada@acme.example",
-      "Subject: Legacy encoding",
-      "Date: Sun, 01 Mar 2026 08:45:00 +0000",
-      "Message-ID: <charset-1@acme.example>",
-      "Content-Type: text/plain; charset=iso-8859-2",
-      "",
-      "Legacy bytes here.",
-      "",
-    ]),
-  },
-  {
-    uid: 11,
-    internaldate: "01-Mar-2026 08:50:00 +0000",
-    section: "HEADER",
-    raw: crlf([
-      "From: Ada <ada@acme.example>",
-      "To: grace@acme.example",
-      "Subject: Very large export",
-      "Date: Sun, 01 Mar 2026 08:50:00 +0000",
-      "Message-ID: <big-1@acme.example>",
-      "Content-Type: application/zip; name=export.zip",
-      "",
-    ]),
-  },
-  {
-    uid: 12,
-    internaldate: "01-Mar-2026 08:55:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Linus <linus@example.org>",
-      "To: ada@acme.example",
-      "Subject: Clock trouble",
-      "Date: not a date at all",
-      "Message-ID: <baddate-1@example.org>",
-      "Content-Type: text/plain; charset=utf-8",
-      "",
-      "My mail client has opinions.",
-      "",
-    ]),
-  },
-  {
-    uid: 13,
-    internaldate: "01-Mar-2026 09:00:00 +0000",
-    section: "",
-    raw: crlf([
-      "From: Ada <ada@acme.example>",
-      "To: grace@acme.example",
-      "Subject: Dated with a comment",
-      "Date: Sun, 01 Mar 2026 09:00:00 +0000 (UTC)",
-      "Message-ID: <comment-1@acme.example>",
-      "Content-Type: text/plain; charset=utf-8",
-      "",
-      "The zone is spelled out in a comment.",
-      "",
-    ]),
-  },
-  {
-    uid: 14,
-    internaldate: "01-Mar-2026 09:05:00 +0000",
-    section: "",
-    raw: latin1Bytes([
-      "From: Linus <linus@example.org>",
-      "To: ada@acme.example",
-      "Subject: Caf\u00e9 order",
-      "Date: Sun, 01 Mar 2026 09:05:00 +0000",
-      "Message-ID: <eightbit-1@acme.example>",
-      "Content-Type: text/plain; charset=iso-8859-1",
-      "Content-Transfer-Encoding: 8bit",
-      "",
-      "Une pi\u00e8ce de r\u00e9sistance.",
-      "",
-    ]),
-  },
+      "Content-Transfer-Encoding: base64", "", "JVBERi0xLjQK", "--MIX--",
+    ],
+  }),
+  buildFixture({
+    uid: 9, time: "08:40:00", from: "Linus <linus@example.org>", to: "ada@acme.example",
+    subject: "Logo draft", messageId: "<inline-1@example.org>",
+    contentType: "multipart/related; boundary=REL",
+    body: [
+      "--REL", "Content-Type: text/plain; charset=utf-8", "", "See the mark below.",
+      "--REL", "Content-Type: image/png; name=mark.png", "Content-ID: <mark@example.org>",
+      "Content-Transfer-Encoding: base64", "", "iVBORw0KGgo=", "--REL--",
+    ],
+  }),
+  buildFixture({
+    uid: 10, time: "08:45:00", from: "Grace <grace@acme.example>", to: "ada@acme.example",
+    subject: "Legacy encoding", messageId: "<charset-1@acme.example>",
+    contentType: "text/plain; charset=iso-8859-2", body: ["Legacy bytes here."],
+  }),
+  buildFixture({
+    uid: 11, time: "08:50:00", from: "Ada <ada@acme.example>", to: "grace@acme.example",
+    subject: "Very large export", messageId: "<big-1@acme.example>",
+    contentType: "application/zip; name=export.zip", section: "HEADER",
+  }),
+  buildFixture({
+    uid: 12, time: "08:55:00", from: "Linus <linus@example.org>", to: "ada@acme.example",
+    subject: "Clock trouble", date: "not a date at all", messageId: "<baddate-1@example.org>",
+    body: ["My mail client has opinions."],
+  }),
+  buildFixture({
+    uid: 13, time: "09:00:00", from: "Ada <ada@acme.example>", to: "grace@acme.example",
+    subject: "Dated with a comment", date: "Sun, 01 Mar 2026 09:00:00 +0000 (UTC)",
+    messageId: "<comment-1@acme.example>", body: ["The zone is spelled out in a comment."],
+  }),
+  buildFixture({
+    uid: 14, time: "09:05:00", from: "Linus <linus@example.org>", to: "ada@acme.example",
+    subject: "Caf\u00e9 order", messageId: "<eightbit-1@acme.example>",
+    contentType: "text/plain; charset=iso-8859-1", encoding: "8bit",
+    body: ["Une pi\u00e8ce de r\u00e9sistance."], latin1: true,
+  }),
 ];
 
 export function fixtureEvents(): CaptureEventInput[] {

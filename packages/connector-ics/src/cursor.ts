@@ -6,7 +6,7 @@ export const HASH_PREFIX_CHARS = 16;
 
 export interface IcsCursor {
   schema: typeof ICS_CURSOR_SCHEMA;
-  /** source_record_id → the first 16 hex characters of the event content hash. */
+  /** source_record_id -> first 16 hex characters of event content hash. */
   records: Record<string, string>;
   etag?: string;
   last_modified?: string;
@@ -20,39 +20,38 @@ export function encodeIcsCursor(cursor: IcsCursor): Cursor {
   return JSON.stringify(cursor);
 }
 
+function badCursor(detail: string, cause?: unknown): never {
+  throw new KizukiError(
+    "parse_error",
+    `kizuki.ics: ${detail}`,
+    cause === undefined ? undefined : { cause },
+  );
+}
+
 export function decodeIcsCursor(raw: Cursor): IcsCursor {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
-  } catch (error) {
-    throw new KizukiError("parse_error", "kizuki.ics: malformed cursor", {
-      cause: error,
-    });
+  } catch (cause) {
+    badCursor("malformed cursor", cause);
   }
   if (!isPlainObject(parsed) || parsed["schema"] !== ICS_CURSOR_SCHEMA) {
-    throw new KizukiError("parse_error", "kizuki.ics: invalid cursor schema");
+    badCursor("invalid cursor schema");
   }
   const records = parsed["records"];
-  if (!isPlainObject(records)) {
-    throw new KizukiError("parse_error", "kizuki.ics: invalid cursor records");
-  }
+  if (!isPlainObject(records)) badCursor("invalid cursor records");
   const decoded: Record<string, string> = {};
   for (const [id, hash] of Object.entries(records)) {
     if (typeof hash !== "string" || !/^[0-9a-f]{1,64}$/.test(hash)) {
-      throw new KizukiError("parse_error", "kizuki.ics: invalid cursor hash");
+      badCursor("invalid cursor hash");
     }
     decoded[id] = hash;
   }
   const etag = parsed["etag"];
   const lastModified = parsed["last_modified"];
-  if (etag !== undefined && typeof etag !== "string") {
-    throw new KizukiError("parse_error", "kizuki.ics: invalid cursor etag");
-  }
+  if (etag !== undefined && typeof etag !== "string") badCursor("invalid cursor etag");
   if (lastModified !== undefined && typeof lastModified !== "string") {
-    throw new KizukiError(
-      "parse_error",
-      "kizuki.ics: invalid cursor last_modified",
-    );
+    badCursor("invalid cursor last_modified");
   }
   return {
     schema: ICS_CURSOR_SCHEMA,

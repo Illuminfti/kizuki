@@ -99,12 +99,9 @@ CREATE TABLE audio_transcriptions (
 
 CREATE INDEX idx_frames_timestamp ON frames(timestamp);
 CREATE INDEX idx_frames_app_name_timestamp ON frames(app_name, timestamp);
-CREATE INDEX idx_audio_transcriptions_timestamp
-  ON audio_transcriptions(timestamp);
-CREATE INDEX idx_audio_transcriptions_speaker_id
-  ON audio_transcriptions(speaker_id);
-CREATE INDEX idx_audio_transcriptions_device
-  ON audio_transcriptions(device);
+CREATE INDEX idx_audio_transcriptions_timestamp ON audio_transcriptions(timestamp);
+CREATE INDEX idx_audio_transcriptions_speaker_id ON audio_transcriptions(speaker_id);
+CREATE INDEX idx_audio_transcriptions_device ON audio_transcriptions(device);
 CREATE UNIQUE INDEX idx_audio_transcription_chunk_text
   ON audio_transcriptions(audio_chunk_id, transcription);
 `;
@@ -114,10 +111,7 @@ export interface SeedOptions {
   rows?: boolean;
 }
 
-export function seedFixtureDatabase(
-  db: Database,
-  opts: SeedOptions = {},
-): void {
+export function seedFixtureDatabase(db: Database, opts: SeedOptions = {}): void {
   const migrations = opts.migrations ?? FIXTURE_MIGRATIONS;
   const includeRows = opts.rows ?? true;
   db.transaction(() => {
@@ -142,155 +136,70 @@ function seedRows(db: Database): void {
         capture_trigger, snapshot_path, document_path)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  const longText = "n".repeat(70_000);
   const frames = [
     [
-      1,
-      1,
-      0,
-      "2026-01-05T09:00:00.123456+00:00",
-      "Acme Mail",
-      "Inbox — grace",
-      null,
-      "Built-in Display",
-      1,
-      "ada shared a note.\ngrace acknowledged it.",
-      "accessibility",
-      "app_switch",
-      "/home/ada/.screenpipe/data/2026-01-05_09-00-00-monitor-1.jpg",
-      null,
+      1, 1, 0, "2026-01-05T09:00:00.123456+00:00",
+      "Acme Mail", "Inbox \u2014 grace", null, "Built-in Display", 1,
+      "ada shared a note.\ngrace acknowledged it.", "accessibility", "app_switch",
+      "/home/ada/.screenpipe/data/2026-01-05_09-00-00-monitor-1.jpg", null,
     ],
     [
-      2,
-      1,
-      1,
-      "2026-01-05T09:01:00Z",
-      "Firefox",
-      "Acme inbox",
-      "https://mail.acme.example/inbox/42?tab=1",
-      "Built-in Display",
-      0,
-      "A synthetic inbox item.",
-      "ocr",
-      "interval",
-      null,
-      null,
+      2, 1, 1, "2026-01-05T09:01:00Z",
+      "Firefox", "Acme inbox", "https://mail.acme.example/inbox/42?tab=1", "Built-in Display", 0,
+      "A synthetic inbox item.", "ocr", "interval", null, null,
     ],
     [
-      3,
-      1,
-      2,
-      "2026-01-05 09:02:00.5+00:00",
-      "Terminal",
-      "Notes",
-      null,
-      "Built-in Display",
-      1,
-      "Review the local notes.",
-      "hybrid",
-      "interval",
-      null,
-      "/home/ada/notes/todo.md",
+      3, 1, 2, "2026-01-05 09:02:00.5+00:00",
+      "Terminal", "Notes", null, "Built-in Display", 1,
+      "Review the local notes.", "hybrid", "interval", null, "/home/ada/notes/todo.md",
     ],
     [
-      6,
-      1,
-      3,
-      "2026-01-05T09:05:00Z",
-      "Notes",
-      "Long note",
-      null,
-      "Built-in Display",
-      1,
-      longText,
-      "accessibility",
-      "interval",
-      null,
-      null,
+      6, 1, 3, "2026-01-05T09:05:00Z",
+      "Notes", "Long note", null, "Built-in Display", 1,
+      "n".repeat(70_000), "accessibility", "interval", null, null,
     ],
     [
-      8,
-      null,
-      0,
-      "2026-01-05T09:07:00Z",
-      "",
-      null,
-      "not a url",
-      "Built-in Display",
-      null,
-      "A frame without app or site subjects.",
-      "ocr",
-      "snapshot",
-      null,
-      null,
+      8, null, 0, "2026-01-05T09:07:00Z",
+      "", null, "not a url", "Built-in Display", null,
+      "A frame without app or site subjects.", "ocr", "snapshot", null, null,
     ],
   ] as const;
-  for (const values of frames) insertFrame.run(...values);
+  for (const row of frames) insertFrame.run(...row);
 
-  db.query("INSERT INTO speakers (id, name) VALUES (?, ?)").run(1, "Grace");
-  db.query("INSERT INTO speakers (id, name) VALUES (?, ?)").run(2, null);
+  const insertSpeaker = db.query("INSERT INTO speakers (id, name) VALUES (?, ?)");
+  for (const row of [[1, "Grace"], [2, null]] as const) insertSpeaker.run(...row);
+
   const insertChunk = db.query(
-    `INSERT INTO audio_chunks (id, file_path, timestamp, transcription_status)
-     VALUES (?, ?, ?, 'transcribed')`,
+    "INSERT INTO audio_chunks (id, file_path, timestamp, transcription_status) VALUES (?, ?, ?, 'transcribed')",
   );
-  insertChunk.run(
-    1,
-    "/home/ada/.screenpipe/data/2026-01-06_10-00-00-mic.mp4",
-    "2026-01-06T10:00:00Z",
-  );
-  insertChunk.run(
-    2,
-    "/home/ada/.screenpipe/data/2026-01-06_11-00-00-output.mp4",
-    "2026-01-06T11:00:00Z",
-  );
+  const chunks = [
+    [1, "/home/ada/.screenpipe/data/2026-01-06_10-00-00-mic.mp4", "2026-01-06T10:00:00Z"],
+    [2, "/home/ada/.screenpipe/data/2026-01-06_11-00-00-output.mp4", "2026-01-06T11:00:00Z"],
+  ] as const;
+  for (const row of chunks) insertChunk.run(...row);
 
   const insertTranscription = db.query(
     `INSERT INTO audio_transcriptions
        (id, audio_chunk_id, offset_index, timestamp, transcription, device,
-        is_input_device, speaker_id, transcription_engine, start_time, end_time,
-        text_length)
+        is_input_device, speaker_id, transcription_engine, start_time, end_time, text_length)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  insertTranscription.run(
-    1,
-    1,
-    0,
-    "2026-01-06T10:00:00+00:00",
-    "grace discussed the acme plan with linus.",
-    "MacBook Microphone (input)",
-    1,
-    1,
-    "whisper",
-    12.5,
-    18,
-    42,
-  );
-  insertTranscription.run(
-    2,
-    2,
-    0,
-    "2026-01-06T11:00:00.123+00:00",
-    "A synthetic system-audio transcript.",
-    "Display Audio (output)",
-    0,
-    2,
-    "whisper",
-    0,
-    4,
-    36,
-  );
-  insertTranscription.run(
-    3,
-    1,
-    1,
-    "2026-01-06 10:10:00Z",
-    "ada recorded a short local note.",
-    "MacBook Microphone (input)",
-    1,
-    null,
-    "whisper",
-    null,
-    null,
-    32,
-  );
+  const transcriptions = [
+    [
+      1, 1, 0, "2026-01-06T10:00:00+00:00",
+      "grace discussed the acme plan with linus.", "MacBook Microphone (input)", 1, 1,
+      "whisper", 12.5, 18, 42,
+    ],
+    [
+      2, 2, 0, "2026-01-06T11:00:00.123+00:00",
+      "A synthetic system-audio transcript.", "Display Audio (output)", 0, 2,
+      "whisper", 0, 4, 36,
+    ],
+    [
+      3, 1, 1, "2026-01-06 10:10:00Z",
+      "ada recorded a short local note.", "MacBook Microphone (input)", 1, null,
+      "whisper", null, null, 32,
+    ],
+  ] as const;
+  for (const row of transcriptions) insertTranscription.run(...row);
 }

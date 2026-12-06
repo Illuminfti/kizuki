@@ -274,6 +274,71 @@ function buildFieldViolationExpr(
   return { sql: `CASE WHEN ${parts.join(" OR ")} THEN 1 ELSE 0 END`, bindings };
 }
 
+const FAST_RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function fastCanonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    let out = "[";
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) out += ",";
+      out += fastCanonicalJson(value[i]);
+    }
+    return out + "]";
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length === 0) return "{}";
+  if (keys.length > 1) keys.sort();
+  let out = "{";
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]!;
+    if (i > 0) out += ",";
+    out += JSON.stringify(k) + ":" + fastCanonicalJson(obj[k]);
+  }
+  return out + "}";
+}
+
+function fastContentHashValid(
+  contentHashVersion: number,
+  contentHash: string,
+  textHash: string,
+  connectorId: string,
+  sourceRecordId: string,
+  eventKind: string,
+  occurredAt: string,
+  observedAt: string,
+  text: string,
+  subjects: string,
+  sensitivityHint: string | null,
+  attachments: string,
+  metadata: string,
+): boolean {
+  if (walkFastSha256(text) !== textHash) return false;
+  if (contentHashVersion !== 2 || !FAST_RFC3339.test(observedAt)) return false;
+  try {
+    let attJson: string;
+    if (attachments === "[]") {
+      attJson = "[]";
+    } else {
+      const parsed = JSON.parse(attachments);
+      if (!Array.isArray(parsed)) return false;
+      const sorted = [...parsed].sort((a, b) => {
+        const ka = typeof a?.attachment_id === "string" ? a.attachment_id : "";
+        const kb = typeof b?.attachment_id === "string" ? b.attachment_id : "";
+        return ka < kb ? -1 : ka > kb ? 1 : 0;
+      });
+      attJson = fastCanonicalJson(sorted);
+    }
+    const metaJson = metadata === "{}" ? "{}" : fastCanonicalJson(JSON.parse(metadata));
+    const subjJson = subjects === "[]" ? "[]" : fastCanonicalJson(JSON.parse(subjects));
+    const payload = `kizuki.event-revision/v2\0{"attachments":${attJson},"connector_id":${JSON.stringify(connectorId)},"deleted":false,"kind":${JSON.stringify(eventKind)},"metadata":${metaJson},"occurred_at":${JSON.stringify(occurredAt)},"sensitivity_hint":${sensitivityHint === null ? "null" : JSON.stringify(sensitivityHint)},"source_record_id":${JSON.stringify(sourceRecordId)},"subjects":${subjJson},"text":${JSON.stringify(text)}}`;
+    return walkFastSha256(payload) === contentHash;
+  } catch {
+    return false;
+  }
+}
+
 function fastOriginBindingValid(
   eventId: string,
   contentHashVersion: number,
@@ -375,7 +440,16 @@ function loadWalkLiveEvents(
            e.accepted_at,
            e.origin_binding_kind,
            e.origin_binding,
-           ${srcRecordCol}
+           ${srcRecordCol},
+           e.text,
+           e.connector_id,
+           e.source_record_id,
+           e.kind,
+           e.occurred_at,
+           e.observed_at,
+           e.subjects,
+           e.attachments,
+           e.metadata
       FROM json_each(?) j
       CROSS JOIN events e ON e.event_id = j.value
       ${bindingJoin}
@@ -403,7 +477,16 @@ function loadWalkLiveEvents(
     acceptedAt: string,
     originBindingKind: string,
     originBinding: string,
-    sourceRecordId: string | null,
+    sourceRecordIdForTomb: string | null,
+    text: string,
+    connectorId: string,
+    sourceRecordId: string,
+    eventKind: string,
+    occurredAt: string,
+    observedAt: string,
+    subjects: string,
+    attachments: string,
+    metadata: string,
   ];
 
   const suspectIds: string[] = [];
@@ -425,7 +508,10 @@ function loadWalkLiveEvents(
         suspectIds.push(eventId);
         continue;
       }
-      if (!fastOriginBindingValid(eventId, r[6], r[2], r[7], r[8], r[4], kind, r[10])) {
+      if (
+        !fastOriginBindingValid(eventId, r[6], r[2], r[7], r[8], r[4], kind, r[10]) ||
+        !fastContentHashValid(r[6], r[2], r[7], r[13], r[14], r[15], r[16], r[17], r[12], r[18], r[3], r[19], r[20])
+      ) {
         suspectIds.push(eventId);
         continue;
       }

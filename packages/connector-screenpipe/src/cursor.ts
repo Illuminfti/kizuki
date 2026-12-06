@@ -2,8 +2,7 @@ import { isPlainObject } from "@kizuki/core";
 import { ScreenpipeConnectorError } from "./errors";
 import type { DatabaseIdentity } from "./identity";
 
-export const SCREENPIPE_CURSOR_SCHEMA =
-  "kizuki.screenpipe-cursor/v2" as const;
+export const SCREENPIPE_CURSOR_SCHEMA = "kizuki.screenpipe-cursor/v2" as const;
 
 export const CURSOR_PHASES = ["continue", "caught_up", "exhausted"] as const;
 export type CursorPhase = (typeof CURSOR_PHASES)[number];
@@ -42,50 +41,24 @@ export const DISTINCT_SCAN_CAP = 1_000;
 export const PLAN_DEADLINE_MS = 2_000;
 export const SKIP_DEGRADE_THRESHOLD = 1;
 
-const TOP_LEVEL_KEYS = [
-  "schema",
-  "last_frame_id",
-  "last_transcription_id",
-  "skipped",
-  "db_path",
-  "db_fingerprint",
-  "high_water_frame",
-  "high_water_transcription",
-  "snapshot_frame_max",
-  "snapshot_transcription_max",
-  "oldest_skipped_frame_id",
-  "oldest_skipped_transcription_id",
-  "phase",
+const COUNTER_KEYS = [
+  "last_frame_id", "last_transcription_id", "high_water_frame", "high_water_transcription",
+  "snapshot_frame_max", "snapshot_transcription_max", "oldest_skipped_frame_id", "oldest_skipped_transcription_id",
 ] as const;
 
-const SKIPPED_KEYS = [
-  "frames_without_text",
-  "frames_bad_timestamp",
-  "frames_offset_unknown",
-  "transcriptions_bad_timestamp",
-  "transcriptions_bad_offset",
-  "transcriptions_offset_unknown",
+const TOP_LEVEL_KEYS = ["schema", "skipped", "db_path", "db_fingerprint", "phase", ...COUNTER_KEYS] as const;
+
+export const SKIPPED_KEYS = [
+  "frames_without_text", "frames_bad_timestamp", "frames_offset_unknown",
+  "transcriptions_bad_timestamp", "transcriptions_bad_offset", "transcriptions_offset_unknown",
 ] as const;
 
 export function emptySkipped(): SkippedCounters {
-  return {
-    frames_without_text: 0,
-    frames_bad_timestamp: 0,
-    frames_offset_unknown: 0,
-    transcriptions_bad_timestamp: 0,
-    transcriptions_bad_offset: 0,
-    transcriptions_offset_unknown: 0,
-  };
+  return Object.fromEntries(SKIPPED_KEYS.map((key) => [key, 0])) as unknown as SkippedCounters;
 }
 
 export function parseSkipTotal(skipped: SkippedCounters): number {
-  return (
-    skipped.frames_bad_timestamp +
-    skipped.frames_offset_unknown +
-    skipped.transcriptions_bad_timestamp +
-    skipped.transcriptions_bad_offset +
-    skipped.transcriptions_offset_unknown
-  );
+  return SKIPPED_KEYS.reduce((sum, key) => (key === "frames_without_text" ? sum : sum + skipped[key]), 0);
 }
 
 export function initialCursor(
@@ -117,60 +90,13 @@ export function parseCursor(cursor: string): ScreenpipeCursor {
   try {
     parsed = JSON.parse(cursor) as unknown;
   } catch (error) {
-    throw new ScreenpipeConnectorError(
-      "parse_error",
-      "kizuki.screenpipe: malformed cursor",
-      { cause: error },
-    );
+    throw new ScreenpipeConnectorError("parse_error", "kizuki.screenpipe: malformed cursor", { cause: error });
   }
-  if (
-    !isPlainObject(parsed) ||
-    !hasExactKeys(parsed, TOP_LEVEL_KEYS) ||
-    parsed["schema"] !== SCREENPIPE_CURSOR_SCHEMA ||
-    !isCounter(parsed["last_frame_id"]) ||
-    !isCounter(parsed["last_transcription_id"]) ||
-    !isNonEmptyString(parsed["db_path"]) ||
-    !isFingerprint(parsed["db_fingerprint"]) ||
-    !isCounter(parsed["high_water_frame"]) ||
-    !isCounter(parsed["high_water_transcription"]) ||
-    !isCounter(parsed["snapshot_frame_max"]) ||
-    !isCounter(parsed["snapshot_transcription_max"]) ||
-    !isCounter(parsed["oldest_skipped_frame_id"]) ||
-    !isCounter(parsed["oldest_skipped_transcription_id"]) ||
-    !isPhase(parsed["phase"])
-  ) {
-    malformedCursor();
-  }
-  const skipped = parsed["skipped"];
-  if (!isPlainObject(skipped) || !hasExactKeys(skipped, SKIPPED_KEYS)) {
-    malformedCursor();
-  }
-  const counters = emptySkipped();
-  for (const key of SKIPPED_KEYS) {
-    const count = skipped[key];
-    if (!isCounter(count)) malformedCursor();
-    counters[key] = count;
-  }
-  return canonicalCursor({
-    schema: SCREENPIPE_CURSOR_SCHEMA,
-    last_frame_id: parsed["last_frame_id"],
-    last_transcription_id: parsed["last_transcription_id"],
-    skipped: counters,
-    db_path: parsed["db_path"],
-    db_fingerprint: parsed["db_fingerprint"],
-    high_water_frame: parsed["high_water_frame"],
-    high_water_transcription: parsed["high_water_transcription"],
-    snapshot_frame_max: parsed["snapshot_frame_max"],
-    snapshot_transcription_max: parsed["snapshot_transcription_max"],
-    oldest_skipped_frame_id: parsed["oldest_skipped_frame_id"],
-    oldest_skipped_transcription_id: parsed["oldest_skipped_transcription_id"],
-    phase: parsed["phase"],
-  });
+  return validateCursor(parsed);
 }
 
 export function encodeCursor(cursor: ScreenpipeCursor): string {
-  const checked = parseCursor(JSON.stringify(canonicalCursor(cursor)));
-  return JSON.stringify(checked);
+  return JSON.stringify(validateCursor(canonicalCursor(cursor)));
 }
 
 export function replayFrom(
@@ -185,18 +111,10 @@ export function replayFrom(
       "kizuki.screenpipe: replay ids must be safe non-negative integers",
     );
   }
-  return canonicalCursor({
-    ...cursor,
-    last_frame_id: frame,
-    last_transcription_id: transcription,
-    phase: "continue",
-  });
+  return canonicalCursor({ ...cursor, last_frame_id: frame, last_transcription_id: transcription, phase: "continue" });
 }
 
-export function assertCompatibleIdentity(
-  cursor: ScreenpipeCursor,
-  identity: DatabaseIdentity,
-): void {
+export function assertCompatibleIdentity(cursor: ScreenpipeCursor, identity: DatabaseIdentity): void {
   if (
     cursor.db_path !== identity.path ||
     cursor.db_fingerprint !== identity.fingerprint ||
@@ -230,44 +148,40 @@ export function canonicalCursor(cursor: ScreenpipeCursor): ScreenpipeCursor {
   };
 }
 
+function validateCursor(parsed: unknown): ScreenpipeCursor {
+  if (
+    !isPlainObject(parsed) ||
+    !hasExactKeys(parsed, TOP_LEVEL_KEYS) ||
+    parsed["schema"] !== SCREENPIPE_CURSOR_SCHEMA ||
+    typeof parsed["db_path"] !== "string" ||
+    parsed["db_path"].length === 0 ||
+    typeof parsed["db_fingerprint"] !== "string" ||
+    !/^[0-9a-f]{64}$/.test(parsed["db_fingerprint"]) ||
+    typeof parsed["phase"] !== "string" ||
+    !(CURSOR_PHASES as readonly string[]).includes(parsed["phase"]) ||
+    !COUNTER_KEYS.every((key) => isCounter(parsed[key]))
+  ) {
+    malformedCursor();
+  }
+  const skipped = parsed["skipped"];
+  if (!isPlainObject(skipped) || !hasExactKeys(skipped, SKIPPED_KEYS)) malformedCursor();
+  const counters = emptySkipped();
+  for (const key of SKIPPED_KEYS) {
+    const count = skipped[key];
+    if (!isCounter(count)) malformedCursor();
+    counters[key] = count;
+  }
+  return canonicalCursor({ ...(parsed as unknown as ScreenpipeCursor), skipped: counters });
+}
+
 function isCounter(value: unknown): value is number {
-  return (
-    typeof value === "number" &&
-    Number.isSafeInteger(value) &&
-    value >= 0
-  );
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
-}
-
-function isFingerprint(value: unknown): value is string {
-  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-}
-
-function isPhase(value: unknown): value is CursorPhase {
-  return (
-    typeof value === "string" &&
-    (CURSOR_PHASES as readonly string[]).includes(value)
-  );
-}
-
-function hasExactKeys(
-  value: Record<string, unknown>,
-  keys: readonly string[],
-): boolean {
-  const actual = Object.keys(value).sort();
-  const expected = [...keys].sort();
-  return (
-    actual.length === expected.length &&
-    actual.every((key, index) => key === expected[index])
-  );
+function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 }
 
 function malformedCursor(): never {
-  throw new ScreenpipeConnectorError(
-    "parse_error",
-    "kizuki.screenpipe: malformed cursor",
-  );
+  throw new ScreenpipeConnectorError("parse_error", "kizuki.screenpipe: malformed cursor");
 }

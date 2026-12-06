@@ -10,11 +10,7 @@ export type ScreenpipeErrorCode =
 export class ScreenpipeConnectorError extends Error {
   readonly code: ScreenpipeErrorCode;
 
-  constructor(
-    code: ScreenpipeErrorCode,
-    message: string,
-    options?: ErrorOptions,
-  ) {
+  constructor(code: ScreenpipeErrorCode, message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "ScreenpipeConnectorError";
     this.code = code;

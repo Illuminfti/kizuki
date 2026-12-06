@@ -1,10 +1,8 @@
 import { isRfc3339 } from "@kizuki/core";
 import { ScreenpipeConnectorError } from "./errors";
 
-const LEGACY_SQLX =
-  /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})(:\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})?$/;
-const LOCAL_WALL =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/;
+const LEGACY_SQLX = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})(:\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})?$/;
+const LOCAL_WALL = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/;
 const FIXED_OFFSET = /^([+-])(\d{2}):(\d{2})$/;
 const DAY_MS = 86_400_000;
 export const MAX_AUDIO_OFFSET_SECONDS = 86_400;
@@ -24,77 +22,44 @@ export function parseTimestamp(raw: unknown): TimestampParse {
   if (typeof raw !== "string") return { kind: "unparseable" };
 
   if (isRfc3339(raw)) {
-    if (raw.endsWith("-00:00")) {
-      return { kind: "offset_unknown", local: raw.slice(0, -6) };
-    }
-    try {
-      return { kind: "instant", iso: new Date(raw).toISOString() };
-    } catch {
-      return { kind: "unparseable" };
-    }
+    if (raw.endsWith("-00:00")) return { kind: "offset_unknown", local: raw.slice(0, -6) };
+    return toInstant(raw);
   }
 
   const match = LEGACY_SQLX.exec(raw);
-  if (match === null) return { kind: "unparseable" };
-  const date = match[1];
-  const hoursAndMinutes = match[2];
-  if (date === undefined || hoursAndMinutes === undefined) {
+  if (match === null || match[1] === undefined || match[2] === undefined) {
     return { kind: "unparseable" };
   }
-  const local = `${date}T${hoursAndMinutes}${match[3] ?? ":00"}`;
+  const local = `${match[1]}T${match[2]}${match[3] ?? ":00"}`;
   if (!isRfc3339(`${local}Z`)) return { kind: "unparseable" };
   const offset = match[4];
-  if (offset === undefined || offset === "-00:00") {
-    return { kind: "offset_unknown", local };
-  }
+  if (offset === undefined || offset === "-00:00") return { kind: "offset_unknown", local };
   const rfc = `${local}${offset}`;
-  if (!isRfc3339(rfc)) return { kind: "unparseable" };
-  try {
-    return { kind: "instant", iso: new Date(rfc).toISOString() };
-  } catch {
-    return { kind: "unparseable" };
-  }
+  return isRfc3339(rfc) ? toInstant(rfc) : { kind: "unparseable" };
 }
 
-export function resolveTimestamp(
-  raw: unknown,
-  timeZone: string | null,
-): TimestampResolve {
+export function resolveTimestamp(raw: unknown, timeZone: string | null): TimestampResolve {
   const parsed = parseTimestamp(raw);
-  switch (parsed.kind) {
-    case "instant":
-      return { iso: parsed.iso };
-    case "unparseable":
-      return { reject: "unparseable" };
-    case "offset_unknown": {
-      if (timeZone === null) return { reject: "offset_unknown" };
-      const iso = localToUtc(parsed.local, timeZone);
-      return iso === null ? { reject: "unparseable" } : { iso };
-    }
-    default: {
-      const exhaustive: never = parsed;
-      return exhaustive;
-    }
-  }
+  if (parsed.kind === "instant") return { iso: parsed.iso };
+  if (parsed.kind === "unparseable") return { reject: "unparseable" };
+  if (timeZone === null) return { reject: "offset_unknown" };
+  const iso = localToUtc(parsed.local, timeZone);
+  return iso === null ? { reject: "unparseable" } : { iso };
 }
 
-export function normalizeTimestamp(
-  raw: unknown,
-  timeZone: string | null = null,
-): string | null {
+export function normalizeTimestamp(raw: unknown, timeZone: string | null = null): string | null {
   const resolved = resolveTimestamp(raw, timeZone);
   return "iso" in resolved ? resolved.iso : null;
 }
 
 export function offsetSeconds(base: string, seconds: unknown): string | null {
   if (seconds === null || seconds === undefined) return base;
-  if (typeof seconds !== "number" || !Number.isFinite(seconds)) return null;
-  if (seconds < 0 || seconds >= MAX_AUDIO_OFFSET_SECONDS) return null;
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0 || seconds >= MAX_AUDIO_OFFSET_SECONDS) {
+    return null;
+  }
   const start = Date.parse(base);
-  if (!Number.isFinite(start)) return null;
   const shifted = start + seconds * 1_000;
-  if (!Number.isFinite(shifted)) return null;
-  return new Date(shifted).toISOString();
+  return Number.isFinite(shifted) ? new Date(shifted).toISOString() : null;
 }
 
 export function parseTimeZone(value: unknown): string {
@@ -105,15 +70,10 @@ export function parseTimeZone(value: unknown): string {
     );
   }
   if (value === "Z") return "Z";
-  const fixed = FIXED_OFFSET.exec(value);
+  const fixed = parseFixedOffsetMs(value);
   if (fixed !== null) {
-    const hours = Number(fixed[2]);
-    const minutes = Number(fixed[3]);
-    if (hours > 14 || minutes > 59) {
-      throw new ScreenpipeConnectorError(
-        "misconfigured",
-        "kizuki.screenpipe: config.timezone offset is out of range",
-      );
+    if (Number.isNaN(fixed)) {
+      throw new ScreenpipeConnectorError("misconfigured", "kizuki.screenpipe: config.timezone offset is out of range");
     }
     return value;
   }
@@ -122,52 +82,52 @@ export function parseTimeZone(value: unknown): string {
 }
 
 export function localToUtc(local: string, timeZone: string): string | null {
-  const matched = LOCAL_WALL.exec(stripFraction(local));
-  if (matched === null) return null;
-  const wall = Date.UTC(
-    Number(matched[1]),
-    Number(matched[2]) - 1,
-    Number(matched[3]),
-    Number(matched[4]),
-    Number(matched[5]),
-    Number(matched[6]),
-  );
+  const m = LOCAL_WALL.exec(local);
+  if (m === null) return null;
+  const wall = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
   if (timeZone === "Z") return new Date(wall).toISOString();
 
-  const fixed = FIXED_OFFSET.exec(timeZone);
+  const fixed = parseFixedOffsetMs(timeZone);
   if (fixed !== null) {
-    const sign = fixed[1] === "-" ? -1 : 1;
-    const offset = sign * (Number(fixed[2]) * 60 + Number(fixed[3])) * 60_000;
-    return new Date(wall - offset).toISOString();
+    return Number.isNaN(fixed) ? null : new Date(wall - fixed).toISOString();
   }
 
   try {
     const format = zoneFormatter(timeZone);
-    const before = offsetMs(format, wall - DAY_MS);
-    const after = offsetMs(format, wall + DAY_MS);
-    const candidates =
-      before === after ? [wall - before] : [wall - before, wall - after];
-    const valid = candidates
+    const before = wallClockMs(format, wall - DAY_MS) - (wall - DAY_MS);
+    const after = wallClockMs(format, wall + DAY_MS) - (wall + DAY_MS);
+    const candidates = before === after ? [wall - before] : [wall - before, wall - after];
+    const earliest = candidates
       .filter((instant) => wallClockMs(format, instant) === wall)
-      .sort((left, right) => left - right);
-    const earliest = valid[0];
-    if (earliest !== undefined) return new Date(earliest).toISOString();
-    return new Date(wall - before).toISOString();
+      .sort((left, right) => left - right)[0];
+    return new Date(earliest ?? wall - before).toISOString();
   } catch {
     return null;
   }
 }
 
-function stripFraction(local: string): string {
-  return local.replace(/\.\d+$/, "");
+function toInstant(rfc: string): TimestampParse {
+  try {
+    return { kind: "instant", iso: new Date(rfc).toISOString() };
+  } catch {
+    return { kind: "unparseable" };
+  }
+}
+
+function parseFixedOffsetMs(value: string): number | null {
+  const fixed = FIXED_OFFSET.exec(value);
+  if (fixed === null) return null;
+  const hours = Number(fixed[2]);
+  const minutes = Number(fixed[3]);
+  if (hours > 14 || minutes > 59) return Number.NaN;
+  return (fixed[1] === "-" ? -1 : 1) * (hours * 60 + minutes) * 60_000;
 }
 
 function zoneFormatter(timeZone: string): Intl.DateTimeFormat {
   const cached = ZONE_FORMATTERS.get(timeZone);
   if (cached !== undefined) return cached;
-  let format: Intl.DateTimeFormat;
   try {
-    format = new Intl.DateTimeFormat("en-US", {
+    const format = new Intl.DateTimeFormat("en-US", {
       timeZone,
       hourCycle: "h23",
       year: "numeric",
@@ -178,6 +138,8 @@ function zoneFormatter(timeZone: string): Intl.DateTimeFormat {
       second: "2-digit",
     });
     format.format(new Date(0));
+    ZONE_FORMATTERS.set(timeZone, format);
+    return format;
   } catch (error) {
     throw new ScreenpipeConnectorError(
       "misconfigured",
@@ -185,26 +147,9 @@ function zoneFormatter(timeZone: string): Intl.DateTimeFormat {
       { cause: error },
     );
   }
-  ZONE_FORMATTERS.set(timeZone, format);
-  return format;
 }
 
 function wallClockMs(format: Intl.DateTimeFormat, instant: number): number {
-  const parts = new Map(
-    format
-      .formatToParts(new Date(instant))
-      .map((part) => [part.type, part.value] as const),
-  );
-  return Date.UTC(
-    Number(parts.get("year")),
-    Number(parts.get("month")) - 1,
-    Number(parts.get("day")),
-    Number(parts.get("hour")),
-    Number(parts.get("minute")),
-    Number(parts.get("second")),
-  );
-}
-
-function offsetMs(format: Intl.DateTimeFormat, instant: number): number {
-  return wallClockMs(format, instant) - instant;
+  const parts = Object.fromEntries(format.formatToParts(new Date(instant)).map((p) => [p.type, Number(p.value)]));
+  return Date.UTC(parts.year!, parts.month! - 1, parts.day!, parts.hour!, parts.minute!, parts.second!);
 }

@@ -1,20 +1,10 @@
 import { KizukiError } from "@kizuki/core";
+import { bytesToLatin1, concatBytes } from "../text";
 import type { ImapConn } from "../transport";
 
 export const MAX_LINE_BYTES = 65_536;
 export const MAX_LITERAL_BYTES = 8_388_608;
-/**
- * RFC 3501 responses nest a handful deep at most. Without a bound a line of
- * open parentheses inside the line budget would exhaust the stack and escape
- * as an untyped RangeError instead of the protocol error the caller handles.
- */
 export const MAX_LIST_DEPTH = 32;
-/**
- * One response may carry several literals, and the per-literal bound says
- * nothing about their sum. Without this a server answering a single FETCH
- * with three hundred in-bound literals allocates hundreds of megabytes on the
- * deterministic sync path.
- */
 export const MAX_RESPONSE_BYTES = MAX_LITERAL_BYTES + MAX_LINE_BYTES;
 
 export type Token =
@@ -25,37 +15,25 @@ export type Token =
   | { kind: "nil" };
 
 export interface ImapResponse {
-  /** `*` for untagged, `+` for a continuation, otherwise the command tag. */
   tag: string;
-  /** The line after the tag, with `{n}` left in place of each literal. */
   text: string;
   items: Token[];
 }
 
 const LITERAL_MARKER = /\{(\d+)\+?\}$/;
+const protocolError = (detail: string): KizukiError => new KizukiError("protocol", detail);
 
-function protocolError(detail: string): KizukiError {
-  return new KizukiError("protocol", detail);
-}
-
-function latin1(bytes: Uint8Array): string {
-  let text = "";
-  for (const byte of bytes) text += String.fromCharCode(byte);
-  return text;
-}
-
-/** Reads whole IMAP responses off a byte stream, literals included. */
+/** Reads complete IMAP responses (lines + literals) within strict byte and depth bounds. */
 export class ResponseReader {
   private buffer: Uint8Array = new Uint8Array(0);
   private ended = false;
-  /** Every byte handed to a caller so far; the client meters commands with it. */
   private consumed = 0;
 
   constructor(
     private readonly conn: ImapConn,
-    private readonly maxLineBytes: number = MAX_LINE_BYTES,
-    private readonly maxLiteralBytes: number = MAX_LITERAL_BYTES,
-    private readonly maxResponseBytes: number = MAX_RESPONSE_BYTES,
+    private readonly maxLineBytes = MAX_LINE_BYTES,
+    private readonly maxLiteralBytes = MAX_LITERAL_BYTES,
+    private readonly maxResponseBytes = MAX_RESPONSE_BYTES,
   ) {}
 
   get bytesRead(): number {
@@ -68,37 +46,27 @@ export class ResponseReader {
       this.ended = true;
       return false;
     }
-    const merged = new Uint8Array(this.buffer.length + chunk.length);
-    merged.set(this.buffer, 0);
-    merged.set(chunk, this.buffer.length);
-    this.buffer = merged;
+    this.buffer = concatBytes(this.buffer, chunk);
     return true;
   }
 
   private async readLine(): Promise<string | null> {
     for (;;) {
-      const newline = this.buffer.indexOf(0x0a);
-      if (newline !== -1) {
-        if (newline > this.maxLineBytes) {
-          this.conn.close();
-          throw protocolError("response line exceeds bound");
-        }
-        const end = newline > 0 && this.buffer[newline - 1] === 0x0d ? newline - 1 : newline;
-        const line = latin1(this.buffer.slice(0, end));
-        this.buffer = this.buffer.slice(newline + 1);
-        return line;
-      }
-      if (this.buffer.length > this.maxLineBytes) {
+      const nl = this.buffer.indexOf(0x0a);
+      if ((nl === -1 ? this.buffer.length : nl) > this.maxLineBytes) {
         this.conn.close();
         throw protocolError("response line exceeds bound");
       }
+      if (nl !== -1) {
+        const end = nl > 0 && this.buffer[nl - 1] === 0x0d ? nl - 1 : nl;
+        const line = bytesToLatin1(this.buffer.slice(0, end));
+        this.buffer = this.buffer.slice(nl + 1);
+        return line;
+      }
       if (!(await this.pull())) {
         if (this.buffer.length === 0) return null;
-        // The peer closed mid-line. Handing the fragment back without taking
-        // it out of the buffer would re-parse it on every later call, so a
-        // dropped connection would read as a flood of untagged responses
-        // rather than as the peer going away.
-        const line = latin1(this.buffer);
+        // Drain partial EOF fragment once so later reads observe EOF instead of repeating it.
+        const line = bytesToLatin1(this.buffer);
         this.buffer = new Uint8Array(0);
         return line;
       }
@@ -107,16 +75,13 @@ export class ResponseReader {
 
   private async readExact(count: number): Promise<Uint8Array> {
     while (this.buffer.length < count) {
-      if (!(await this.pull())) {
-        throw protocolError("connection ended inside a literal");
-      }
+      if (!(await this.pull())) throw protocolError("connection ended inside a literal");
     }
     const bytes = this.buffer.slice(0, count);
     this.buffer = this.buffer.slice(count);
     return bytes;
   }
 
-  /** Resolves the next complete response, or null once the peer is done. */
   async next(): Promise<ImapResponse | null> {
     let segment = await this.readLine();
     if (segment === null) return null;
@@ -133,8 +98,6 @@ export class ResponseReader {
     };
     take(segment.length);
 
-    // Only the freshly read segment can announce a literal; the markers
-    // already folded into `line` stay put as placeholders for the scanner.
     for (;;) {
       const marker = LITERAL_MARKER.exec(segment);
       line += segment;
@@ -144,20 +107,15 @@ export class ResponseReader {
         this.conn.close();
         throw protocolError("literal exceeds bound");
       }
-      // Charged before the read so a single announced literal cannot push the
-      // response past its budget by being allocated first and checked after.
       take(size);
       literals.push(await this.readExact(size));
       const continuation = await this.readLine();
-      if (continuation === null) {
-        throw protocolError("connection ended after a literal");
-      }
+      if (continuation === null) throw protocolError("connection ended after a literal");
       take(continuation.length);
       segment = continuation;
     }
 
-    if (this.ended && line.length === 0) return null;
-    return parseResponse(line, literals);
+    return this.ended && line.length === 0 ? null : parseResponse(line, literals);
   }
 }
 
@@ -169,108 +127,91 @@ interface Scanner {
   depth: number;
 }
 
-function skipSpaces(scanner: Scanner): void {
-  while (scanner.text[scanner.index] === " ") scanner.index += 1;
+function skipSpaces(s: Scanner): void {
+  while (s.text[s.index] === " ") s.index += 1;
 }
 
-function readQuoted(scanner: Scanner): Token {
-  scanner.index += 1;
+function readQuoted(s: Scanner): Token {
+  s.index += 1;
   let value = "";
-  while (scanner.index < scanner.text.length) {
-    const character = scanner.text[scanner.index] ?? "";
-    if (character === "\\") {
-      value += scanner.text[scanner.index + 1] ?? "";
-      scanner.index += 2;
+  while (s.index < s.text.length) {
+    const ch = s.text[s.index] ?? "";
+    if (ch === "\\") {
+      value += s.text[s.index + 1] ?? "";
+      s.index += 2;
       continue;
     }
-    if (character === '"') {
-      scanner.index += 1;
+    if (ch === '"') {
+      s.index += 1;
       return { kind: "quoted", value };
     }
-    value += character;
-    scanner.index += 1;
+    value += ch;
+    s.index += 1;
   }
   throw protocolError("unterminated quoted string");
 }
 
-function readAtom(scanner: Scanner): Token {
+function readAtom(s: Scanner): Token {
   let value = "";
   let brackets = 0;
-  while (scanner.index < scanner.text.length) {
-    const character = scanner.text[scanner.index] ?? "";
-    if (character === "[") brackets += 1;
-    else if (character === "]") brackets -= 1;
-    else if (brackets === 0 && (character === " " || character === ")")) break;
-    value += character;
-    scanner.index += 1;
+  while (s.index < s.text.length) {
+    const ch = s.text[s.index] ?? "";
+    if (ch === "[") brackets += 1;
+    else if (ch === "]") brackets -= 1;
+    else if (brackets === 0 && (ch === " " || ch === ")")) break;
+    value += ch;
+    s.index += 1;
   }
-  if (value.toUpperCase() === "NIL") return { kind: "nil" };
-  return { kind: "atom", value };
+  return value.toUpperCase() === "NIL" ? { kind: "nil" } : { kind: "atom", value };
 }
 
-function readToken(scanner: Scanner): Token | null {
-  skipSpaces(scanner);
-  if (scanner.index >= scanner.text.length) return null;
-  const character = scanner.text[scanner.index] ?? "";
-  if (character === ")") return null;
-  if (character === "(") {
-    if (scanner.depth >= MAX_LIST_DEPTH) {
-      throw protocolError("list nesting exceeds bound");
-    }
-    scanner.index += 1;
-    scanner.depth += 1;
+function readToken(s: Scanner): Token | null {
+  skipSpaces(s);
+  if (s.index >= s.text.length) return null;
+  const ch = s.text[s.index] ?? "";
+  if (ch === ")") return null;
+  if (ch === "(") {
+    if (s.depth >= MAX_LIST_DEPTH) throw protocolError("list nesting exceeds bound");
+    s.index += 1;
+    s.depth += 1;
     const items: Token[] = [];
     for (;;) {
-      skipSpaces(scanner);
-      if (scanner.text[scanner.index] === ")") {
-        scanner.index += 1;
+      skipSpaces(s);
+      if (s.text[s.index] === ")") {
+        s.index += 1;
         break;
       }
-      const token = readToken(scanner);
+      const token = readToken(s);
       if (token === null) throw protocolError("unterminated list");
       items.push(token);
     }
-    scanner.depth -= 1;
+    s.depth -= 1;
     return { kind: "list", items };
   }
-  if (character === '"') return readQuoted(scanner);
-  if (character === "{") {
-    const marker = /^\{(\d+)\+?\}/.exec(scanner.text.slice(scanner.index));
+  if (ch === '"') return readQuoted(s);
+  if (ch === "{") {
+    const marker = /^\{(\d+)\+?\}/.exec(s.text.slice(s.index));
     if (marker !== null) {
-      scanner.index += (marker[0] ?? "").length;
-      const bytes = scanner.literals[scanner.literalIndex];
-      scanner.literalIndex += 1;
-      return { kind: "literal", bytes: bytes ?? new Uint8Array() };
+      s.index += (marker[0] ?? "").length;
+      return { kind: "literal", bytes: s.literals[s.literalIndex++] ?? new Uint8Array() };
     }
   }
-  return readAtom(scanner);
+  return readAtom(s);
 }
 
 export function parseResponse(line: string, literals: Uint8Array[]): ImapResponse {
-  const scanner: Scanner = {
-    text: line,
-    index: 0,
-    literals,
-    literalIndex: 0,
-    depth: 0,
-  };
+  const scanner: Scanner = { text: line, index: 0, literals, literalIndex: 0, depth: 0 };
   const first = readToken(scanner);
   if (first === null) return { tag: "", text: "", items: [] };
-  const tag =
-    first.kind === "atom" || first.kind === "quoted" ? first.value : "";
+  const tag = first.kind === "atom" || first.kind === "quoted" ? first.value : "";
   const text = line.slice(scanner.index).replace(/^\s+/, "");
   const items: Token[] = [];
-  for (;;) {
-    const token = readToken(scanner);
-    if (token === null) break;
-    items.push(token);
-  }
+  for (let token = readToken(scanner); token !== null; token = readToken(scanner)) items.push(token);
   return { tag, text, items };
 }
 
 export function tokenText(token: Token | undefined): string {
   if (token === undefined) return "";
   if (token.kind === "atom" || token.kind === "quoted") return token.value;
-  if (token.kind === "literal") return latin1(token.bytes);
-  return "";
+  return token.kind === "literal" ? bytesToLatin1(token.bytes) : "";
 }

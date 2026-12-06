@@ -4,7 +4,7 @@ import { daysInMonth, formatLocal, localToMs, msToLocal, parseLocal } from "./da
 export type Weekday = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 
 export interface ByDay {
-  /** `null` for a plain weekday; `2` for `2MO`, `-1` for `-1FR`. */
+  /** `null` for plain weekday; `2` for `2MO`, `-1` for `-1FR`. */
   ordinal: number | null;
   weekday: Weekday;
 }
@@ -31,81 +31,69 @@ export interface ExpandOptions {
 export interface ExpandResult {
   instances: LocalDateTime[];
   truncated: boolean;
-  /** Candidate iterations spent, so a caller can budget across a whole file. */
   steps: number;
 }
 
 const WEEKDAYS = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"] as const;
-const SUPPORTED = new Set([
-  "FREQ",
-  "INTERVAL",
-  "COUNT",
-  "UNTIL",
-  "BYDAY",
-  "BYMONTHDAY",
-  "BYMONTH",
-  "WKST",
-]);
+const SUPPORTED = new Set(["FREQ", "INTERVAL", "COUNT", "UNTIL", "BYDAY", "BYMONTHDAY", "BYMONTH", "WKST"]);
+const ALL_MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
+const DAY_MS = 86_400_000;
 
 function weekdayOf(token: string): Weekday | null {
-  const index = WEEKDAYS.indexOf(
-    token.toUpperCase() as (typeof WEEKDAYS)[number],
-  );
+  const index = WEEKDAYS.indexOf(token.toUpperCase() as (typeof WEEKDAYS)[number]);
   return index === -1 ? null : (index as Weekday);
 }
 
-/**
- * Parses the explicit subset. Anything outside it returns `{ unsupported }`
- * so the caller emits the master once rather than inventing a wrong series.
- */
-export function parseRrule(
-  value: string,
-): { rule: RecurrenceRule } | { unsupported: string } {
+function posInt(raw: string): number | null {
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 1 ? value : null;
+}
+
+function intList(raw: string, valid: (n: number) => boolean): number[] | null {
+  const nums = raw.split(",").map((piece) => Number(piece.trim()));
+  return nums.every((n) => Number.isInteger(n) && valid(n)) ? nums : null;
+}
+
+/** Reject BY* parts not modeled for a frequency so callers emit unexpanded rather than wrong dates. */
+function ignoredForFrequency(rule: RecurrenceRule): string | null {
+  if (rule.freq === "DAILY") {
+    return rule.byday ? "BYDAY" : rule.bymonthday ? "BYMONTHDAY" : rule.bymonth ? "BYMONTH" : null;
+  }
+  if (rule.freq === "WEEKLY") {
+    if (rule.byday?.some((e) => e.ordinal !== null)) return "BYDAY";
+    return rule.bymonthday ? "BYMONTHDAY" : rule.bymonth ? "BYMONTH" : null;
+  }
+  return rule.freq === "MONTHLY" && rule.bymonth ? "BYMONTH" : null;
+}
+
+/** Parses the supported RFC 5545 subset; anything else returns `{ unsupported }`. */
+export function parseRrule(value: string): { rule: RecurrenceRule } | { unsupported: string } {
   const parts = new Map<string, string>();
   for (const piece of value.split(";")) {
-    const separator = piece.indexOf("=");
-    if (separator === -1) continue;
-    parts.set(
-      piece.slice(0, separator).trim().toUpperCase(),
-      piece.slice(separator + 1).trim(),
-    );
+    const sep = piece.indexOf("=");
+    if (sep !== -1) parts.set(piece.slice(0, sep).trim().toUpperCase(), piece.slice(sep + 1).trim());
   }
   for (const key of parts.keys()) {
     if (!SUPPORTED.has(key)) return { unsupported: key };
   }
 
   const freq = (parts.get("FREQ") ?? "").toUpperCase();
-  if (
-    freq !== "DAILY" &&
-    freq !== "WEEKLY" &&
-    freq !== "MONTHLY" &&
-    freq !== "YEARLY"
-  ) {
+  if (freq !== "DAILY" && freq !== "WEEKLY" && freq !== "MONTHLY" && freq !== "YEARLY") {
     return { unsupported: `FREQ=${freq}` };
   }
 
   const rule: RecurrenceRule = { freq, interval: 1, wkst: 1 };
-  const interval = parts.get("INTERVAL");
-  if (interval !== undefined) {
-    const parsed = Number(interval);
-    if (!Number.isInteger(parsed) || parsed < 1)
-      return { unsupported: "INTERVAL" };
-    rule.interval = parsed;
-  }
-  const count = parts.get("COUNT");
-  if (count !== undefined) {
-    const parsed = Number(count);
-    if (!Number.isInteger(parsed) || parsed < 1)
-      return { unsupported: "COUNT" };
-    rule.count = parsed;
+  for (const [key, field] of [["INTERVAL", "interval"], ["COUNT", "count"]] as const) {
+    const raw = parts.get(key);
+    if (raw === undefined) continue;
+    const parsed = posInt(raw);
+    if (parsed === null) return { unsupported: key };
+    rule[field] = parsed;
   }
   const until = parts.get("UNTIL");
   if (until !== undefined) {
     if (/^\d{8}T\d{6}Z$/.test(until)) {
-      rule.until = {
-        kind: "utc",
-        iso: new Date(localToMs(parseLocal(until.slice(0, 15)))).toISOString(),
-      };
+      rule.until = { kind: "utc", iso: new Date(localToMs(parseLocal(until))).toISOString() };
     } else if (/^\d{8}$/.test(until)) {
       rule.until = { kind: "date", date: until };
     } else {
@@ -117,38 +105,22 @@ export function parseRrule(
     const entries: ByDay[] = [];
     for (const token of byday.split(",")) {
       const match = /^([+-]?\d+)?([A-Za-z]{2})$/.exec(token.trim());
-      if (match === null) return { unsupported: "BYDAY" };
-      const weekday = weekdayOf(match[2] ?? "");
-      if (weekday === null) return { unsupported: "BYDAY" };
-      entries.push({
-        ordinal: match[1] === undefined ? null : Number(match[1]),
-        weekday,
-      });
+      const weekday = match ? weekdayOf(match[2] ?? "") : null;
+      if (match === null || weekday === null) return { unsupported: "BYDAY" };
+      entries.push({ ordinal: match[1] === undefined ? null : Number(match[1]), weekday });
     }
     rule.byday = entries;
   }
   const bymonthday = parts.get("BYMONTHDAY");
   if (bymonthday !== undefined) {
-    const days = bymonthday.split(",").map((piece) => Number(piece.trim()));
-    if (
-      days.some(
-        (day) => !Number.isInteger(day) || day === 0 || Math.abs(day) > 31,
-      )
-    ) {
-      return { unsupported: "BYMONTHDAY" };
-    }
+    const days = intList(bymonthday, (d) => d !== 0 && Math.abs(d) <= 31);
+    if (days === null) return { unsupported: "BYMONTHDAY" };
     rule.bymonthday = days;
   }
   const bymonth = parts.get("BYMONTH");
   if (bymonth !== undefined) {
-    const months = bymonth.split(",").map((piece) => Number(piece.trim()));
-    if (
-      months.some(
-        (month) => !Number.isInteger(month) || month < 1 || month > 12,
-      )
-    ) {
-      return { unsupported: "BYMONTH" };
-    }
+    const months = intList(bymonth, (m) => m >= 1 && m <= 12);
+    if (months === null) return { unsupported: "BYMONTH" };
     rule.bymonth = months;
   }
   const wkst = parts.get("WKST");
@@ -158,289 +130,159 @@ export function parseRrule(
     rule.wkst = weekday;
   }
   const ignored = ignoredForFrequency(rule);
-  if (ignored !== null) return { unsupported: ignored };
-  return { rule };
+  return ignored !== null ? { unsupported: ignored } : { rule };
 }
+
+const weekdayAt = (local: LocalDateTime): Weekday =>
+  new Date(localToMs(local)).getUTCDay() as Weekday;
+
+const withDay = (base: LocalDateTime, year: number, month: number, day: number): LocalDateTime => ({
+  ...base, year, month, day,
+});
 
 /**
- * RFC 5545 gives each BY* part a meaning only for some frequencies, and the
- * expansion below implements exactly the combinations the connector claims.
- * A part this frequency does not use has to be reported: expanding as though
- * it were absent turns "every weekday" into "every day".
+ * Generates candidate dates across `months` (1 month for MONTHLY or YEARLY+BYMONTH,
+ * all 12 months for YEARLY without BYMONTH so ordinals like `20MO` span the year).
  */
-function ignoredForFrequency(rule: RecurrenceRule): string | null {
-  if (rule.freq === "DAILY") {
-    if (rule.byday !== undefined) return "BYDAY";
-    if (rule.bymonthday !== undefined) return "BYMONTHDAY";
-    if (rule.bymonth !== undefined) return "BYMONTH";
-    return null;
-  }
-  if (rule.freq === "WEEKLY") {
-    if (rule.byday?.some((entry) => entry.ordinal !== null) === true) {
-      return "BYDAY";
-    }
-    if (rule.bymonthday !== undefined) return "BYMONTHDAY";
-    if (rule.bymonth !== undefined) return "BYMONTH";
-    return null;
-  }
-  if (rule.freq === "MONTHLY" && rule.bymonth !== undefined) return "BYMONTH";
-  return null;
-}
-
-const DAY_MS = 86_400_000;
-
-function weekdayAt(local: LocalDateTime): Weekday {
-  return new Date(localToMs(local)).getUTCDay() as Weekday;
-}
-
-function withDay(
-  base: LocalDateTime,
-  year: number,
-  month: number,
-  day: number,
-): LocalDateTime {
-  return { ...base, year, month, day };
-}
-
-function monthCandidates(
+function periodCandidates(
   rule: RecurrenceRule,
   base: LocalDateTime,
   year: number,
-  month: number,
+  months: readonly number[],
 ): LocalDateTime[] {
-  const total = daysInMonth(year, month);
+  if (rule.byday === undefined && rule.bymonthday === undefined) {
+    return months.flatMap((m) =>
+      base.day <= daysInMonth(year, m) ? [withDay(base, year, m, base.day)] : [],
+    );
+  }
   let byMonthDay: Set<number> | null = null;
   if (rule.bymonthday !== undefined) {
-    byMonthDay = new Set<number>();
-    for (const day of rule.bymonthday) {
-      const resolved = day > 0 ? day : total + day + 1;
-      if (resolved >= 1 && resolved <= total) byMonthDay.add(resolved);
+    byMonthDay = new Set();
+    for (const m of months) {
+      const total = daysInMonth(year, m);
+      for (const day of rule.bymonthday) {
+        const resolved = day > 0 ? day : total + day + 1;
+        if (resolved >= 1 && resolved <= total) byMonthDay.add((m << 5) | resolved);
+      }
     }
   }
   let byDay: Set<number> | null = null;
   if (rule.byday !== undefined) {
-    byDay = new Set<number>();
+    byDay = new Set();
+    const byWeekday: number[][] = [[], [], [], [], [], [], []];
+    for (const m of months) {
+      const total = daysInMonth(year, m);
+      let wd = weekdayAt(withDay(base, year, m, 1));
+      for (let d = 1; d <= total; d += 1) {
+        byWeekday[wd]!.push((m << 5) | d);
+        wd = (wd + 1) % 7;
+      }
+    }
     for (const entry of rule.byday) {
-      const matching: number[] = [];
-      for (let day = 1; day <= total; day += 1) {
-        if (weekdayAt(withDay(base, year, month, day)) === entry.weekday) {
-          matching.push(day);
-        }
-      }
+      const matching = byWeekday[entry.weekday]!;
       if (entry.ordinal === null) {
-        for (const day of matching) byDay.add(day);
-        continue;
-      }
-      const index =
-        entry.ordinal > 0 ? entry.ordinal - 1 : matching.length + entry.ordinal;
-      const day = matching[index];
-      if (day !== undefined) byDay.add(day);
-    }
-  }
-  // RFC 5545 §3.3.10: BYDAY expands on its own but narrows an explicit
-  // BYMONTHDAY, which is what makes "every Friday the 13th" one day a month.
-  const days = new Set<number>();
-  if (byMonthDay !== null && byDay !== null) {
-    for (const day of byMonthDay) if (byDay.has(day)) days.add(day);
-  } else if (byMonthDay !== null) {
-    for (const day of byMonthDay) days.add(day);
-  } else if (byDay !== null) {
-    for (const day of byDay) days.add(day);
-  } else if (base.day <= total) {
-    // An instance whose civil date does not exist is skipped, never clamped
-    // onto a neighbouring day; with a BY* rule the empty set is the answer.
-    days.add(base.day);
-  }
-  return [...days]
-    .sort((a, b) => a - b)
-    .map((day) => withDay(base, year, month, day));
-}
-
-/**
- * Without BYMONTH a yearly BY* rule is scoped to the whole year, not to
- * DTSTART's month: `BYDAY=20MO` is the twentieth Monday of the year.
- */
-function yearCandidates(
-  rule: RecurrenceRule,
-  base: LocalDateTime,
-  year: number,
-): LocalDateTime[] {
-  const everyDay: LocalDateTime[] = [];
-  for (let month = 1; month <= 12; month += 1) {
-    const total = daysInMonth(year, month);
-    for (let day = 1; day <= total; day += 1) {
-      everyDay.push(withDay(base, year, month, day));
-    }
-  }
-
-  let byDay: Set<string> | null = null;
-  if (rule.byday !== undefined) {
-    byDay = new Set<string>();
-    for (const entry of rule.byday) {
-      const matching = everyDay.filter((day) => weekdayAt(day) === entry.weekday);
-      if (entry.ordinal === null) {
-        for (const day of matching) byDay.add(formatLocal(day));
-        continue;
-      }
-      const index =
-        entry.ordinal > 0 ? entry.ordinal - 1 : matching.length + entry.ordinal;
-      const day = matching[index];
-      if (day !== undefined) byDay.add(formatLocal(day));
-    }
-  }
-
-  let byMonthDay: Set<string> | null = null;
-  if (rule.bymonthday !== undefined) {
-    byMonthDay = new Set<string>();
-    for (let month = 1; month <= 12; month += 1) {
-      const total = daysInMonth(year, month);
-      for (const day of rule.bymonthday) {
-        const resolved = day > 0 ? day : total + day + 1;
-        if (resolved >= 1 && resolved <= total) {
-          byMonthDay.add(formatLocal(withDay(base, year, month, resolved)));
-        }
+        for (const key of matching) byDay.add(key);
+      } else {
+        const key = matching[entry.ordinal > 0 ? entry.ordinal - 1 : matching.length + entry.ordinal];
+        if (key !== undefined) byDay.add(key);
       }
     }
   }
-
-  // BYDAY expands on its own but narrows an explicit BYMONTHDAY, the same
-  // rule that makes "every Friday the 13th" one day a month.
-  return everyDay.filter((day) => {
-    const key = formatLocal(day);
-    if (byDay !== null && byMonthDay !== null) {
-      return byDay.has(key) && byMonthDay.has(key);
-    }
-    if (byDay !== null) return byDay.has(key);
-    return byMonthDay !== null && byMonthDay.has(key);
-  });
+  // RFC 5545 §3.3.10: BYDAY expands alone, but intersects an explicit BYMONTHDAY.
+  const keys =
+    byMonthDay && byDay ? [...byMonthDay].filter((k) => byDay.has(k)) : [...(byMonthDay ?? byDay!)];
+  return keys.sort((a, b) => a - b).map((k) => withDay(base, year, k >> 5, k & 31));
 }
 
 function untilMs(rule: RecurrenceRule): number | null {
   if (rule.until === undefined) return null;
   if (rule.until.kind === "utc") return Date.parse(rule.until.iso);
-  if (rule.until.kind === "date") {
-    return localToMs(parseLocal(rule.until.date)) + DAY_MS - 1;
-  }
-  // Civil UNTIL is compared in the same local-as-ms domain as candidates.
-  // Callers convert a UTC UNTIL into this form when DTSTART is zoned.
+  if (rule.until.kind === "date") return localToMs(parseLocal(rule.until.date)) + DAY_MS - 1;
   return localToMs(parseLocal(rule.until.local));
 }
 
-/**
- * Expansion runs in local civil time; the caller converts each instance with
- * the DTSTART zone. Every loop is bounded, so a pathological rule costs a
- * fixed number of steps rather than the process.
- */
+function stepCandidates(rule: RecurrenceRule, dtstart: LocalDateTime, cursor: LocalDateTime): LocalDateTime[] {
+  if (rule.freq === "DAILY") return [cursor];
+  if (rule.freq === "WEEKLY") {
+    const weekdays = rule.byday ? rule.byday.map((e) => e.weekday) : [weekdayAt(dtstart)];
+    const startOfWeek = localToMs(cursor) - ((weekdayAt(cursor) - rule.wkst + 7) % 7) * DAY_MS;
+    return weekdays
+      .map((wd) => startOfWeek + ((wd - rule.wkst + 7) % 7) * DAY_MS)
+      .sort((a, b) => a - b)
+      .map((ms) => ({ ...msToLocal(ms), hour: dtstart.hour, minute: dtstart.minute, second: dtstart.second }));
+  }
+  if (rule.freq === "MONTHLY") return periodCandidates(rule, dtstart, cursor.year, [cursor.month]);
+  if (rule.bymonth !== undefined) {
+    return [...rule.bymonth]
+      .sort((a, b) => a - b)
+      .flatMap((m) => periodCandidates(rule, dtstart, cursor.year, [m]));
+  }
+  return periodCandidates(rule, dtstart, cursor.year, rule.byday || rule.bymonthday ? ALL_MONTHS : [dtstart.month]);
+}
+
+function advanceCursor(rule: RecurrenceRule, cursor: LocalDateTime): LocalDateTime {
+  if (rule.freq === "DAILY") return msToLocal(localToMs(cursor) + rule.interval * DAY_MS);
+  if (rule.freq === "WEEKLY") return msToLocal(localToMs(cursor) + rule.interval * 7 * DAY_MS);
+  if (rule.freq === "MONTHLY") {
+    const advanced = cursor.month - 1 + rule.interval;
+    return { ...cursor, year: cursor.year + Math.floor(advanced / 12), month: (advanced % 12) + 1, day: 1 };
+  }
+  return { ...cursor, year: cursor.year + rule.interval };
+}
+
+/** Expands in local civil time with hard step and instance bounds. */
 export function expand(
   rule: RecurrenceRule,
   dtstart: LocalDateTime,
   opts: ExpandOptions,
 ): ExpandResult {
+  const startMs = localToMs(dtstart);
   const limitMs = localToMs(opts.windowEnd);
   const ruleUntil = untilMs(rule);
   const collected: LocalDateTime[] = [];
+  const seen = new Set<string>();
   let emitted = 0;
   let steps = 0;
   let truncated = false;
 
   const accept = (candidate: LocalDateTime): boolean => {
     const ms = localToMs(candidate);
-    if (ms < localToMs(dtstart)) return true;
-    if (ruleUntil !== null && ms > ruleUntil) return false;
-    if (ms > limitMs) return false;
+    if (ms < startMs) return true;
+    if ((ruleUntil !== null && ms > ruleUntil) || ms > limitMs) return false;
     emitted += 1;
-    if (!opts.exdates.has(formatLocal(candidate))) collected.push(candidate);
+    const key = formatLocal(candidate);
+    if (!opts.exdates.has(key)) {
+      collected.push(candidate);
+      seen.add(key);
+    }
     return !(rule.count !== undefined && emitted >= rule.count);
   };
 
   let cursor = { ...dtstart };
   outer: for (;;) {
-    steps += 1;
-    if (steps > opts.maxSteps) {
+    if (++steps > opts.maxSteps) {
       truncated = true;
       break;
     }
-    let candidates: LocalDateTime[];
-    if (rule.freq === "DAILY") {
-      candidates = [cursor];
-    } else if (rule.freq === "WEEKLY") {
-      const weekdays =
-        rule.byday !== undefined
-          ? rule.byday.map((entry) => entry.weekday)
-          : [weekdayAt(dtstart)];
-      const startOfWeek =
-        localToMs(cursor) - ((weekdayAt(cursor) - rule.wkst + 7) % 7) * DAY_MS;
-      candidates = weekdays
-        .map(
-          (weekday) => startOfWeek + ((weekday - rule.wkst + 7) % 7) * DAY_MS,
-        )
-        .sort((a, b) => a - b)
-        .map((ms) => ({
-          ...msToLocal(ms),
-          hour: dtstart.hour,
-          minute: dtstart.minute,
-          second: dtstart.second,
-        }));
-    } else if (rule.freq === "MONTHLY") {
-      candidates = monthCandidates(rule, dtstart, cursor.year, cursor.month);
-    } else if (rule.bymonth !== undefined) {
-      candidates = [...rule.bymonth]
-        .sort((a, b) => a - b)
-        .flatMap((month) =>
-          rule.byday !== undefined || rule.bymonthday !== undefined
-            ? monthCandidates(rule, dtstart, cursor.year, month)
-            : dtstart.day <= daysInMonth(cursor.year, month)
-              ? [withDay(dtstart, cursor.year, month, dtstart.day)]
-              : [],
-        );
-    } else if (rule.byday !== undefined || rule.bymonthday !== undefined) {
-      candidates = yearCandidates(rule, dtstart, cursor.year);
-    } else {
-      candidates =
-        dtstart.day <= daysInMonth(cursor.year, dtstart.month)
-          ? [withDay(dtstart, cursor.year, dtstart.month, dtstart.day)]
-          : [];
-    }
-
-    for (const candidate of candidates) {
+    for (const candidate of stepCandidates(rule, dtstart, cursor)) {
       if (!accept(candidate)) break outer;
     }
     if (localToMs(cursor) > limitMs) break;
-
-    if (rule.freq === "DAILY") {
-      cursor = msToLocal(localToMs(cursor) + rule.interval * DAY_MS);
-    } else if (rule.freq === "WEEKLY") {
-      cursor = msToLocal(localToMs(cursor) + rule.interval * 7 * DAY_MS);
-    } else if (rule.freq === "MONTHLY") {
-      const advanced = cursor.month - 1 + rule.interval;
-      cursor = {
-        ...cursor,
-        year: cursor.year + Math.floor(advanced / 12),
-        month: (advanced % 12) + 1,
-        day: 1,
-      };
-    } else {
-      cursor = { ...cursor, year: cursor.year + rule.interval };
-    }
+    cursor = advanceCursor(rule, cursor);
     if (localToMs(cursor) > limitMs && collected.length > 0) break;
   }
 
   for (const rdate of opts.rdates) {
     const key = formatLocal(rdate);
-    if (opts.exdates.has(key)) continue;
-    if (collected.some((entry) => formatLocal(entry) === key)) continue;
-    collected.push(rdate);
+    if (!opts.exdates.has(key) && !seen.has(key)) {
+      collected.push(rdate);
+      seen.add(key);
+    }
   }
   collected.sort((a, b) => localToMs(a) - localToMs(b));
 
-  if (collected.length > opts.maxInstances) {
-    // Keep the most recent window: a long-running series is more useful at
-    // its tail than at its beginning.
-    return {
-      instances: collected.slice(-opts.maxInstances),
-      truncated: true,
-      steps,
-    };
-  }
-  return { instances: collected, truncated, steps };
+  // Keep the most recent tail when a long-running series exceeds the instance cap.
+  return collected.length > opts.maxInstances
+    ? { instances: collected.slice(-opts.maxInstances), truncated: true, steps }
+    : { instances: collected, truncated, steps };
 }

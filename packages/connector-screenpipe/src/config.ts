@@ -28,22 +28,12 @@ export interface ParsedScreenpipeConfig {
   retain_full_urls: boolean;
 }
 
-const CONFIG_KEYS = new Set([
-  "path",
-  "since",
-  "settle_seconds",
-  "timezone",
-  "retain_full_urls",
-]);
+const CONFIG_KEYS = new Set(["path", "since", "settle_seconds", "timezone", "retain_full_urls"]);
 
 export function parseConfig(config: unknown): ParsedScreenpipeConfig {
-  if (!isPlainObject(config)) {
-    misconfigured("config must be an object");
-  }
+  if (!isPlainObject(config)) misconfigured("config must be an object");
   for (const key of Object.keys(config)) {
-    if (!CONFIG_KEYS.has(key)) {
-      misconfigured("config contains an unknown key");
-    }
+    if (!CONFIG_KEYS.has(key)) misconfigured("config contains an unknown key");
   }
 
   const configuredPath = config["path"];
@@ -57,18 +47,15 @@ export function parseConfig(config: unknown): ParsedScreenpipeConfig {
   const settleSeconds = config["settle_seconds"];
   if (
     settleSeconds !== undefined &&
-    (typeof settleSeconds !== "number" ||
-      !Number.isInteger(settleSeconds) ||
-      settleSeconds < 0 ||
-      settleSeconds > 86_400)
+    (typeof settleSeconds !== "number" || !Number.isInteger(settleSeconds) || settleSeconds < 0 || settleSeconds > 86_400)
   ) {
     misconfigured("config.settle_seconds must be an integer from 0 to 86400");
   }
-  const timezone = config["timezone"];
   const retainFullUrls = config["retain_full_urls"];
   if (retainFullUrls !== undefined && typeof retainFullUrls !== "boolean") {
     misconfigured("config.retain_full_urls must be a boolean");
   }
+  const timezone = config["timezone"];
 
   return {
     path: path.resolve(configuredPath),
@@ -80,8 +67,5 @@ export function parseConfig(config: unknown): ParsedScreenpipeConfig {
 }
 
 function misconfigured(detail: string): never {
-  throw new ScreenpipeConnectorError(
-    "misconfigured",
-    `${SCREENPIPE_CONNECTOR_ID}: ${detail}`,
-  );
+  throw new ScreenpipeConnectorError("misconfigured", `${SCREENPIPE_CONNECTOR_ID}: ${detail}`);
 }

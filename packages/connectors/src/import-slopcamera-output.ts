@@ -1,7 +1,7 @@
-import { isPlainObject, isRfc3339, validateEventInput, type CaptureEventInput } from "@kizuki/core";
-import { encodeSourceRecordId, sha256Hex } from "./source-id";
+import { isPlainObject, type CaptureEventInput } from "@kizuki/core";
+import { finalizeReceiptEvent, parseReceiptJsonObject, refused, verifyReferencedBytes } from "./receipt-envelope";
+import { encodeSourceRecordId } from "./source-id";
 
-/** Pinned hraness/slopcamera output-reference admission. Not a dependency and not a render. */
 export const SLOPCAMERA_OUTPUT_PIN = Object.freeze({
   repository: "hraness/slopcamera",
   commit: "305151a9b3c039d0a41e4efd635b1f4569082e75",
@@ -13,7 +13,6 @@ export const SLOPCAMERA_OUTPUT_PIN = Object.freeze({
   schemaVersion: 1,
 });
 
-/** Draft identity only. Not registered, not a command, and not ingress. */
 export const SLOPCAMERA_OUTPUT_CONNECTOR_ID = "kizuki.import-slopcamera-output";
 export const SLOPCAMERA_OUTPUT_CONSENT = "owner-selected-local-file";
 export const MAX_SLOPCAMERA_OUTPUT_BYTES = 64 * 1024;
@@ -25,43 +24,19 @@ const KINDS = new Set([
   "studio.project-render-output-reference",
 ]);
 const KEYS = [
-  "bytes",
-  "kind",
-  "path",
-  "planArtifactSha256",
-  "projectId",
-  "revisionSha256",
-  "schemaVersion",
-  "sha256",
+  "bytes", "kind", "path", "planArtifactSha256",
+  "projectId", "revisionSha256", "schemaVersion", "sha256",
 ];
 const RESERVED = new Set([
-  ".filter-graphs",
-  ".overlay-cache",
-  ".staging",
-  "caption-assets",
-  "plans",
-  "receipts",
+  ".filter-graphs", ".overlay-cache", ".staging", "caption-assets", "plans", "receipts",
 ]);
 const NOTE_KEYS = ["author", "rationale", "outputSha256", "acceptance"];
 
 export type SlopcameraOutputCode =
-  | "ok"
-  | "referenced_bytes_unavailable"
-  | "consent_required"
-  | "invalid_observation"
-  | "byte_limit"
-  | "bound_exceeded"
-  | "invalid_json"
-  | "not_object"
-  | "unsupported_contract"
-  | "unsupported_field"
-  | "invalid_digest"
-  | "invalid_path"
-  | "invalid_record"
-  | "note_unbound"
-  | "acceptance_not_conferred"
-  | "digest_mismatch"
-  | "unexpected_reference";
+  | "ok" | "referenced_bytes_unavailable" | "consent_required" | "invalid_observation"
+  | "byte_limit" | "bound_exceeded" | "invalid_json" | "not_object" | "unsupported_contract"
+  | "unsupported_field" | "invalid_digest" | "invalid_path" | "invalid_record"
+  | "note_unbound" | "acceptance_not_conferred" | "digest_mismatch" | "unexpected_reference";
 
 export type SlopcameraOutputNote = {
   author: "owner" | "agent";
@@ -81,45 +56,35 @@ export type SlopcameraOutputParse =
 
 type Refusal = Extract<SlopcameraOutputParse, { status: "refused" }>;
 
-function refused(code: Refusal["code"], reason: string): Refusal {
-  return { status: "refused", code, reason };
-}
-
-function digest(value: unknown): string | Refusal {
-  if (typeof value !== "string" || !DIGEST.test(value)) {
-    return refused("invalid_digest", "content address must be 64 lowercase hex digits");
-  }
-  return value;
-}
+const digest = (value: unknown): string | Refusal =>
+  typeof value === "string" && DIGEST.test(value)
+    ? value
+    : refused("invalid_digest", "content address must be 64 lowercase hex digits");
 
 function safePath(value: unknown): string | Refusal {
   if (typeof value !== "string") return refused("invalid_path", "output path must be a string");
   if (
-    value.length === 0
-    || value.length > 512
-    || value.startsWith("/")
-    || value.startsWith("\\")
-    || /^[a-zA-Z]:/u.test(value)
-    || value.includes("\\")
-    || value.includes("\0")
-    || [...value].some((character) => {
-      const codePoint = character.codePointAt(0) ?? 0;
-      return codePoint <= 31 || codePoint === 127;
-    })
+    value.length === 0 ||
+    value.length > 512 ||
+    value.startsWith("/") ||
+    value.startsWith("\\") ||
+    /^[a-zA-Z]:/u.test(value) ||
+    value.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(value)
   ) {
     return refused("invalid_path", "output path is not a bounded repository-relative path");
   }
   const parts = value.split("/");
-  if (parts.some((part) => part.length === 0 || part === "." || part === "..")) {
+  if (parts.some((p) => p.length === 0 || p === "." || p === "..")) {
     return refused("invalid_path", "output path is not a bounded repository-relative path");
   }
   const leaf = parts.at(-1) ?? "";
   if (
-    parts[0] !== "renders"
-    || parts.length < 2
-    || RESERVED.has((parts[1] ?? "").toLowerCase())
-    || leaf.toLowerCase() === ".mp4"
-    || !leaf.endsWith(".mp4")
+    parts[0] !== "renders" ||
+    parts.length < 2 ||
+    RESERVED.has((parts[1] ?? "").toLowerCase()) ||
+    leaf.toLowerCase() === ".mp4" ||
+    !leaf.endsWith(".mp4")
   ) {
     return refused("invalid_path", "output path is outside the pinned renders/*.mp4 rule");
   }
@@ -127,7 +92,7 @@ function safePath(value: unknown): string | Refusal {
 }
 
 function noteOf(value: unknown, outputSha256: string): SlopcameraOutputNote | Refusal {
-  if (!isPlainObject(value) || !Object.keys(value).every((key) => NOTE_KEYS.includes(key))) {
+  if (!isPlainObject(value) || !Object.keys(value).every((k) => NOTE_KEYS.includes(k))) {
     return refused("unsupported_field", "note has a field outside the pinned evidence shape");
   }
   if (value["author"] !== "owner" && value["author"] !== "agent") {
@@ -155,11 +120,6 @@ function noteOf(value: unknown, outputSha256: string): SlopcameraOutputNote | Re
   };
 }
 
-/**
- * Parse one owner-selected slopcamera.project-render-output-reference.
- * The caller passes bytes. This function does not open paths, retrieve URLs,
- * or run imported project source.
- */
 export function parseSlopcameraRenderOutput(
   source: string,
   input: {
@@ -169,21 +129,19 @@ export function parseSlopcameraRenderOutput(
     note?: SlopcameraOutputNote;
   },
 ): SlopcameraOutputParse {
-  if (input.consent !== SLOPCAMERA_OUTPUT_CONSENT) {
-    return refused("consent_required", "explicit owner-selected local file consent is required");
-  }
-  if (!isRfc3339(input.observedAt)) return refused("invalid_observation", "observedAt must be RFC3339");
-  if (Buffer.byteLength(source, "utf8") > MAX_SLOPCAMERA_OUTPUT_BYTES) {
-    return refused("byte_limit", "output reference exceeds the adapter byte limit");
-  }
-  let raw: unknown;
-  try { raw = JSON.parse(source); } catch { return refused("invalid_json", "output reference is not one JSON value"); }
-  if (!isPlainObject(raw)) return refused("not_object", "output reference must be one JSON object");
+  const raw = parseReceiptJsonObject(source, input, {
+    consent: SLOPCAMERA_OUTPUT_CONSENT,
+    maxBytes: MAX_SLOPCAMERA_OUTPUT_BYTES,
+    noun: "output reference",
+  });
+  if ("status" in raw) return raw as Refusal;
   const keys = Object.keys(raw);
-  if (keys.length > KEYS.length || keys.some((key) => !KEYS.includes(key))) {
+  if (keys.length > KEYS.length || keys.some((k) => !KEYS.includes(k))) {
     return refused("unsupported_field", "output reference has a field outside the pinned profile");
   }
-  if (KEYS.some((key) => !keys.includes(key))) return refused("invalid_record", "output reference is missing a pinned field");
+  if (KEYS.some((k) => !keys.includes(k))) {
+    return refused("invalid_record", "output reference is missing a pinned field");
+  }
   if (typeof raw["kind"] !== "string" || !KINDS.has(raw["kind"]) || raw["schemaVersion"] !== 1) {
     return refused("unsupported_contract", "only the pinned output-reference schema is admitted");
   }
@@ -196,7 +154,11 @@ export function parseSlopcameraRenderOutput(
   const path = safePath(raw["path"]);
   if (typeof path !== "string") return path;
   const projectId = raw["projectId"];
-  if (typeof projectId !== "string" || !projectId.startsWith("project_") || !PROJECT_SUFFIX.test(projectId.slice("project_".length))) {
+  if (
+    typeof projectId !== "string" ||
+    !projectId.startsWith("project_") ||
+    !PROJECT_SUFFIX.test(projectId.slice("project_".length))
+  ) {
     return refused("invalid_record", "project id is outside the pinned shape");
   }
   const bytes = raw["bytes"];
@@ -206,24 +168,15 @@ export function parseSlopcameraRenderOutput(
   const note = input.note === undefined ? undefined : noteOf(input.note, outputSha256);
   if (note && "status" in note) return note;
 
-  const refs = [planSha256, revisionSha256, outputSha256];
-  const supplied = input.referencedBytes;
-  if (supplied !== undefined && !isPlainObject(supplied)) {
-    return refused("invalid_record", "referenced bytes must be a record of digest to text");
-  }
-  const have = new Set<string>();
-  if (supplied !== undefined) {
-    for (const [key, body] of Object.entries(supplied)) {
-      if (!DIGEST.test(key) || !refs.includes(key)) {
-        return refused("unexpected_reference", "referenced bytes name a digest this output does not use");
-      }
-      if (typeof body !== "string") return refused("invalid_record", "referenced bytes must be text");
-      if (sha256Hex(body) !== key) return refused("digest_mismatch", "supplied bytes do not match the content address");
-      have.add(key);
-    }
-  }
-  const missingDigests = refs.filter((ref) => !have.has(ref));
+  const verified = verifyReferencedBytes(
+    input.referencedBytes,
+    [planSha256, revisionSha256, outputSha256],
+    { digestRe: DIGEST, prefix: "", noun: "output" },
+  );
+  if ("status" in verified) return verified as Refusal;
+  const { missingDigests } = verified;
   const partial = missingDigests.length > 0;
+
   const draft: CaptureEventInput = {
     schema: "kizuki.event/v1",
     connector_id: SLOPCAMERA_OUTPUT_CONNECTOR_ID,
@@ -290,9 +243,5 @@ export function parseSlopcameraRenderOutput(
       },
     },
   };
-  const event = validateEventInput(draft);
-  if (!event.ok) return refused("invalid_record", "output reference does not fit kizuki.event/v1");
-  return partial
-    ? { status: "partial", code: "referenced_bytes_unavailable", event: event.value, missingDigests }
-    : { status: "normalized", code: "ok", event: event.value, missingDigests };
+  return finalizeReceiptEvent(draft, missingDigests, "output reference") as SlopcameraOutputParse;
 }

@@ -2,124 +2,63 @@ import terminalWidth from "string-width";
 import { sanitize, stripAnsi } from "@kizuki/core/internal";
 export { sanitize, stripAnsi };
 
-/**
- * Terminal text primitives. Everything the audit screen prints passes
- * through here, so width math is done once and captured text (which is
- * attacker-controlled input, invariant 7) can never carry an escape sequence
- * into the owner's terminal.
- */
-
 export const ESC = "\x1b";
 export const CSI = `${ESC}[`;
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+export const graphemes = (text: string): string[] => [...graphemeSegmenter.segment(stripAnsi(text))].map(({ segment }) => segment);
+export const charWidth = (ch: string): number => terminalWidth(ch, { ambiguousIsNarrow: false });
+export const stringWidth = (text: string): number => terminalWidth(stripAnsi(text), { ambiguousIsNarrow: false });
 
-export function graphemes(text: string): string[] {
-  return [...graphemeSegmenter.segment(stripAnsi(text))].map(({ segment }) => segment);
-}
-
-export function charWidth(ch: string): number {
-  return terminalWidth(ch, { ambiguousIsNarrow: false });
-}
-
-export function stringWidth(text: string): number {
-  return terminalWidth(stripAnsi(text), { ambiguousIsNarrow: false });
-}
-
-/** Width-aware truncation for plain (ANSI-free) text. */
 export function truncate(text: string, width: number, ellipsis = "…"): string {
   if (width <= 0) return "";
   if (stringWidth(text) <= width) return text;
   const tail = stringWidth(ellipsis) <= width ? ellipsis : "";
-  const tailWidth = stringWidth(tail);
-  const budget = Math.max(0, width - tailWidth);
-  let out = "";
-  let used = 0;
+  const budget = Math.max(0, width - stringWidth(tail));
+  let out = "", used = 0;
   for (const ch of graphemes(text)) {
     const w = charWidth(ch);
     if (used + w > budget) break;
-    out += ch;
-    used += w;
+    out += ch; used += w;
   }
-  // A cluster wider than the available cells cannot be split. Keep the line
-  // visible with one ASCII replacement cell rather than emitting an overflow.
-  if (out.length === 0 && budget > 0) out = "?";
-  return out + tail;
+  return (out.length === 0 && budget > 0 ? "?" : out) + tail;
 }
 
-/** Pads or hard-caps a line to exactly `width` columns. Overflow is truncated after stripping ANSI. */
 export function padEnd(text: string, width: number): string {
   if (width <= 0) return "";
-  const current = stringWidth(text);
-  const fitted = current > width ? truncate(stripAnsi(text), width, "") : text;
+  const fitted = stringWidth(text) > width ? truncate(stripAnsi(text), width, "") : text;
   return fitted + " ".repeat(Math.max(0, width - stringWidth(fitted)));
 }
 
-/** Word-wraps plain text to `width` columns; blank lines survive, long tokens hard-break. */
 export function wrap(text: string, width: number): string[] {
-  const w = Math.max(1, width);
-  const out: string[] = [];
+  const w = Math.max(1, width), out: string[] = [];
   for (const paragraph of text.split("\n")) {
-    if (paragraph.trim().length === 0) {
-      out.push("");
-      continue;
-    }
-    let line = "";
-    let lineWidth = 0;
-    for (const word of paragraph.split(/\s+/).filter((t) => t.length > 0)) {
+    if (paragraph.trim().length === 0) { out.push(""); continue; }
+    let line = "", lineWidth = 0;
+    for (const word of paragraph.split(/\s+/).filter(Boolean)) {
       const wordWidth = stringWidth(word);
       if (wordWidth > w) {
-        if (line.length > 0) {
-          out.push(line);
-          line = "";
-          lineWidth = 0;
-        }
-        let chunk = "";
-        let chunkWidth = 0;
+        if (line.length > 0) { out.push(line); line = ""; lineWidth = 0; }
+        let chunk = "", chunkWidth = 0;
         for (const ch of graphemes(word)) {
           const cw = charWidth(ch);
-          if (cw > w) {
-            if (chunk.length > 0) out.push(chunk);
-            chunk = "";
-            chunkWidth = 0;
-            out.push("?");
-            continue;
-          }
-          if (chunkWidth + cw > w) {
-            if (chunk.length > 0) out.push(chunk);
-            chunk = "";
-            chunkWidth = 0;
-          }
-          chunk += ch;
-          chunkWidth += cw;
+          if (cw > w) { if (chunk.length > 0) out.push(chunk); chunk = ""; chunkWidth = 0; out.push("?"); continue; }
+          if (chunkWidth + cw > w) { if (chunk.length > 0) out.push(chunk); chunk = ""; chunkWidth = 0; }
+          chunk += ch; chunkWidth += cw;
         }
-        line = chunk;
-        lineWidth = chunkWidth;
-        continue;
+        line = chunk; lineWidth = chunkWidth; continue;
       }
       const sep = line.length > 0 ? 1 : 0;
-      if (lineWidth + sep + wordWidth > w) {
-        out.push(line);
-        line = word;
-        lineWidth = wordWidth;
-      } else {
-        line = sep ? `${line} ${word}` : word;
-        lineWidth += sep + wordWidth;
-      }
+      if (lineWidth + sep + wordWidth > w) { out.push(line); line = word; lineWidth = wordWidth; }
+      else { line = sep ? `${line} ${word}` : word; lineWidth += sep + wordWidth; }
     }
     if (line.length > 0) out.push(line);
   }
   return out;
 }
 
-export function colorsEnabled(
-  env: Record<string, string | undefined> = process.env,
-  isTTY = true,
-): boolean {
-  if (!isTTY) return false;
-  if (env["NO_COLOR"] !== undefined && env["NO_COLOR"] !== "") return false;
-  if (env["TERM"] === "dumb") return false;
-  return true;
+export function colorsEnabled(env: Record<string, string | undefined> = process.env, isTTY = true): boolean {
+  return isTTY && !(env["NO_COLOR"] !== undefined && env["NO_COLOR"] !== "") && env["TERM"] !== "dumb";
 }
 
 export interface Paint {
@@ -136,37 +75,12 @@ const sgr = (codes: string, s: string): string => `${CSI}${codes}m${s}${CSI}0m`;
 export function paint(enabled: boolean): Paint {
   if (!enabled) {
     const id = (s: string): string => s;
-    return {
-      enabled,
-      bold: id,
-      dim: id,
-      inverse: id,
-      fg: (_c, s) => s,
-      fgBold: (_c, s) => s,
-    };
+    return { enabled, bold: id, dim: id, inverse: id, fg: (_c, s) => s, fgBold: (_c, s) => s };
   }
   return {
-    enabled,
-    bold: (s) => sgr("1", s),
-    dim: (s) => sgr("2", s),
-    inverse: (s) => sgr("7", s),
-    fg: (c, s) => sgr(`38;5;${c}`, s),
-    fgBold: (c, s) => sgr(`1;38;5;${c}`, s),
+    enabled, bold: (s) => sgr("1", s), dim: (s) => sgr("2", s), inverse: (s) => sgr("7", s),
+    fg: (c, s) => sgr(`38;5;${c}`, s), fgBold: (c, s) => sgr(`1;38;5;${c}`, s),
   };
 }
 
-/** 256-color indices chosen to read on both dark and light backgrounds. */
-export const COLOR = {
-  accent: 110,
-  ok: 71,
-  warn: 179,
-  danger: 167,
-  entity: 74,
-  capture: 108,
-  edit: 179,
-  merge: 139,
-  deletion: 167,
-  purge: 203,
-  rule: 240,
-  meta: 245,
-} as const;
+export const COLOR = { accent: 110, ok: 71, warn: 179, danger: 167, entity: 74, capture: 108, edit: 179, merge: 139, deletion: 167, purge: 203, rule: 240, meta: 245 } as const;

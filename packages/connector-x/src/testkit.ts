@@ -1,16 +1,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import {
-  FIXTURE_ACCOUNT_SOURCE,
-  FIXTURE_TWEETS_SOURCE,
-} from "./fixture";
+import { FIXTURE_ACCOUNT_SOURCE, FIXTURE_TWEETS_SOURCE } from "./fixture";
 
-export {
-  FIXTURE_ACCOUNT_ID,
-  FIXTURE_ACCOUNT_SOURCE,
-  FIXTURE_OBSERVED_AT,
-  FIXTURE_TWEETS_SOURCE,
-} from "./fixture";
+export { FIXTURE_ACCOUNT_ID, FIXTURE_ACCOUNT_SOURCE, FIXTURE_OBSERVED_AT, FIXTURE_TWEETS_SOURCE } from "./fixture";
 
 export async function writeFixtureArchive(root: string): Promise<void> {
   const data = path.join(root, "data");

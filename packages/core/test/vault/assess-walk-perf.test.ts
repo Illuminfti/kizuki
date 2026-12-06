@@ -976,4 +976,95 @@ describe("assessWalkEvidence bulk parity and fast-path invalidation", () => {
       reason: "held",
     });
   });
+
+  test("batched assessWalkEvidence catches post-write text and metadata tampering with triggers intact", async () => {
+    const f = createFixture();
+    const key = ulid();
+    registerConnection(f.db, "fixture", key);
+    setSourceGrant(f.db, {
+      source_key: key,
+      expected_revision: 0,
+      operation_id: "tamper-init",
+      policy: FULL_POLICY,
+    });
+    const capText = accept(
+      f.db,
+      { ...validEvent(), connector_id: "fixture", source_record_id: "rec-tamper-text", text: "Original verified text." },
+      { source: { source_key: key, expected_revision: 1 } },
+    );
+    const capMeta = accept(
+      f.db,
+      {
+        ...validEvent(),
+        connector_id: "fixture",
+        source_record_id: "rec-tamper-meta",
+        text: "Original metadata text.",
+        metadata: { tag: "clean" },
+      },
+      { source: { source_key: key, expected_revision: 1 } },
+    );
+    const capClean = accept(
+      f.db,
+      { ...validEvent(), connector_id: "fixture", source_record_id: "rec-tamper-clean", text: "Untouched clean fact." },
+      { source: { source_key: key, expected_revision: 1 } },
+    );
+    if (capText.status !== "stored" || capMeta.status !== "stored" || capClean.status !== "stored") {
+      throw new Error("events not stored");
+    }
+    const rText = write(
+      f.io,
+      await storeClaim(f.db, capText.event.event_id, {
+        target: "facts/tamper-text",
+        subject: "topic:tamper-text",
+        predicate: null,
+        object: null,
+        body: "Original verified text.",
+        frontmatter: { type: "fact", title: "Tamper Text" },
+        producer: "model",
+        model_ref: "fixture:synthetic",
+      }),
+    );
+    const rMeta = write(
+      f.io,
+      await storeClaim(f.db, capMeta.event.event_id, {
+        target: "facts/tamper-meta",
+        subject: "topic:tamper-meta",
+        predicate: null,
+        object: null,
+        body: "Original metadata text.",
+        frontmatter: { type: "fact", title: "Tamper Meta" },
+        producer: "model",
+        model_ref: "fixture:synthetic",
+      }),
+    );
+    const rClean = write(
+      f.io,
+      await storeClaim(f.db, capClean.event.event_id, {
+        target: "facts/tamper-clean",
+        subject: "topic:tamper-clean",
+        predicate: null,
+        object: null,
+        body: "Untouched clean fact.",
+        frontmatter: { type: "fact", title: "Tamper Clean" },
+        producer: "model",
+        model_ref: "fixture:synthetic",
+      }),
+    );
+
+    const pages = listCanonPages(f.vault);
+    // Warm cache before tamper: all 3 pages are admitted.
+    const before = assessWalkEvidence(f.db, pages, "derive");
+    expect(before.get(rText.page_path)?.evidence.admitted).toBe(true);
+    expect(before.get(rMeta.page_path)?.evidence.admitted).toBe(true);
+    expect(before.get(rClean.page_path)?.evidence.admitted).toBe(true);
+
+    // Mutate mutable columns directly in SQLite (events_identity_update trigger remains intact).
+    f.db.query("UPDATE events SET text = 'tampered' WHERE event_id = ?").run(capText.event.event_id);
+    f.db.query("UPDATE events SET metadata = '{\"tag\":\"tampered\"}' WHERE event_id = ?").run(capMeta.event.event_id);
+
+    const after = assessWalkEvidence(f.db, pages, "derive");
+    expect(after.get(rText.page_path)?.evidence).toEqual({ admitted: false, reason: "sources_unavailable" });
+    expect(after.get(rMeta.page_path)?.evidence).toEqual({ admitted: false, reason: "sources_unavailable" });
+    expect(after.get(rClean.page_path)?.evidence.admitted).toBe(true);
+  });
 });

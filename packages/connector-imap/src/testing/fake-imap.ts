@@ -1,20 +1,10 @@
-import {
-  ascii,
-  bodyStructure,
-  headerBytes,
-  joined,
-  parseRanges,
-  tokenize,
-} from "./fake-wire";
-
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+import { UTF8_DECODER, UTF8_ENCODER, concatBytes, quoteImap } from "../text";
+import { ascii, bodyStructure, headerBytes, joined, parseRanges, tokenize } from "./fake-wire";
 
 export interface FakeMessage {
   uid: number;
   internaldate: string;
   raw: Uint8Array;
-  /** Declared RFC822.SIZE; omit to report the actual body length. */
   reportedSize?: number;
 }
 
@@ -29,27 +19,22 @@ export interface FakeFolder {
 export interface FakeImapOptions {
   username?: string;
   password?: string;
-  /** Response code the server attaches when LOGIN is refused, e.g. `LIMIT`. */
   loginFailureCode?: string | null;
-  /** Quotes the submitted credentials back in the refusal, as a hostile one would. */
   echoCredentialsOnFailure?: boolean;
   preauth?: boolean;
   delimiter?: string;
-  /** Names the fetched section `BODY[]<0>`, as some real servers do. */
   decorateBodySection?: boolean;
-  /** Answers every UID FETCH with the whole mailbox, ignoring the set asked for. */
   fetchIgnoresRange?: boolean;
 }
 
-/**
- * An in-process IMAP4rev1 subset for tests. It rejects the mutating commands
- * outright so a connector that ever learned to send one would fail loudly.
- */
+const bodyKey = (wire: string, uid: number): string => `${wire}\u0001${uid}`;
+
+/** In-process read-only IMAP4rev1 fake; explicitly refuses mutating commands. */
 export class FakeImapServer {
   readonly received: string[] = [];
   readonly folders: FakeFolder[];
   private readonly options: Required<FakeImapOptions>;
-  private buffer = new Uint8Array(0);
+  private buffer: Uint8Array = new Uint8Array(0);
   private awaitingLiteral = 0;
   private partial = "";
   private authenticated: boolean;
@@ -76,24 +61,12 @@ export class FakeImapServer {
   }
 
   greeting(): Uint8Array {
-    return ascii(
-      this.options.preauth
-        ? "* PREAUTH ready\r\n"
-        : "* OK fake service ready\r\n",
-    );
+    return ascii(this.options.preauth ? "* PREAUTH ready\r\n" : "* OK fake service ready\r\n");
   }
 
-  delayNext(ms: number): void {
-    this.pendingDelayMs = ms;
-  }
-
-  oversizedLiteralNext(): void {
-    this.pendingOversizedLiteral = true;
-  }
-
-  byeNext(): void {
-    this.pendingBye = true;
-  }
+  delayNext(ms: number): void { this.pendingDelayMs = ms; }
+  oversizedLiteralNext(): void { this.pendingOversizedLiteral = true; }
+  byeNext(): void { this.pendingBye = true; }
 
   takeDelay(): number {
     const delay = this.pendingDelayMs;
@@ -109,75 +82,51 @@ export class FakeImapServer {
 
   expunge(wire: string, uid: number): void {
     const folder = this.folder(wire);
-    folder.messages = folder.messages.filter((message) => message.uid !== uid);
+    folder.messages = folder.messages.filter((m) => m.uid !== uid);
   }
 
-  append(
-    wire: string,
-    raw: string,
-    internaldate = "01-Mar-2026 09:00:00 +0000",
-  ): number {
+  append(wire: string, raw: string, internaldate = "01-Mar-2026 09:00:00 +0000"): number {
     const folder = this.folder(wire);
-    const uid = folder.uidnext;
-    folder.uidnext += 1;
-    folder.messages.push({ uid, internaldate, raw: encoder.encode(raw) });
+    const uid = folder.uidnext++;
+    folder.messages.push({ uid, internaldate, raw: UTF8_ENCODER.encode(raw) });
     return uid;
   }
 
-  /** Answers a body fetch for this UID with no body, the way a server does
-   * when the message went away between the two fetches of one page. */
-  withholdBody(wire: string, uid: number): void {
-    this.withheld.add(`${wire}\u0001${uid}`);
-  }
+  withholdBody(wire: string, uid: number): void { this.withheld.add(bodyKey(wire, uid)); }
+  nilBody(wire: string, uid: number): void { this.nilBodies.add(bodyKey(wire, uid)); }
 
-  /** Hands the body back, the way a server does once the fault clears. */
   restoreBody(wire: string, uid: number): void {
-    this.withheld.delete(`${wire}\u0001${uid}`);
-    this.nilBodies.delete(`${wire}\u0001${uid}`);
+    const key = bodyKey(wire, uid);
+    this.withheld.delete(key);
+    this.nilBodies.delete(key);
   }
 
-  /** Answers a body fetch with `BODY[] NIL`, another form of a vanished body. */
-  nilBody(wire: string, uid: number): void {
-    this.nilBodies.add(`${wire}\u0001${uid}`);
-  }
-
-  /** Re-numbers a mailbox the way a restored server does. */
   resetUidValidity(wire: string): void {
     const folder = this.folder(wire);
     folder.uidvalidity += 1;
-    folder.messages = folder.messages.map((message, index) => ({
-      ...message,
-      uid: index + 1,
-    }));
+    folder.messages = folder.messages.map((m, i) => ({ ...m, uid: i + 1 }));
     folder.uidnext = folder.messages.length + 1;
   }
 
   feed(bytes: Uint8Array): Uint8Array[] {
-    const merged = new Uint8Array(this.buffer.length + bytes.length);
-    merged.set(this.buffer, 0);
-    merged.set(bytes, this.buffer.length);
-    this.buffer = merged;
+    this.buffer = concatBytes(this.buffer, bytes);
     const responses: Uint8Array[] = [];
-
     for (;;) {
       if (this.awaitingLiteral > 0) {
         if (this.buffer.length < this.awaitingLiteral) break;
         const payload = this.buffer.slice(0, this.awaitingLiteral);
         this.buffer = this.buffer.slice(this.awaitingLiteral);
         this.awaitingLiteral = 0;
-        const text = decoder.decode(payload);
+        const text = UTF8_DECODER.decode(payload);
         this.received.push(text);
-        this.partial += `"${text.replace(/([\\"])/g, "\\$1")}"`;
+        this.partial += quoteImap(text);
         continue;
       }
-      const newline = this.buffer.indexOf(0x0a);
-      if (newline === -1) break;
-      const end =
-        newline > 0 && this.buffer[newline - 1] === 0x0d
-          ? newline - 1
-          : newline;
-      const line = decoder.decode(this.buffer.slice(0, end));
-      this.buffer = this.buffer.slice(newline + 1);
+      const nl = this.buffer.indexOf(0x0a);
+      if (nl === -1) break;
+      const end = nl > 0 && this.buffer[nl - 1] === 0x0d ? nl - 1 : nl;
+      const line = UTF8_DECODER.decode(this.buffer.slice(0, end));
+      this.buffer = this.buffer.slice(nl + 1);
       this.received.push(line);
 
       const marker = /\{(\d+)\+?\}$/.exec(line);
@@ -203,26 +152,16 @@ export class FakeImapServer {
       this.pendingOversizedLiteral = false;
       return [ascii("* OK {9000000}\r\n")];
     }
-    const args = tokenize(command);
-    const tag = args[0] ?? "";
-    const verb = (args[1] ?? "").toUpperCase();
-    const rest = args.slice(2);
-
+    const [tag = "", rawVerb = "", ...rest] = tokenize(command);
+    const verb = rawVerb.toUpperCase();
     switch (verb) {
-      case "CAPABILITY":
-        return [ascii("* CAPABILITY IMAP4rev1\r\n"), ascii(`${tag} OK done\r\n`)];
-      case "LOGIN":
-        return this.login(tag, rest);
-      case "LIST":
-        return this.list(tag);
-      case "EXAMINE":
-        return this.examine(tag, rest[0] ?? "");
-      case "UID":
-        return this.uid(tag, rest);
-      case "NOOP":
-        return [ascii(`${tag} OK done\r\n`)];
-      case "LOGOUT":
-        return [ascii("* BYE logging out\r\n"), ascii(`${tag} OK done\r\n`)];
+      case "CAPABILITY": return [ascii("* CAPABILITY IMAP4rev1\r\n"), ascii(`${tag} OK done\r\n`)];
+      case "LOGIN": return this.login(tag, rest);
+      case "LIST": return this.list(tag);
+      case "EXAMINE": return this.examine(tag, rest[0] ?? "");
+      case "UID": return this.uid(tag, rest);
+      case "NOOP": return [ascii(`${tag} OK done\r\n`)];
+      case "LOGOUT": return [ascii("* BYE logging out\r\n"), ascii(`${tag} OK done\r\n`)];
       case "SELECT":
       case "STORE":
       case "EXPUNGE":
@@ -233,19 +172,12 @@ export class FakeImapServer {
     }
   }
 
-  private login(tag: string, args: string[]): Uint8Array[] {
-    const [username, password] = args;
-    if (
-      username === this.options.username &&
-      password === this.options.password
-    ) {
+  private login(tag: string, [username, password]: string[]): Uint8Array[] {
+    if (username === this.options.username && password === this.options.password) {
       this.authenticated = true;
       return [ascii(`${tag} OK signed in\r\n`)];
     }
-    const code =
-      this.options.loginFailureCode === null
-        ? ""
-        : `[${this.options.loginFailureCode}] `;
+    const code = this.options.loginFailureCode === null ? "" : `[${this.options.loginFailureCode}] `;
     const text = this.options.echoCredentialsOnFailure
       ? `rejected ${username ?? ""} ${password ?? ""}`
       : "Invalid credentials";
@@ -253,25 +185,17 @@ export class FakeImapServer {
   }
 
   private list(tag: string): Uint8Array[] {
-    if (!this.authenticated) {
-      return [ascii(`${tag} NO not authenticated\r\n`)];
-    }
-    const lines = this.folders.map((folder) =>
-      ascii(
-        `* LIST (${folder.attributes.join(" ")}) "${this.options.delimiter}" "${folder.wire}"\r\n`,
-      ),
+    if (!this.authenticated) return [ascii(`${tag} NO not authenticated\r\n`)];
+    const lines = this.folders.map((f) =>
+      ascii(`* LIST (${f.attributes.join(" ")}) "${this.options.delimiter}" "${f.wire}"\r\n`),
     );
     return [...lines, ascii(`${tag} OK done\r\n`)];
   }
 
   private examine(tag: string, wire: string): Uint8Array[] {
-    if (!this.authenticated) {
-      return [ascii(`${tag} NO not authenticated\r\n`)];
-    }
+    if (!this.authenticated) return [ascii(`${tag} NO not authenticated\r\n`)];
     const folder = this.folders.find((entry) => entry.wire === wire);
-    if (folder === undefined) {
-      return [ascii(`${tag} NO [TRYCREATE] no such mailbox\r\n`)];
-    }
+    if (folder === undefined) return [ascii(`${tag} NO [TRYCREATE] no such mailbox\r\n`)];
     if (folder.attributes.some((flag) => flag.toLowerCase() === "\\noselect")) {
       return [ascii(`${tag} NO mailbox is not selectable\r\n`)];
     }
@@ -289,77 +213,38 @@ export class FakeImapServer {
     const folder = this.selected;
     if (folder === null) return [ascii(`${tag} BAD no mailbox examined\r\n`)];
     if (verb === "SEARCH") return this.search(tag, folder, args.slice(1));
-    if (verb !== "FETCH") {
-      return [ascii(`${tag} BAD unsupported uid command\r\n`)];
-    }
+    if (verb !== "FETCH") return [ascii(`${tag} BAD unsupported uid command\r\n`)];
 
-    const set = args[1] ?? "";
+    const ranges = parseRanges(args[1] ?? "", folder.uidnext);
     const items = (args[2] ?? "").toUpperCase();
-    const ranges = parseRanges(set, folder.uidnext);
     const selected = folder.messages
-      .filter(
-        (message) =>
-          this.options.fetchIgnoresRange ||
-          ranges.some(
-            (range) => message.uid >= range.first && message.uid <= range.last,
-          ),
-      )
+      .filter((m) => this.options.fetchIgnoresRange || ranges.some((r) => m.uid >= r.first && m.uid <= r.last))
       .sort((a, b) => a.uid - b.uid);
 
-    const lines: Uint8Array[] = [];
     const decoration = this.options.decorateBodySection ? "<0>" : "";
-    const literal = (
-      sequence: number,
-      uid: number,
-      section: string,
-      payload: Uint8Array,
-    ): Uint8Array =>
+    const literal = (seq: number, uid: number, section: string, payload: Uint8Array): Uint8Array =>
       joined([
-        ascii(
-          `* ${sequence} FETCH (UID ${uid} BODY[${section}]${decoration} {${payload.length}}\r\n`,
-        ),
+        ascii(`* ${seq} FETCH (UID ${uid} BODY[${section}]${decoration} {${payload.length}}\r\n`),
         payload,
         ascii(")\r\n"),
       ]);
-    selected.forEach((message, index) => {
-      const sequence = index + 1;
-      const bodyWanted =
-        items.includes("BODY.PEEK[HEADER]") || items.includes("BODY.PEEK[]");
-      if (bodyWanted && this.withheld.has(`${folder.wire}\u0001${message.uid}`)) {
-        lines.push(ascii(`* ${sequence} FETCH (UID ${message.uid})\r\n`));
-        return;
-      }
-      if (bodyWanted && this.nilBodies.has(`${folder.wire}\u0001${message.uid}`)) {
-        const section = items.includes("BODY.PEEK[HEADER]") ? "HEADER" : "";
-        lines.push(
-          ascii(
-            `* ${sequence} FETCH (UID ${message.uid} BODY[${section}] NIL)\r\n`,
-          ),
-        );
-        return;
+
+    const lines = selected.map((m, idx): Uint8Array => {
+      const seq = idx + 1;
+      const key = bodyKey(folder.wire, m.uid);
+      const wantHeader = items.includes("BODY.PEEK[HEADER]");
+      const wantBody = wantHeader || items.includes("BODY.PEEK[]");
+      if (wantBody && this.withheld.has(key)) return ascii(`* ${seq} FETCH (UID ${m.uid})\r\n`);
+      if (wantBody && this.nilBodies.has(key)) {
+        return ascii(`* ${seq} FETCH (UID ${m.uid} BODY[${wantHeader ? "HEADER" : ""}] NIL)\r\n`);
       }
       if (items.includes("BODYSTRUCTURE")) {
-        lines.push(
-          ascii(
-            `* ${sequence} FETCH (UID ${message.uid} BODYSTRUCTURE ${bodyStructure(message.raw)})\r\n`,
-          ),
-        );
-        return;
+        return ascii(`* ${seq} FETCH (UID ${m.uid} BODYSTRUCTURE ${bodyStructure(m.raw)})\r\n`);
       }
-      if (items.includes("BODY.PEEK[HEADER]")) {
-        lines.push(
-          literal(sequence, message.uid, "HEADER", headerBytes(message.raw)),
-        );
-        return;
-      }
-      if (items.includes("BODY.PEEK[]")) {
-        lines.push(literal(sequence, message.uid, "", message.raw));
-        return;
-      }
-      lines.push(
-        ascii(
-          `* ${sequence} FETCH (UID ${message.uid} INTERNALDATE "${message.internaldate}" RFC822.SIZE ${message.reportedSize ?? message.raw.length})\r\n`,
-        ),
+      if (wantHeader) return literal(seq, m.uid, "HEADER", headerBytes(m.raw));
+      if (items.includes("BODY.PEEK[]")) return literal(seq, m.uid, "", m.raw);
+      return ascii(
+        `* ${seq} FETCH (UID ${m.uid} INTERNALDATE "${m.internaldate}" RFC822.SIZE ${m.reportedSize ?? m.raw.length})\r\n`,
       );
     });
     return [...lines, ascii(`${tag} OK done\r\n`)];
@@ -371,12 +256,12 @@ export class FakeImapServer {
       .split(/\s+/)
       .filter((piece) => piece.includes("@"))
       .map((piece) => piece.replace(/"/g, "").toLowerCase());
-    const matches = folder.messages.filter((message) => {
-      const text = decoder.decode(message.raw).toLowerCase();
+    const matches = folder.messages.filter((m) => {
+      const text = UTF8_DECODER.decode(m.raw).toLowerCase();
       return needles.some((needle) => text.includes(needle));
     });
     return [
-      ascii(`* SEARCH ${matches.map((message) => message.uid).join(" ")}\r\n`),
+      ascii(`* SEARCH ${matches.map((m) => m.uid).join(" ")}\r\n`),
       ascii(`${tag} OK done\r\n`),
     ];
   }

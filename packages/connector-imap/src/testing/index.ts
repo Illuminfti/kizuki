@@ -1,11 +1,12 @@
-import { DEFAULT_MAX_MESSAGE_BYTES } from "../state";
-import type { ImapState } from "../state";
 import {
   FIXTURE_FOLDER_WIRE,
   FIXTURE_MESSAGES,
   FIXTURE_UIDVALIDITY,
   fixtureBytes,
 } from "../fixture";
+import { DEFAULT_MAX_MESSAGE_BYTES } from "../state";
+import type { ImapState } from "../state";
+import { UTF8_ENCODER } from "../text";
 import { FakeImapServer } from "./fake-imap";
 import type { FakeFolder } from "./fake-imap";
 
@@ -31,19 +32,17 @@ export function fixtureState(overrides: Partial<ImapState> = {}): ImapState {
   };
 }
 
-/** The fixture messages as a seeded mailbox for `FakeImapServer`. */
 export function fixtureMailbox(): FakeFolder[] {
-  const encoder = new TextEncoder();
   return [
     {
       wire: FIXTURE_FOLDER_WIRE,
       attributes: ["\\HasNoChildren"],
       uidvalidity: FIXTURE_UIDVALIDITY,
       uidnext: FIXTURE_MESSAGES.length + 1,
-      messages: FIXTURE_MESSAGES.map((message) => ({
-        uid: message.uid,
-        internaldate: message.internaldate,
-        raw: fixtureBytes(message),
+      messages: FIXTURE_MESSAGES.map((m) => ({
+        uid: m.uid,
+        internaldate: m.internaldate,
+        raw: fixtureBytes(m),
       })),
     },
     {
@@ -55,7 +54,7 @@ export function fixtureMailbox(): FakeFolder[] {
         {
           uid: 1,
           internaldate: "01-Feb-2026 12:00:00 +0000",
-          raw: encoder.encode(
+          raw: UTF8_ENCODER.encode(
             [
               "From: Grace <grace@acme.example>",
               "To: ada@acme.example",
@@ -71,13 +70,7 @@ export function fixtureMailbox(): FakeFolder[] {
         },
       ],
     },
-    {
-      wire: "&AOk-quipe",
-      attributes: ["\\Noselect"],
-      uidvalidity: 3,
-      uidnext: 1,
-      messages: [],
-    },
+    { wire: "&AOk-quipe", attributes: ["\\Noselect"], uidvalidity: 3, uidnext: 1, messages: [] },
   ];
 }
 
