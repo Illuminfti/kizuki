@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { isPlainObject } from "./db";
+import { isPlainObject, isStringIn, omitUndefined } from "./db";
 
 export const MEMT_PROTOCOL_VERSION = "memt-http-v1" as const;
 export const MEMT_SNAPSHOT_FORMAT = "memt-memory-v1" as const;
@@ -7,49 +7,21 @@ export const MEMT_DEFAULT_CHUNK_TOKENS = 2048;
 export const MEMT_LEASE_MIN_TTL_S = 1;
 export const MEMT_LEASE_MAX_TTL_S = 3600;
 
-export const MEMT_MODEL_FAMILIES = [
-  "memt-nano",
-  "memt-flash",
-  "memt-pro",
-] as const;
+export const MEMT_MODEL_FAMILIES = ["memt-nano", "memt-flash", "memt-pro"] as const;
 export type MemTModelFamily = (typeof MEMT_MODEL_FAMILIES)[number];
 
-export const MEMT_COMMIT_CHUNK_POLICIES = [
-  "atomic",
-  "global",
-  "tail",
-] as const;
+export const MEMT_COMMIT_CHUNK_POLICIES = ["atomic", "global", "tail"] as const;
 export type MemTCommitChunkPolicy = (typeof MEMT_COMMIT_CHUNK_POLICIES)[number];
 
 export const MEMT_CONTROL_ACTIONS = [
-  "create",
-  "acquire",
-  "renew",
-  "release",
-  "begin",
-  "publish",
-  "abort",
-  "export",
-  "import",
-  "memory_read",
-  "inspect",
-  "close",
+  "create", "acquire", "renew", "release", "begin", "publish",
+  "abort", "export", "import", "memory_read", "inspect", "close",
 ] as const;
 export type MemTControlAction = (typeof MEMT_CONTROL_ACTIONS)[number];
 
 export type MemTErrorStage =
-  | "identity"
-  | "capabilities"
-  | "control"
-  | "query"
-  | "commit"
-  | "begin"
-  | "publish"
-  | "abort"
-  | "export"
-  | "import"
-  | "recover"
-  | "transport";
+  | "identity" | "capabilities" | "control" | "query" | "commit"
+  | "begin" | "publish" | "abort" | "export" | "import" | "recover" | "transport";
 
 export interface MemTClientErrorOptions {
   readonly status?: number;
@@ -74,10 +46,7 @@ export class MemTClientError extends Error {
   readonly expectedEpoch: string | undefined;
 
   constructor(message: string, options: MemTClientErrorOptions) {
-    super(
-      message,
-      options.cause !== undefined ? { cause: options.cause } : undefined,
-    );
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "MemTClientError";
     this.status = options.status;
     this.code = options.code ?? "memt_error";
@@ -178,12 +147,7 @@ export type MemTControlRequest =
   | MemTControlInspectRequest
   | MemTControlCloseRequest;
 
-export type MemTTransactionState =
-  | "open"
-  | "committed"
-  | "published"
-  | "aborted"
-  | "unknown";
+export type MemTTransactionState = "open" | "committed" | "published" | "aborted" | "unknown";
 
 export interface MemTTransactionReceipt {
   readonly transaction: string;
@@ -260,17 +224,34 @@ export interface ParsedMemTRid {
 }
 
 const RID_TOKEN_PATTERN = /^[A-Za-z0-9._:@/-]{1,128}$/;
+const KNOWN_TX_STATES = ["open", "committed", "published", "aborted"] as const;
 
-function assertRidSegment(
-  value: string,
-  label: string,
-  stage: MemTErrorStage,
-): void {
+function fail(message: string, code: string, stage: MemTErrorStage): never {
+  throw new MemTClientError(message, { code, stage });
+}
+
+function assertObject(raw: unknown, label: string, stage: MemTErrorStage): Record<string, unknown> {
+  if (!isPlainObject(raw)) fail(`${label} returned non-object JSON`, "protocol_error", stage);
+  return raw;
+}
+
+function optStr(obj: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const k of keys) if (typeof obj[k] === "string") return obj[k];
+  return undefined;
+}
+
+function optBool(obj: Record<string, unknown>, key: string): boolean | undefined {
+  return typeof obj[key] === "boolean" ? obj[key] : undefined;
+}
+
+function optNum(obj: Record<string, unknown>, key: string): number | undefined {
+  const v = obj[key];
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function assertRidSegment(value: string, label: string, stage: MemTErrorStage): void {
   if (!RID_TOKEN_PATTERN.test(value) || value.includes("|")) {
-    throw new MemTClientError(
-      `Invalid MemT ${label} for RID construction: must be non-empty without '|' or whitespace`,
-      { code: "invalid_rid_segment", stage },
-    );
+    fail(`Invalid MemT ${label} for RID construction: must be non-empty without '|' or whitespace`, "invalid_rid_segment", stage);
   }
 }
 
@@ -278,27 +259,17 @@ export function generateMemTNonce(): string {
   return randomBytes(8).toString("hex");
 }
 
-export function buildQueryRid(
-  session: string,
-  nonce: string = generateMemTNonce(),
-): string {
+export function buildQueryRid(session: string, nonce: string = generateMemTNonce()): string {
   assertRidSegment(session, "session", "query");
   assertRidSegment(nonce, "nonce", "query");
   return `memt|${session}|query|${nonce}`;
 }
 
-export function buildCommitRid(
-  session: string,
-  tokenCount: number,
-  nonce: string = generateMemTNonce(),
-): string {
+export function buildCommitRid(session: string, tokenCount: number, nonce: string = generateMemTNonce()): string {
   assertRidSegment(session, "session", "commit");
   assertRidSegment(nonce, "nonce", "commit");
   if (!Number.isSafeInteger(tokenCount) || tokenCount <= 0) {
-    throw new MemTClientError(
-      `Invalid MemT commit token_count (${String(tokenCount)}): must be a positive integer`,
-      { code: "invalid_commit_tokens", stage: "commit" },
-    );
+    fail(`Invalid MemT commit token_count (${String(tokenCount)}): must be a positive integer`, "invalid_commit_tokens", "commit");
   }
   return `memt|${session}|commit:${tokenCount}|${nonce}`;
 }
@@ -306,21 +277,9 @@ export function buildCommitRid(
 export function parseMemTRid(rid: string): ParsedMemTRid | null {
   const parts = rid.split("|");
   if (parts.length !== 4 || parts[0] !== "memt") return null;
-  const session = parts[1];
-  const op = parts[2];
-  const nonce = parts[3];
-  if (
-    session === undefined ||
-    op === undefined ||
-    nonce === undefined ||
-    !RID_TOKEN_PATTERN.test(session) ||
-    !RID_TOKEN_PATTERN.test(nonce)
-  ) {
-    return null;
-  }
-  if (op === "query") {
-    return { session, mode: "query", nonce };
-  }
+  const [, session, op, nonce] = parts;
+  if (!session || !op || !nonce || !RID_TOKEN_PATTERN.test(session) || !RID_TOKEN_PATTERN.test(nonce)) return null;
+  if (op === "query") return { session, mode: "query", nonce };
   if (op.startsWith("commit:")) {
     const rawCount = op.slice("commit:".length);
     if (!/^[1-9][0-9]*$/.test(rawCount)) return null;
@@ -331,20 +290,9 @@ export function parseMemTRid(rid: string): ParsedMemTRid | null {
   return null;
 }
 
-export function validateLeaseTtl(
-  ttl: number,
-  stage: MemTErrorStage = "control",
-): number {
-  if (
-    typeof ttl !== "number" ||
-    !Number.isSafeInteger(ttl) ||
-    ttl < MEMT_LEASE_MIN_TTL_S ||
-    ttl > MEMT_LEASE_MAX_TTL_S
-  ) {
-    throw new MemTClientError(
-      `Lease TTL must be an integer between ${MEMT_LEASE_MIN_TTL_S} and ${MEMT_LEASE_MAX_TTL_S} seconds`,
-      { code: "invalid_lease_ttl", stage },
-    );
+export function validateLeaseTtl(ttl: number, stage: MemTErrorStage = "control"): number {
+  if (typeof ttl !== "number" || !Number.isSafeInteger(ttl) || ttl < MEMT_LEASE_MIN_TTL_S || ttl > MEMT_LEASE_MAX_TTL_S) {
+    fail(`Lease TTL must be an integer between ${MEMT_LEASE_MIN_TTL_S} and ${MEMT_LEASE_MAX_TTL_S} seconds`, "invalid_lease_ttl", stage);
   }
   return ttl;
 }
@@ -354,203 +302,101 @@ export function normalizeMemTModel(raw: unknown): MemTModelFamily | null {
   const lower = raw.trim().toLowerCase();
   for (const family of MEMT_MODEL_FAMILIES) {
     const suffix = family.slice("memt-".length);
-    if (
-      lower === family ||
-      lower.includes(`memt-1.0-${suffix}`) ||
-      lower.endsWith(`/${family}`)
-    ) {
-      return family;
-    }
+    if (lower === family || lower.includes(`memt-1.0-${suffix}`) || lower.endsWith(`/${family}`)) return family;
   }
   return null;
 }
 
-function readNonEmptyString(
-  obj: Record<string, unknown>,
-  key: string,
-  stage: MemTErrorStage,
-): string {
+function readNonEmptyString(obj: Record<string, unknown>, key: string, stage: MemTErrorStage): string {
   const value = obj[key];
   if (typeof value !== "string" || value.trim().length === 0) {
-    throw new MemTClientError(`Missing or invalid '${key}' in MemT response`, {
-      code: "protocol_error",
-      stage,
-    });
+    fail(`Missing or invalid '${key}' in MemT response`, "protocol_error", stage);
   }
   return value.trim();
 }
 
-function readEpochString(
-  value: unknown,
-  stage: MemTErrorStage,
-  required: boolean,
-): string | undefined {
+function readEpochString(value: unknown, stage: MemTErrorStage, required: boolean): string | undefined {
   if (value === undefined || value === null) {
-    if (required) {
-      throw new MemTClientError("Missing 'epoch' in MemT response", {
-        code: "protocol_error",
-        stage,
-      });
-    }
+    if (required) fail("Missing 'epoch' in MemT response", "protocol_error", stage);
     return undefined;
   }
-  if (typeof value === "string" && value.trim().length > 0) {
-    return value.trim();
-  }
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
-    return String(value);
-  }
-  throw new MemTClientError("Invalid 'epoch' in MemT response", {
-    code: "protocol_error",
-    stage,
-  });
+  if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  fail("Invalid 'epoch' in MemT response", "protocol_error", stage);
 }
 
-function readPositiveInt(
-  obj: Record<string, unknown>,
-  key: string,
-  stage: MemTErrorStage,
-  fallback?: number,
-): number {
+function readPositiveInt(obj: Record<string, unknown>, key: string, stage: MemTErrorStage, fallback?: number): number {
   const value = obj[key];
   if (value === undefined && fallback !== undefined) return fallback;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-    throw new MemTClientError(
-      `Invalid positive integer '${key}' in MemT response`,
-      { code: "protocol_error", stage },
-    );
+    fail(`Invalid positive integer '${key}' in MemT response`, "protocol_error", stage);
   }
   return value;
 }
 
 export function parseMemTIdentity(raw: unknown): MemTIdentity {
-  if (!isPlainObject(raw)) {
-    throw new MemTClientError("GET /memt/identity returned non-object JSON", {
-      code: "protocol_error",
-      stage: "identity",
-    });
-  }
-  const model = normalizeMemTModel(raw["model"]);
+  const obj = assertObject(raw, "GET /memt/identity", "identity");
+  const model = normalizeMemTModel(obj["model"]);
   if (model === null) {
-    throw new MemTClientError(
-      `Unsupported MemT model identity '${String(raw["model"])}' (expected memt-nano | memt-flash | memt-pro)`,
-      { code: "protocol_error", stage: "identity" },
-    );
+    fail(`Unsupported MemT model identity '${String(obj["model"])}' (expected memt-nano | memt-flash | memt-pro)`, "protocol_error", "identity");
   }
-  const config_sha256 = readNonEmptyString(raw, "config_sha256", "identity");
-  const checkpoint_id = readNonEmptyString(raw, "checkpoint_id", "identity");
-  const sglang_version = readNonEmptyString(raw, "sglang_version", "identity");
-  const runtimeRaw = raw["memt_runtime"];
-  if (!isPlainObject(runtimeRaw)) {
-    throw new MemTClientError(
-      "Missing or invalid 'memt_runtime' in /memt/identity",
-      { code: "protocol_error", stage: "identity" },
-    );
-  }
+  const runtimeRaw = obj["memt_runtime"];
+  if (!isPlainObject(runtimeRaw)) fail("Missing or invalid 'memt_runtime' in /memt/identity", "protocol_error", "identity");
   return Object.freeze({
     model,
-    config_sha256,
-    checkpoint_id,
-    sglang_version,
+    config_sha256: readNonEmptyString(obj, "config_sha256", "identity"),
+    checkpoint_id: readNonEmptyString(obj, "checkpoint_id", "identity"),
+    sglang_version: readNonEmptyString(obj, "sglang_version", "identity"),
     memt_runtime: Object.freeze({ ...runtimeRaw }),
   });
 }
 
 export function parseMemTCapabilities(raw: unknown): MemTCapabilities {
-  if (!isPlainObject(raw)) {
-    throw new MemTClientError(
-      "GET /memt/capabilities returned non-object JSON",
-      { code: "protocol_error", stage: "capabilities" },
-    );
+  const obj = assertObject(raw, "GET /memt/capabilities", "capabilities");
+  if (obj["protocol"] !== MEMT_PROTOCOL_VERSION) {
+    fail(`Unsupported MemT protocol '${String(obj["protocol"])}' (expected '${MEMT_PROTOCOL_VERSION}')`, "protocol_mismatch", "capabilities");
   }
-  const protocol = raw["protocol"];
-  if (protocol !== MEMT_PROTOCOL_VERSION) {
-    throw new MemTClientError(
-      `Unsupported MemT protocol '${String(protocol)}' (expected '${MEMT_PROTOCOL_VERSION}')`,
-      { code: "protocol_mismatch", stage: "capabilities" },
-    );
+  const epoch = readEpochString(obj["epoch"], "capabilities", true)!;
+  if (obj["snapshot_format"] !== MEMT_SNAPSHOT_FORMAT) {
+    fail(`Unsupported MemT snapshot format '${String(obj["snapshot_format"])}' (expected '${MEMT_SNAPSHOT_FORMAT}')`, "protocol_mismatch", "capabilities");
   }
-  const epoch = readEpochString(raw["epoch"], "capabilities", true)!;
-  const snapshotFormat = raw["snapshot_format"];
-  if (snapshotFormat !== MEMT_SNAPSHOT_FORMAT) {
-    throw new MemTClientError(
-      `Unsupported MemT snapshot format '${String(snapshotFormat)}' (expected '${MEMT_SNAPSHOT_FORMAT}')`,
-      { code: "protocol_mismatch", stage: "capabilities" },
-    );
+  const policy = obj["commit_chunk_policy"];
+  if (!isStringIn(policy, MEMT_COMMIT_CHUNK_POLICIES)) {
+    fail(`Unsupported commit_chunk_policy '${String(policy)}'`, "protocol_error", "capabilities");
   }
-  const chunk_tokens = readPositiveInt(
-    raw,
-    "chunk_tokens",
-    "capabilities",
-    MEMT_DEFAULT_CHUNK_TOKENS,
-  );
-  const max_prefill_tokens = readPositiveInt(
-    raw,
-    "max_prefill_tokens",
-    "capabilities",
-  );
-  const policy = raw["commit_chunk_policy"];
-  if (
-    typeof policy !== "string" ||
-    !(MEMT_COMMIT_CHUNK_POLICIES as readonly string[]).includes(policy)
-  ) {
-    throw new MemTClientError(
-      `Unsupported commit_chunk_policy '${String(policy)}'`,
-      { code: "protocol_error", stage: "capabilities" },
-    );
-  }
-  const max_commit_tokens = readPositiveInt(
-    raw,
-    "max_commit_tokens",
-    "capabilities",
-  );
-  const streamingRaw = raw["streaming"] ?? raw["supports_streaming"] ?? false;
-  const retainKvRaw = raw["retain_kv"] ?? raw["supports_retain_kv"] ?? false;
-  if (typeof streamingRaw !== "boolean" || typeof retainKvRaw !== "boolean") {
-    throw new MemTClientError(
-      "Invalid boolean capability flags in /memt/capabilities",
-      { code: "protocol_error", stage: "capabilities" },
-    );
+  const streaming = obj["streaming"] ?? obj["supports_streaming"] ?? false;
+  const retain_kv = obj["retain_kv"] ?? obj["supports_retain_kv"] ?? false;
+  if (typeof streaming !== "boolean" || typeof retain_kv !== "boolean") {
+    fail("Invalid boolean capability flags in /memt/capabilities", "protocol_error", "capabilities");
   }
   return Object.freeze({
     protocol: MEMT_PROTOCOL_VERSION,
     epoch,
     snapshot_format: MEMT_SNAPSHOT_FORMAT,
-    chunk_tokens,
-    max_prefill_tokens,
-    commit_chunk_policy: policy as MemTCommitChunkPolicy,
-    max_commit_tokens,
-    streaming: streamingRaw,
-    retain_kv: retainKvRaw,
-    raw: Object.freeze({ ...raw }),
+    chunk_tokens: readPositiveInt(obj, "chunk_tokens", "capabilities", MEMT_DEFAULT_CHUNK_TOKENS),
+    max_prefill_tokens: readPositiveInt(obj, "max_prefill_tokens", "capabilities"),
+    commit_chunk_policy: policy,
+    max_commit_tokens: readPositiveInt(obj, "max_commit_tokens", "capabilities"),
+    streaming,
+    retain_kv,
+    raw: Object.freeze({ ...obj }),
   });
 }
 
 function parseTransactionReceipt(raw: unknown): MemTTransactionReceipt | null {
   if (!isPlainObject(raw)) return null;
-  const tx = raw["transaction"];
-  const state = raw["state"];
-  if (typeof tx !== "string" || tx.length === 0) return null;
-  const normalizedState: MemTTransactionState =
-    state === "open" ||
-    state === "committed" ||
-    state === "published" ||
-    state === "aborted"
-      ? state
-      : "unknown";
-  return Object.freeze({
-    transaction: tx,
-    state: normalizedState,
-    ...(typeof raw["committed_tokens"] === "number"
-      ? { committed_tokens: raw["committed_tokens"] }
-      : {}),
-    ...(typeof raw["committed_chunks"] === "number"
-      ? { committed_chunks: raw["committed_chunks"] }
-      : {}),
-    ...(typeof raw["updated_at"] === "string"
-      ? { updated_at: raw["updated_at"] }
-      : {}),
-  });
+  const tx = optStr(raw, "transaction");
+  if (!tx) return null;
+  const state: MemTTransactionState = isStringIn(raw["state"], KNOWN_TX_STATES) ? raw["state"] : "unknown";
+  return Object.freeze(
+    omitUndefined({
+      transaction: tx,
+      state,
+      committed_tokens: typeof raw["committed_tokens"] === "number" ? raw["committed_tokens"] : undefined,
+      committed_chunks: typeof raw["committed_chunks"] === "number" ? raw["committed_chunks"] : undefined,
+      updated_at: optStr(raw, "updated_at"),
+    }),
+  );
 }
 
 function parseSessionInspect(
@@ -558,53 +404,29 @@ function parseSessionInspect(
   fallbackSession: string | undefined,
   fallbackEpoch: string | undefined,
 ): MemTSessionInspect {
-  const session =
-    typeof raw["session"] === "string" && raw["session"].length > 0
-      ? raw["session"]
-      : (fallbackSession ?? "");
-  const epoch =
-    readEpochString(raw["epoch"], "control", false) ?? fallbackEpoch ?? "";
   const transactions: Record<string, MemTTransactionReceipt> = {};
+  const addReceipt = (entry: unknown) => {
+    const parsed = parseTransactionReceipt(entry);
+    if (parsed !== null) transactions[parsed.transaction] = parsed;
+  };
   if (isPlainObject(raw["transactions"])) {
     for (const [key, entry] of Object.entries(raw["transactions"])) {
-      const parsed = parseTransactionReceipt(
-        isPlainObject(entry) ? { transaction: key, ...entry } : entry,
-      );
-      if (parsed !== null) {
-        transactions[parsed.transaction] = parsed;
-      }
+      addReceipt(isPlainObject(entry) ? { transaction: key, ...entry } : entry);
     }
   } else if (Array.isArray(raw["transactions"])) {
-    for (const entry of raw["transactions"]) {
-      const parsed = parseTransactionReceipt(entry);
-      if (parsed !== null) {
-        transactions[parsed.transaction] = parsed;
-      }
-    }
+    for (const entry of raw["transactions"]) addReceipt(entry);
   }
   const lastTx = parseTransactionReceipt(raw["last_transaction"]);
-  if (lastTx !== null && transactions[lastTx.transaction] === undefined) {
-    transactions[lastTx.transaction] = lastTx;
-  }
+  if (lastTx !== null && transactions[lastTx.transaction] === undefined) transactions[lastTx.transaction] = lastTx;
   return Object.freeze({
-    session,
-    epoch,
+    session: (optStr(raw, "session") || fallbackSession) ?? "",
+    epoch: readEpochString(raw["epoch"], "control", false) ?? fallbackEpoch ?? "",
     memory_read: Boolean(raw["memory_read"]),
     retain_kv: Boolean(raw["retain_kv"]),
-    lease: typeof raw["lease"] === "string" ? raw["lease"] : null,
-    lease_expires_at:
-      typeof raw["lease_expires_at"] === "string"
-        ? raw["lease_expires_at"]
-        : null,
-    active_transaction:
-      typeof raw["active_transaction"] === "string"
-        ? raw["active_transaction"]
-        : null,
-    committed_tokens:
-      typeof raw["committed_tokens"] === "number" &&
-      Number.isFinite(raw["committed_tokens"])
-        ? raw["committed_tokens"]
-        : 0,
+    lease: optStr(raw, "lease") ?? null,
+    lease_expires_at: optStr(raw, "lease_expires_at") ?? null,
+    active_transaction: optStr(raw, "active_transaction") ?? null,
+    committed_tokens: optNum(raw, "committed_tokens") ?? 0,
     transactions: Object.freeze(transactions),
     last_transaction: lastTx,
   });
@@ -615,168 +437,71 @@ export function parseMemTControlResponse(
   raw: unknown,
   fallbackSession?: string,
 ): MemTControlResponse {
-  if (!isPlainObject(raw)) {
-    throw new MemTClientError(
-      `POST /memt/control (${action}) returned non-object JSON`,
-      { code: "protocol_error", stage: "control" },
-    );
-  }
-  const ok = raw["ok"] === undefined ? true : Boolean(raw["ok"]);
-  const epoch = readEpochString(raw["epoch"], "control", false);
-  const session =
-    typeof raw["session"] === "string" && raw["session"].length > 0
-      ? raw["session"]
-      : fallbackSession;
-  const lease = typeof raw["lease"] === "string" ? raw["lease"] : undefined;
-  const leaseExpiresAt =
-    typeof raw["lease_expires_at"] === "string"
-      ? raw["lease_expires_at"]
-      : undefined;
-  const transaction =
-    typeof raw["transaction"] === "string" ? raw["transaction"] : undefined;
-  const memoryRead =
-    typeof raw["memory_read"] === "boolean" ? raw["memory_read"] : undefined;
-  const retainKv =
-    typeof raw["retain_kv"] === "boolean" ? raw["retain_kv"] : undefined;
-  const snapshotPath =
-    typeof raw["snapshot_path"] === "string"
-      ? raw["snapshot_path"]
-      : typeof raw["path"] === "string"
-        ? raw["path"]
-        : undefined;
-  const snapshotName =
-    typeof raw["snapshot_name"] === "string"
-      ? raw["snapshot_name"]
-      : typeof raw["name"] === "string"
-        ? raw["name"]
-        : undefined;
-  const committedTokens =
-    typeof raw["committed_tokens"] === "number" &&
-    Number.isFinite(raw["committed_tokens"])
-      ? raw["committed_tokens"]
-      : undefined;
-  const receipt = parseTransactionReceipt(raw["receipt"]) ?? undefined;
-  const stateSource = isPlainObject(raw["state"])
-    ? raw["state"]
-    : action === "inspect"
-      ? raw
-      : undefined;
-  const state =
-    stateSource !== undefined
-      ? parseSessionInspect(stateSource, session, epoch)
-      : undefined;
-
-  return Object.freeze({
-    ok,
-    action,
-    ...(session !== undefined ? { session } : {}),
-    ...(epoch !== undefined ? { epoch } : {}),
-    ...(lease !== undefined ? { lease } : {}),
-    ...(leaseExpiresAt !== undefined ? { lease_expires_at: leaseExpiresAt } : {}),
-    ...(transaction !== undefined ? { transaction } : {}),
-    ...(memoryRead !== undefined ? { memory_read: memoryRead } : {}),
-    ...(retainKv !== undefined ? { retain_kv: retainKv } : {}),
-    ...(snapshotPath !== undefined ? { snapshot_path: snapshotPath } : {}),
-    ...(snapshotName !== undefined ? { snapshot_name: snapshotName } : {}),
-    ...(committedTokens !== undefined ? { committed_tokens: committedTokens } : {}),
-    ...(state !== undefined ? { state } : {}),
-    ...(receipt !== undefined ? { receipt } : {}),
-    raw: Object.freeze({ ...raw }),
-  });
+  const obj = assertObject(raw, `POST /memt/control (${action})`, "control");
+  const epoch = readEpochString(obj["epoch"], "control", false);
+  const session = optStr(obj, "session") || fallbackSession;
+  const stateSource = isPlainObject(obj["state"]) ? obj["state"] : action === "inspect" ? obj : undefined;
+  return Object.freeze(
+    omitUndefined({
+      ok: obj["ok"] === undefined ? true : Boolean(obj["ok"]),
+      action,
+      session,
+      epoch,
+      lease: optStr(obj, "lease"),
+      lease_expires_at: optStr(obj, "lease_expires_at"),
+      transaction: optStr(obj, "transaction"),
+      memory_read: optBool(obj, "memory_read"),
+      retain_kv: optBool(obj, "retain_kv"),
+      snapshot_path: optStr(obj, "snapshot_path", "path"),
+      snapshot_name: optStr(obj, "snapshot_name", "name"),
+      committed_tokens: optNum(obj, "committed_tokens"),
+      state: stateSource !== undefined ? parseSessionInspect(stateSource, session, epoch) : undefined,
+      receipt: parseTransactionReceipt(obj["receipt"]) ?? undefined,
+      raw: Object.freeze({ ...obj }),
+    }),
+  );
 }
 
 export function validateGenerateRequest(req: MemTGenerateRequest): ParsedMemTRid {
   const parsedRid = parseMemTRid(req.rid);
   const stage: MemTErrorStage = parsedRid?.mode === "commit" ? "commit" : "query";
   if (parsedRid === null) {
-    throw new MemTClientError(
+    fail(
       `Invalid MemT generate RID '${req.rid}': expected memt|<session>|query|<nonce> or memt|<session>|commit:<tokens>|<nonce>`,
-      { code: "invalid_rid", stage },
+      "invalid_rid",
+      stage,
     );
   }
   if (typeof req.memt_epoch !== "string" || req.memt_epoch.trim().length === 0) {
-    throw new MemTClientError("memt_epoch is required on POST /generate", {
-      code: "missing_epoch",
-      stage,
-    });
+    fail("memt_epoch is required on POST /generate", "missing_epoch", stage);
   }
   if (req.text === undefined && req.input_ids === undefined) {
-    throw new MemTClientError("POST /generate requires 'text' or 'input_ids'", {
-      code: "invalid_request",
-      stage,
-    });
+    fail("POST /generate requires 'text' or 'input_ids'", "invalid_request", stage);
   }
   const sp = req.sampling_params;
-  if (sp.n !== 1) {
-    throw new MemTClientError("sampling_params.n must be 1 for MemT requests", {
-      code: "invalid_sampling_params",
-      stage,
-    });
-  }
-  if (sp.ignore_eos !== false) {
-    throw new MemTClientError(
-      "sampling_params.ignore_eos must be false for MemT requests",
-      { code: "invalid_sampling_params", stage },
-    );
-  }
+  if (sp.n !== 1) fail("sampling_params.n must be 1 for MemT requests", "invalid_sampling_params", stage);
+  if (sp.ignore_eos !== false) fail("sampling_params.ignore_eos must be false for MemT requests", "invalid_sampling_params", stage);
   if (parsedRid.mode === "commit") {
-    if (sp.max_new_tokens !== 0) {
-      throw new MemTClientError(
-        "sampling_params.max_new_tokens must be 0 for MemT commit requests",
-        { code: "invalid_sampling_params", stage: "commit" },
-      );
+    if (sp.max_new_tokens !== 0) fail("sampling_params.max_new_tokens must be 0 for MemT commit requests", "invalid_sampling_params", "commit");
+    if (typeof req.memt_lease !== "string" || req.memt_lease.length === 0) fail("memt_lease is required for MemT commit requests", "missing_lease", "commit");
+    if (typeof req.memt_transaction !== "string" || req.memt_transaction.length === 0) {
+      fail("memt_transaction is required for MemT commit requests", "missing_transaction", "commit");
     }
-    if (typeof req.memt_lease !== "string" || req.memt_lease.length === 0) {
-      throw new MemTClientError("memt_lease is required for MemT commit requests", {
-        code: "missing_lease",
-        stage: "commit",
-      });
-    }
-    if (
-      typeof req.memt_transaction !== "string" ||
-      req.memt_transaction.length === 0
-    ) {
-      throw new MemTClientError(
-        "memt_transaction is required for MemT commit requests",
-        { code: "missing_transaction", stage: "commit" },
-      );
-    }
-  } else {
-    if (
-      typeof sp.max_new_tokens !== "number" ||
-      !Number.isSafeInteger(sp.max_new_tokens) ||
-      sp.max_new_tokens <= 0
-    ) {
-      throw new MemTClientError(
-        "sampling_params.max_new_tokens must be an explicit positive integer for MemT query requests",
-        { code: "invalid_sampling_params", stage: "query" },
-      );
-    }
+  } else if (typeof sp.max_new_tokens !== "number" || !Number.isSafeInteger(sp.max_new_tokens) || sp.max_new_tokens <= 0) {
+    fail("sampling_params.max_new_tokens must be an explicit positive integer for MemT query requests", "invalid_sampling_params", "query");
   }
   return parsedRid;
 }
 
-export function parseMemTGenerateResponse(
-  raw: unknown,
-  stage: "query" | "commit",
-): MemTGenerateResponse {
-  if (!isPlainObject(raw)) {
-    throw new MemTClientError("POST /generate returned non-object JSON", {
-      code: "protocol_error",
-      stage,
-    });
-  }
-  const text = typeof raw["text"] === "string" ? raw["text"] : "";
-  const rid = typeof raw["rid"] === "string" ? raw["rid"] : undefined;
-  const memtEpoch = readEpochString(raw["memt_epoch"] ?? raw["epoch"], stage, false);
-  const metaInfo = isPlainObject(raw["meta_info"])
-    ? Object.freeze({ ...raw["meta_info"] })
-    : undefined;
-  return Object.freeze({
-    text,
-    ...(rid !== undefined ? { rid } : {}),
-    ...(memtEpoch !== undefined ? { memt_epoch: memtEpoch } : {}),
-    ...(metaInfo !== undefined ? { meta_info: metaInfo } : {}),
-    raw: Object.freeze({ ...raw }),
-  });
+export function parseMemTGenerateResponse(raw: unknown, stage: "query" | "commit"): MemTGenerateResponse {
+  const obj = assertObject(raw, "POST /generate", stage);
+  return Object.freeze(
+    omitUndefined({
+      text: optStr(obj, "text") ?? "",
+      rid: optStr(obj, "rid"),
+      memt_epoch: readEpochString(obj["memt_epoch"] ?? obj["epoch"], stage, false),
+      meta_info: isPlainObject(obj["meta_info"]) ? Object.freeze({ ...obj["meta_info"] }) : undefined,
+      raw: Object.freeze({ ...obj }),
+    }),
+  );
 }

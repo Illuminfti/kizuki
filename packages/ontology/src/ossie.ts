@@ -1,14 +1,12 @@
 import type { OntologyStore } from "./store";
 import {
-  isOntologySensitivity,
+  assertValidSensitivity,
+  isPlainRecord,
   normalizeAttributes,
   normalizeOntologySensitivity,
+  nowIso,
 } from "./types";
-import type {
-  OntologyAttribute,
-  OntologyScopeOptions,
-  OntologySensitivity,
-} from "./types";
+import type { OntologyAttribute, OntologyScopeOptions, OntologySensitivity } from "./types";
 
 export const OSSIE_MODEL_VERSION = "ossie/v1" as const;
 
@@ -99,40 +97,23 @@ export interface OssieImportReport {
   readonly preservedCertified: number;
 }
 
-function nowIso(): string {
-  return new Date().toISOString();
-}
-
-export function exportOssieModel(
-  store: OntologyStore,
-  opts: ExportOssieOptions = {},
-): OssieModelDocument {
-  if (opts.sensitivityCeiling !== undefined && !isOntologySensitivity(opts.sensitivityCeiling)) {
-    throw new Error(`Invalid sensitivityCeiling: ${String(opts.sensitivityCeiling)}`);
-  }
-  const scope: OntologyScopeOptions = {
+export function exportOssieModel(store: OntologyStore, opts: ExportOssieOptions = {}): OssieModelDocument {
+  if (opts.sensitivityCeiling !== undefined) assertValidSensitivity(opts.sensitivityCeiling);
+  const snapshot = store.listScopedSnapshot({
     sensitivityCeiling: opts.sensitivityCeiling,
     allowedSubjects: opts.allowedSubjects,
-  };
+  });
 
-  const snapshot = store.listScopedSnapshot(scope);
-  const terms = [...snapshot.terms].sort((a, b) =>
-    a.normalizedKey.localeCompare(b.normalizedKey),
-  );
+  const terms = [...snapshot.terms].sort((a, b) => a.normalizedKey.localeCompare(b.normalizedKey));
   const termIds = new Set(terms.map((t) => t.termId));
-  const relations = [...snapshot.relations].sort((a, b) =>
-    a.relationId.localeCompare(b.relationId),
-  );
-  const metrics = [...snapshot.metrics].sort((a, b) =>
-    a.name.localeCompare(b.name),
-  );
+  const relations = [...snapshot.relations].sort((a, b) => a.relationId.localeCompare(b.relationId));
+  const metrics = [...snapshot.metrics].sort((a, b) => a.name.localeCompare(b.name));
+
   const families = store
     .listTermFamilies()
     .map((fam) => {
       const visibleMembers: Record<string, string> = {};
-      for (const [tid, base] of Object.entries(fam.members).sort(([a], [b]) =>
-        a.localeCompare(b),
-      )) {
+      for (const [tid, base] of Object.entries(fam.members).sort(([a], [b]) => a.localeCompare(b))) {
         if (termIds.has(tid)) visibleMembers[tid] = base;
       }
       return { fam, visibleMembers };
@@ -145,9 +126,7 @@ export function exportOssieModel(
     ...(opts.metadata ?? {}),
   };
   const lastCompiled = store.getMeta("last_compiled_at");
-  if (lastCompiled !== null && metadata.last_compiled_at === undefined) {
-    metadata.last_compiled_at = lastCompiled;
-  }
+  if (lastCompiled !== null && metadata.last_compiled_at === undefined) metadata.last_compiled_at = lastCompiled;
 
   return {
     version: OSSIE_MODEL_VERSION,
@@ -162,15 +141,12 @@ export function exportOssieModel(
       description: term.description,
       synonyms: [...term.synonyms],
       subjects: [...term.subjects],
-      attributes: term.attributes.map((attr) => {
-        const out: OssieAttribute = { name: attr.name };
-        if (attr.kind !== undefined) out.kind = attr.kind;
-        if (attr.description !== undefined) out.description = attr.description;
-        if (attr.values !== undefined && attr.values.length > 0) {
-          out.values = [...attr.values];
-        }
-        return out;
-      }),
+      attributes: term.attributes.map((a) => ({
+        name: a.name,
+        ...(a.kind !== undefined ? { kind: a.kind } : {}),
+        ...(a.description !== undefined ? { description: a.description } : {}),
+        ...(a.values?.length ? { values: [...a.values] } : {}),
+      })),
       provenance: [...term.provenance],
       sensitivity: term.sensitivity,
       evidence_count: term.evidenceCount,
@@ -211,16 +187,9 @@ export function exportOssieModel(
   };
 }
 
-export function exportOssieJson(
-  store: OntologyStore,
-  opts: ExportOssieOptions = {},
-): string {
+export function exportOssieJson(store: OntologyStore, opts: ExportOssieOptions = {}): string {
   return `${JSON.stringify(exportOssieModel(store, opts), null, 2)}\n`;
 }
-
-// ---------------------------------------------------------------------------
-// Zero-dependency deterministic YAML serializer and parser for ossie/v1
-// ---------------------------------------------------------------------------
 
 const SAFE_PLAIN_SCALAR_RE = /^[A-Za-z0-9_./@-][A-Za-z0-9_./@ -]*$/;
 const RESERVED_SCALAR_RE = /^(?:true|false|null|~|yes|no|on|off|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)$/i;
@@ -228,67 +197,53 @@ const RESERVED_SCALAR_RE = /^(?:true|false|null|~|yes|no|on|off|[-+]?(?:\d+\.?\d
 function formatYamlScalar(value: unknown): string {
   if (value === null || value === undefined) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? String(value) : "null";
-  }
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "null";
   const str = String(value);
-  if (
-    str.length > 0 &&
+  return str.length > 0 &&
     SAFE_PLAIN_SCALAR_RE.test(str) &&
     !RESERVED_SCALAR_RE.test(str) &&
     !str.startsWith("-") &&
     !str.endsWith(" ") &&
     !str.includes(": ") &&
     !str.includes(" #")
-  ) {
-    return str;
-  }
-  return JSON.stringify(str);
+    ? str
+    : JSON.stringify(str);
 }
 
 function formatYamlKey(key: string): string {
-  if (/^[A-Za-z0-9_-]+$/.test(key) && !RESERVED_SCALAR_RE.test(key)) {
-    return key;
-  }
-  return JSON.stringify(key);
+  return /^[A-Za-z0-9_-]+$/.test(key) && !RESERVED_SCALAR_RE.test(key) ? key : JSON.stringify(key);
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function definedEntries(obj: Record<string, unknown>): Array<[string, unknown]> {
+  return Object.entries(obj).filter(([, v]) => v !== undefined);
+}
+
+function serializeMappingEntry(key: string, val: unknown, indent: number, firstPrefix?: string): string[] {
+  const head = `${firstPrefix ?? " ".repeat(indent)}${formatYamlKey(key)}:`;
+  if (Array.isArray(val)) {
+    return val.length === 0 ? [`${head} []`] : [head, ...serializeYamlValue(val, indent + 2)];
+  }
+  if (isPlainRecord(val)) {
+    return definedEntries(val).length === 0 ? [`${head} {}`] : [head, ...serializeYamlValue(val, indent + 2)];
+  }
+  return [`${head} ${formatYamlScalar(val)}`];
 }
 
 function serializeYamlValue(value: unknown, indent: number): string[] {
   const pad = " ".repeat(indent);
-
   if (Array.isArray(value)) {
     if (value.length === 0) return [`${pad}[]`];
     const lines: string[] = [];
     for (const item of value) {
       if (Array.isArray(item)) {
-        if (item.length === 0) {
-          lines.push(`${pad}- []`);
-        } else {
-          lines.push(`${pad}-`);
-          lines.push(...serializeYamlValue(item, indent + 2));
-        }
+        lines.push(...(item.length === 0 ? [`${pad}- []`] : [`${pad}-`, ...serializeYamlValue(item, indent + 2)]));
       } else if (isPlainRecord(item)) {
-        const entries = Object.entries(item).filter(([, v]) => v !== undefined);
-        if (entries.length === 0) {
-          lines.push(`${pad}- {}`);
-        } else {
-          const first = entries[0];
-          if (first !== undefined) {
-            const [firstKey, firstVal] = first;
-            lines.push(
-              ...serializeMappingEntry(firstKey, firstVal, indent + 2, `${pad}- `),
-            );
-          }
-          for (let i = 1; i < entries.length; i += 1) {
-            const entry = entries[i];
-            if (entry === undefined) continue;
-            const [k, v] = entry;
-            lines.push(...serializeMappingEntry(k, v, indent + 2));
-          }
+        const entries = definedEntries(item);
+        if (entries.length === 0) lines.push(`${pad}- {}`);
+        else {
+          entries.forEach(([k, v], i) => {
+            lines.push(...serializeMappingEntry(k, v, indent + 2, i === 0 ? `${pad}- ` : undefined));
+          });
         }
       } else {
         lines.push(`${pad}- ${formatYamlScalar(item)}`);
@@ -296,65 +251,34 @@ function serializeYamlValue(value: unknown, indent: number): string[] {
     }
     return lines;
   }
-
   if (isPlainRecord(value)) {
-    const entries = Object.entries(value).filter(([, v]) => v !== undefined);
-    if (entries.length === 0) return [`${pad}{}`];
-    const lines: string[] = [];
-    for (const [k, v] of entries) {
-      lines.push(...serializeMappingEntry(k, v, indent));
-    }
-    return lines;
+    const entries = definedEntries(value);
+    return entries.length === 0 ? [`${pad}{}`] : entries.flatMap(([k, v]) => serializeMappingEntry(k, v, indent));
   }
-
   return [`${pad}${formatYamlScalar(value)}`];
 }
 
-function serializeMappingEntry(
-  key: string,
-  val: unknown,
-  indent: number,
-  firstPrefix?: string,
-): string[] {
-  const lead = firstPrefix ?? " ".repeat(indent);
-  const formattedKey = formatYamlKey(key);
-
-  if (Array.isArray(val)) {
-    if (val.length === 0) {
-      return [`${lead}${formattedKey}: []`];
-    }
-    return [`${lead}${formattedKey}:`, ...serializeYamlValue(val, indent + 2)];
-  }
-  if (isPlainRecord(val)) {
-    const entries = Object.entries(val).filter(([, v]) => v !== undefined);
-    if (entries.length === 0) {
-      return [`${lead}${formattedKey}: {}`];
-    }
-    return [`${lead}${formattedKey}:`, ...serializeYamlValue(val, indent + 2)];
-  }
-  return [`${lead}${formattedKey}: ${formatYamlScalar(val)}`];
+export function exportOssieYaml(store: OntologyStore, opts: ExportOssieOptions = {}): string {
+  return `# Kizuki Semantic Ontology (Apache Ossie compatible ossie/v1)\n${serializeYamlValue(exportOssieModel(store, opts), 0).join("\n")}\n`;
 }
 
-export function exportOssieYaml(
-  store: OntologyStore,
-  opts: ExportOssieOptions = {},
-): string {
-  const model = exportOssieModel(store, opts);
-  const lines = [
-    "# Kizuki Semantic Ontology (Apache Ossie compatible ossie/v1)",
-    ...serializeYamlValue(model, 0),
-  ];
-  return `${lines.join("\n")}\n`;
+const str = (v: unknown, fallback = ""): string => String(v ?? fallback);
+const optStr = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const num = (v: unknown, fallback: number): number => (typeof v === "number" ? v : fallback);
+const strList = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
+
+function mapRecords<T>(raw: unknown, label: string, mapper: (entry: Record<string, unknown>) => T): T[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((entry, idx) => {
+    if (!isPlainRecord(entry)) throw new Error(`Invalid Ossie ${label} at index ${idx}`);
+    return mapper(entry);
+  });
 }
 
 function validateOssieDocument(raw: unknown): OssieModelDocument {
-  if (!isPlainRecord(raw)) {
-    throw new Error("Invalid Ossie document: expected top-level mapping");
-  }
+  if (!isPlainRecord(raw)) throw new Error("Invalid Ossie document: expected top-level mapping");
   if (raw.version !== OSSIE_MODEL_VERSION) {
-    throw new Error(
-      `Unsupported Ossie version: ${String(raw.version)} (expected ${OSSIE_MODEL_VERSION})`,
-    );
+    throw new Error(`Unsupported Ossie version: ${String(raw.version)} (expected ${OSSIE_MODEL_VERSION})`);
   }
 
   const metadata: Record<string, string> = {};
@@ -364,56 +288,37 @@ function validateOssieDocument(raw: unknown): OssieModelDocument {
     }
   }
 
-  const rawConcepts = Array.isArray(raw.concepts) ? raw.concepts : [];
-  const concepts: OssieConcept[] = rawConcepts.map((entry, idx) => {
-    if (!isPlainRecord(entry)) {
-      throw new Error(`Invalid Ossie concept at index ${idx}`);
-    }
-    const rawAttrs = Array.isArray(entry.attributes) ? entry.attributes : [];
-    const attributes: OssieAttribute[] = normalizeAttributes(
-      rawAttrs.map((a) => {
+  const concepts = mapRecords(raw.concepts, "concept", (entry): OssieConcept => ({
+    id: str(entry.id),
+    name: str(entry.name),
+    normalized_key: str(entry.normalized_key),
+    kind: str(entry.kind, "concept"),
+    domain: str(entry.domain, "general"),
+    description: str(entry.description),
+    synonyms: strList(entry.synonyms),
+    subjects: strList(entry.subjects),
+    attributes: normalizeAttributes(
+      (Array.isArray(entry.attributes) ? entry.attributes : []).map((a): string | OntologyAttribute => {
         if (typeof a === "string") return a;
-        if (isPlainRecord(a)) {
-          const out: OntologyAttribute = { name: String(a.name ?? "") };
-          if (typeof a.kind === "string") out.kind = a.kind;
-          if (typeof a.description === "string") out.description = a.description;
-          if (Array.isArray(a.values)) out.values = a.values.map(String);
-          return out;
-        }
-        return "";
+        if (!isPlainRecord(a)) return "";
+        return {
+          name: str(a.name),
+          ...(typeof a.kind === "string" ? { kind: a.kind } : {}),
+          ...(typeof a.description === "string" ? { description: a.description } : {}),
+          ...(Array.isArray(a.values) ? { values: a.values.map(String) } : {}),
+        };
       }),
-    );
+    ),
+    provenance: strList(entry.provenance),
+    sensitivity: normalizeOntologySensitivity(entry.sensitivity, "private"),
+    evidence_count: num(entry.evidence_count, 0),
+    certified: entry.certified === true,
+    certified_by: optStr(entry.certified_by),
+    certified_at: optStr(entry.certified_at),
+    family_id: optStr(entry.family_id),
+  }));
 
-    return {
-      id: String(entry.id ?? ""),
-      name: String(entry.name ?? ""),
-      normalized_key: String(entry.normalized_key ?? ""),
-      kind: String(entry.kind ?? "concept"),
-      domain: String(entry.domain ?? "general"),
-      description: String(entry.description ?? ""),
-      synonyms: Array.isArray(entry.synonyms) ? entry.synonyms.map(String) : [],
-      subjects: Array.isArray(entry.subjects) ? entry.subjects.map(String) : [],
-      attributes,
-      provenance: Array.isArray(entry.provenance)
-        ? entry.provenance.map(String)
-        : [],
-      sensitivity: normalizeOntologySensitivity(entry.sensitivity, "private"),
-      evidence_count:
-        typeof entry.evidence_count === "number" ? entry.evidence_count : 0,
-      certified: entry.certified === true,
-      certified_by:
-        typeof entry.certified_by === "string" ? entry.certified_by : null,
-      certified_at:
-        typeof entry.certified_at === "string" ? entry.certified_at : null,
-      family_id: typeof entry.family_id === "string" ? entry.family_id : null,
-    };
-  });
-
-  const rawFamilies = Array.isArray(raw.term_families) ? raw.term_families : [];
-  const term_families: OssieTermFamily[] = rawFamilies.map((entry, idx) => {
-    if (!isPlainRecord(entry)) {
-      throw new Error(`Invalid Ossie term family at index ${idx}`);
-    }
+  const term_families = mapRecords(raw.term_families, "term family", (entry): OssieTermFamily => {
     const members: Record<string, string> = {};
     if (isPlainRecord(entry.members)) {
       for (const [k, v] of Object.entries(entry.members)) {
@@ -421,60 +326,41 @@ function validateOssieDocument(raw: unknown): OssieModelDocument {
       }
     }
     return {
-      id: String(entry.id ?? ""),
-      prefix: String(entry.prefix ?? ""),
-      domain: String(entry.domain ?? "general"),
+      id: str(entry.id),
+      prefix: str(entry.prefix),
+      domain: str(entry.domain, "general"),
       members,
-      twin_count: typeof entry.twin_count === "number" ? entry.twin_count : 0,
-      mirrored_edge_count:
-        typeof entry.mirrored_edge_count === "number"
-          ? entry.mirrored_edge_count
-          : 0,
+      twin_count: num(entry.twin_count, 0),
+      mirrored_edge_count: num(entry.mirrored_edge_count, 0),
     };
   });
 
-  const rawRels = Array.isArray(raw.relationships) ? raw.relationships : [];
-  const relationships: OssieRelationship[] = rawRels.map((entry, idx) => {
-    if (!isPlainRecord(entry)) {
-      throw new Error(`Invalid Ossie relationship at index ${idx}`);
-    }
-    return {
-      id: String(entry.id ?? ""),
-      source: String(entry.source ?? ""),
-      target: String(entry.target ?? ""),
-      kind: String(entry.kind ?? "related_to"),
-      evidence_count:
-        typeof entry.evidence_count === "number" ? entry.evidence_count : 1,
-      confidence: typeof entry.confidence === "number" ? entry.confidence : 0.5,
-      default_join: entry.default_join === true,
-      support_refs: Array.isArray(entry.support_refs)
-        ? entry.support_refs.map(String)
-        : [],
-      sensitivity: normalizeOntologySensitivity(entry.sensitivity, "private"),
-    };
-  });
+  const relationships = mapRecords(raw.relationships, "relationship", (entry): OssieRelationship => ({
+    id: str(entry.id),
+    source: str(entry.source),
+    target: str(entry.target),
+    kind: str(entry.kind, "related_to"),
+    evidence_count: num(entry.evidence_count, 1),
+    confidence: num(entry.confidence, 0.5),
+    default_join: entry.default_join === true,
+    support_refs: strList(entry.support_refs),
+    sensitivity: normalizeOntologySensitivity(entry.sensitivity, "private"),
+  }));
 
-  const rawMetrics = Array.isArray(raw.metrics) ? raw.metrics : [];
-  const metrics: OssieMetric[] = rawMetrics.map((entry, idx) => {
-    if (!isPlainRecord(entry)) {
-      throw new Error(`Invalid Ossie metric at index ${idx}`);
-    }
-    return {
-      id: String(entry.id ?? ""),
-      name: String(entry.name ?? ""),
-      term_id: typeof entry.term_id === "string" ? entry.term_id : null,
-      description: String(entry.description ?? ""),
-      expression: String(entry.expression ?? ""),
-      grain: String(entry.grain ?? "vault"),
-      certified: entry.certified === true,
-      sensitivity: normalizeOntologySensitivity(entry.sensitivity, "private"),
-    };
-  });
+  const metrics = mapRecords(raw.metrics, "metric", (entry): OssieMetric => ({
+    id: str(entry.id),
+    name: str(entry.name),
+    term_id: optStr(entry.term_id),
+    description: str(entry.description),
+    expression: str(entry.expression),
+    grain: str(entry.grain, "vault"),
+    certified: entry.certified === true,
+    sensitivity: normalizeOntologySensitivity(entry.sensitivity, "private"),
+  }));
 
   return {
     version: OSSIE_MODEL_VERSION,
-    exported_at:
-      typeof raw.exported_at === "string" ? raw.exported_at : nowIso(),
+    exported_at: typeof raw.exported_at === "string" ? raw.exported_at : nowIso(),
     metadata,
     concepts,
     term_families,
@@ -485,19 +371,9 @@ function validateOssieDocument(raw: unknown): OssieModelDocument {
 
 export function parseOssieYaml(yaml: string): OssieModelDocument {
   const trimmed = yaml.trim();
-  if (trimmed.length === 0) {
-    throw new Error("Empty Ossie YAML input");
-  }
-  if (trimmed.startsWith("{")) {
-    return validateOssieDocument(JSON.parse(trimmed));
-  }
-  const hasContent = trimmed
-    .split(/\r?\n/)
-    .some((line) => {
-      const clean = line.trim();
-      return clean.length > 0 && !clean.startsWith("#");
-    });
-  if (!hasContent) {
+  if (trimmed.length === 0) throw new Error("Empty Ossie YAML input");
+  if (trimmed.startsWith("{")) return validateOssieDocument(JSON.parse(trimmed));
+  if (!trimmed.split(/\r?\n/).some((line) => { const c = line.trim(); return c.length > 0 && !c.startsWith("#"); })) {
     throw new Error("Empty Ossie YAML input");
   }
   return validateOssieDocument(Bun.YAML.parse(trimmed));
@@ -508,96 +384,55 @@ export function importOssieModel(
   input: OssieModelDocument | string,
   opts: ImportOssieOptions = {},
 ): OssieImportReport {
-  const model =
-    typeof input === "string"
-      ? parseOssieYaml(input)
-      : validateOssieDocument(input);
+  const model = typeof input === "string" ? parseOssieYaml(input) : validateOssieDocument(input);
   const preserveCertified = opts.preserveCertified ?? true;
-  const replace = opts.replace ?? false;
   const importedAt = opts.importedAt ?? nowIso();
-
-  let conceptsImported = 0;
-  let familiesImported = 0;
-  let relationshipsImported = 0;
-  let metricsImported = 0;
   let preservedCertified = 0;
 
   store.transaction(() => {
-    if (replace) {
+    if (opts.replace === true) {
       store.db.exec("DELETE FROM ontology_relations");
       store.db.exec("DELETE FROM ontology_term_families");
-      if (!preserveCertified) {
-        store.db.exec("DELETE FROM ontology_terms");
-        store.db.exec("DELETE FROM ontology_metrics");
-      } else {
-        store.db.exec(
-          "DELETE FROM ontology_terms WHERE certification != 'certified'",
-        );
-        store.db.exec(
-          "DELETE FROM ontology_metrics WHERE certification != 'certified'",
-        );
-      }
+      const certClause = preserveCertified ? " WHERE certification != 'certified'" : "";
+      store.db.exec(`DELETE FROM ontology_terms${certClause}`);
+      store.db.exec(`DELETE FROM ontology_metrics${certClause}`);
     }
 
-    for (const concept of model.concepts) {
-      const existing =
-        store.getTerm(concept.id) ??
-        store.getTermByKey(concept.normalized_key || concept.name);
-
-      if (
-        preserveCertified &&
-        existing !== null &&
-        existing.certification === "certified" &&
-        !concept.certified
-      ) {
+    for (const c of model.concepts) {
+      const existing = store.getTerm(c.id) ?? store.getTermByKey(c.normalized_key || c.name);
+      if (preserveCertified && existing?.certification === "certified" && !c.certified) {
         store.upsertTerm({
-          termId: existing.termId,
-          canonicalName: existing.canonicalName,
-          normalizedKey: existing.normalizedKey,
-          kind: existing.kind,
-          domain: existing.domain,
-          description: existing.description,
-          synonyms: existing.synonyms,
-          subjects: concept.subjects.length > 0 ? concept.subjects : existing.subjects,
-          attributes: normalizeAttributes([
-            ...existing.attributes,
-            ...concept.attributes,
-          ]),
-          provenance: [...existing.provenance, ...concept.provenance],
-          sensitivity: existing.sensitivity,
-          evidenceCount: concept.evidence_count,
+          ...existing,
+          subjects: c.subjects.length > 0 ? c.subjects : existing.subjects,
+          attributes: normalizeAttributes([...existing.attributes, ...c.attributes]),
+          provenance: [...existing.provenance, ...c.provenance],
+          evidenceCount: c.evidence_count,
           certification: "certified",
-          certifiedBy: existing.certifiedBy,
-          certifiedAt: existing.certifiedAt,
-          familyId: concept.family_id ?? existing.familyId,
+          familyId: c.family_id ?? existing.familyId,
           updatedAt: importedAt,
         });
         preservedCertified += 1;
       } else {
         store.upsertTerm({
-          termId: concept.id.length > 0 ? concept.id : undefined,
-          canonicalName: concept.name,
-          normalizedKey:
-            concept.normalized_key.length > 0
-              ? concept.normalized_key
-              : undefined,
-          kind: concept.kind,
-          domain: concept.domain,
-          description: concept.description,
-          synonyms: concept.synonyms,
-          subjects: concept.subjects,
-          attributes: concept.attributes,
-          provenance: concept.provenance,
-          sensitivity: concept.sensitivity,
-          evidenceCount: concept.evidence_count,
-          certification: concept.certified ? "certified" : "draft",
-          certifiedBy: concept.certified_by,
-          certifiedAt: concept.certified_at,
-          familyId: concept.family_id,
+          termId: c.id || undefined,
+          canonicalName: c.name,
+          normalizedKey: c.normalized_key || undefined,
+          kind: c.kind,
+          domain: c.domain,
+          description: c.description,
+          synonyms: c.synonyms,
+          subjects: c.subjects,
+          attributes: c.attributes,
+          provenance: c.provenance,
+          sensitivity: c.sensitivity,
+          evidenceCount: c.evidence_count,
+          certification: c.certified ? "certified" : "draft",
+          certifiedBy: c.certified_by,
+          certifiedAt: c.certified_at,
+          familyId: c.family_id,
           updatedAt: importedAt,
         });
       }
-      conceptsImported += 1;
     }
 
     for (const fam of model.term_families) {
@@ -610,12 +445,11 @@ export function importOssieModel(
         mirroredEdgeCount: fam.mirrored_edge_count,
         updatedAt: importedAt,
       });
-      familiesImported += 1;
     }
 
     for (const rel of model.relationships) {
       store.upsertRelation({
-        relationId: rel.id.length > 0 ? rel.id : undefined,
+        relationId: rel.id || undefined,
         sourceTermId: rel.source,
         targetTermId: rel.target,
         relationKind: rel.kind,
@@ -626,47 +460,37 @@ export function importOssieModel(
         sensitivity: rel.sensitivity,
         updatedAt: importedAt,
       });
-      relationshipsImported += 1;
     }
 
-    for (const metric of model.metrics) {
-      const existing =
-        store.getMetric(metric.id) ?? store.getMetricByName(metric.name);
-      if (
-        preserveCertified &&
-        existing !== null &&
-        existing.certification === "certified" &&
-        !metric.certified
-      ) {
+    for (const m of model.metrics) {
+      const existing = store.getMetric(m.id) ?? store.getMetricByName(m.name);
+      if (preserveCertified && existing?.certification === "certified" && !m.certified) {
         preservedCertified += 1;
       } else {
         store.upsertMetric({
-          metricId: metric.id.length > 0 ? metric.id : undefined,
-          name: metric.name,
-          termId: metric.term_id,
-          description: metric.description,
-          expression: metric.expression,
-          grain: metric.grain,
-          certification: metric.certified ? "certified" : "draft",
-          sensitivity: metric.sensitivity,
+          metricId: m.id || undefined,
+          name: m.name,
+          termId: m.term_id,
+          description: m.description,
+          expression: m.expression,
+          grain: m.grain,
+          certification: m.certified ? "certified" : "draft",
+          sensitivity: m.sensitivity,
           updatedAt: importedAt,
         });
       }
-      metricsImported += 1;
     }
 
     for (const [k, v] of Object.entries(model.metadata)) {
-      if (k !== "schema_version") {
-        store.setMeta(k, v);
-      }
+      if (k !== "schema_version") store.setMeta(k, v);
     }
   });
 
   return {
-    conceptsImported,
-    familiesImported,
-    relationshipsImported,
-    metricsImported,
+    conceptsImported: model.concepts.length,
+    familiesImported: model.term_families.length,
+    relationshipsImported: model.relationships.length,
+    metricsImported: model.metrics.length,
     preservedCertified,
   };
 }

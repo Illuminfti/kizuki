@@ -2,7 +2,7 @@ import { selectedPage } from "../query/selection";
 import { boundScrubText } from "../producer/scrub";
 import { resolve } from "node:path";
 import type { Database } from "bun:sqlite";
-import { inspectSourceGrant, sourceEventsAllowed, sourceSensitivity, sourceServingSql, type SourceGrant, type SourceGrantLookup } from "../ledger/source-grants";
+import { inspectSourceGrant, sourceEventsAllowed, sourceSensitivity, sourceServingSql, type SourceGrant, type SourceGrantLookup, type SourcePurpose } from "../ledger/source-grants";
 import { readLiveEvent } from "../ledger/ledger";
 import { CanonAuthorityResolver, canonAuthorities } from "../canon/authority";
 import { classesOfEvents } from "../ledger/event-classes";
@@ -718,10 +718,10 @@ function canonReadHeld(ctx: ServeContext, page?: CanonPage, ownerDb?: OwnerCanon
     if (ownerDb.purgePending) return true;
     if (page === undefined) return false;
     if (ownerDb.activeHolds.has(page.relPath)) return true;
+    if (ownerDb.purgedEventIds !== null && ownerDb.purgedEventIds.size === 0) return false;
     const sources = stringArray(page.data["sources"]).map(eventIdFromReference);
     if (sources.length === 0) return false;
     if (ownerDb.purgedEventIds !== null) {
-      if (ownerDb.purgedEventIds.size === 0) return false;
       for (const id of sources) {
         if (ownerDb.purgedEventIds.has(id)) return true;
       }
@@ -815,6 +815,14 @@ export interface CanonReadAccess {
   prefetchPaths?: (paths: readonly string[]) => void;
   /** Opt in to the owner-only cross-call page-decision cache (never set by CanonAccessPhase). */
   allowOwnerDecisionCache?: boolean;
+  /** Skip the cross-call owner page-decision cache during full-walk batch loops. */
+  readonly skipDecisionCache?: boolean;
+  /** Optional owner-only preverified source-policy verdict from `assessWalkEvidence`. */
+  readonly preverifiedSourcesAllowed?: (
+    page: CanonPage,
+    purpose: SourcePurpose,
+    historical: boolean,
+  ) => boolean | undefined;
 }
 
 /**
@@ -1034,7 +1042,10 @@ export function pageDecision(
   page: CanonPage,
   read?: CanonReadAccess,
 ): ReturnType<typeof pageSnapshotDecision> {
-  if (!selectedPage(index.sourceContext.db, index.sourceContext.selection, stringArray(page.data.sources).map(eventIdFromReference))) return { allow: false, reason: "held" };
+  if (
+    index.sourceContext.selection !== undefined &&
+    !selectedPage(index.sourceContext.db, index.sourceContext.selection, stringArray(page.data.sources).map(eventIdFromReference))
+  ) return { allow: false, reason: "held" };
   const ownerDb = read?.ownerDb?.() ?? null;
   const currentGeneration = ownerDb !== null ? ownerDb.generation : canonReadGeneration(index.sourceContext.db);
   if (index.deniedPaths.has(page.relPath) || index.generation !== currentGeneration || index.holds.has(page.relPath)) return { allow: false, reason: "held" };
@@ -1051,7 +1062,10 @@ export function pageSnapshotDecision(
 ):
   | { allow: true; sensitivity: Sensitivity; taint: PageTaint; evidence: Extract<LivePageEvidence, { admitted: true }> }
   | { allow: false; reason: DenyReason } {
-  const cacheInfo = historicalSnapshot ? null : ownerDecisionCacheInfo(sourceCtx, grant, page, read);
+  const cacheInfo =
+    historicalSnapshot || read?.skipDecisionCache === true
+      ? null
+      : ownerDecisionCacheInfo(sourceCtx, grant, page, read);
   const decisionCache = cacheInfo === null ? null : ownerDecisionMap(sourceCtx.db);
   if (cacheInfo !== null && decisionCache !== null) {
     const cached = decisionCache.get(cacheInfo.key);
@@ -1084,7 +1098,22 @@ export function pageSnapshotDecision(
     ? assessLivePageEvidence(sourceCtx.db, page, undefined, context, historicalSnapshot)
     : read.evidence(page, context, historicalSnapshot);
   if (!evidence.admitted) return store({ allow: false, reason: "held" });
-  if (!sourceEventsAllowed(sourceCtx.db, evidence.sourceIds, { owner: sourceCtx.principal.kind === "owner", purpose: sourceCtx.sourcePurpose ?? "recall", ...(read === undefined ? {} : { grantOf: read.grantOf }) })) return store({ allow: false, reason: "held" });
+  const sourcePurpose = sourceCtx.sourcePurpose ?? "recall";
+  const preverifiedAllowed =
+    sourceCtx.principal.kind === "owner" && sourceCtx.selection === undefined
+      ? read?.preverifiedSourcesAllowed?.(page, sourcePurpose, historicalSnapshot)
+      : undefined;
+  if (
+    preverifiedAllowed === false ||
+    (preverifiedAllowed === undefined &&
+      !sourceEventsAllowed(sourceCtx.db, evidence.sourceIds, {
+        owner: sourceCtx.principal.kind === "owner",
+        purpose: sourcePurpose,
+        ...(read === undefined ? {} : { grantOf: read.grantOf }),
+      }))
+  ) {
+    return store({ allow: false, reason: "held" });
+  }
   const original = sensitivity(page.data["sensitivity"]);
   const label = original === null ? null : sourceSensitivity(sourceCtx.db, evidence.sourceIds, original, read?.grantOf);
   if (label === null) return store({ allow: false, reason: "missing_sensitivity" });
@@ -1092,8 +1121,10 @@ export function pageSnapshotDecision(
   if (recordedTaint === null) return store({ allow: false, reason: "missing_taint" });
   // Earlier typed model pages may have a receipted clean stamp. Tighten their
   // served trust class without rewriting the immutable receipt or page image.
-  const receipt = evidence.revision.authority === "model_inference"
-    ? getWorldCanonReceipt(sourceCtx.db, evidence.revision.receipt_id) : null;
+  const receipt =
+    recordedTaint !== "quoted" && evidence.revision.authority === "model_inference"
+      ? getWorldCanonReceipt(sourceCtx.db, evidence.revision.receipt_id)
+      : null;
   const taint = receipt !== null ? "quoted" : recordedTaint;
   if (unconstrainedOwner) {
     return store({ allow: true, sensitivity: label, taint, evidence });

@@ -1654,19 +1654,21 @@ export function sourceSensitivity(
   grantOf?: SourceGrantLookup,
 ): SensitivityHint {
   let floor = current;
+  if (floor === "private") return floor;
   if (sourcePolicyEpoch(db) === 0) return floor;
+  const stmt = db.query<{ source_key: string }, [string]>(
+    "SELECT source_key FROM source_event_bindings WHERE event_id=?",
+  );
   for (const id of ids) {
-    const row = db
-      .query<{ source_key: string }, [string]>(
-        "SELECT source_key FROM source_event_bindings WHERE event_id=?",
-      )
-      .get(id);
-    if (row !== null)
+    const row = stmt.get(id);
+    if (row !== null) {
       floor = raiseSensitivity(
         floor,
         (grantOf === undefined ? inspectSourceGrant(db, row.source_key) : grantOf(row.source_key))?.policy.sensitivity_floor ??
           "private",
       );
+      if (floor === "private") return floor;
+    }
   }
   return floor;
 }

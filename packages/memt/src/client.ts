@@ -1,4 +1,4 @@
-import { isPlainObject } from "./db";
+import { isPlainObject, omitUndefined } from "./db";
 import {
   buildCommitRid,
   buildQueryRid,
@@ -96,13 +96,7 @@ export interface MemTSnapshotExportResult {
   readonly raw: Readonly<Record<string, unknown>>;
 }
 
-export interface MemTSnapshotImportResult {
-  readonly session: string;
-  readonly epoch: string;
-  readonly snapshotPath?: string;
-  readonly snapshotName?: string;
-  readonly raw: Readonly<Record<string, unknown>>;
-}
+export interface MemTSnapshotImportResult extends MemTSnapshotExportResult {}
 
 export interface MemTSessionStatus {
   readonly session: string;
@@ -111,20 +105,12 @@ export interface MemTSessionStatus {
   readonly memoryRead: boolean;
   readonly retainKv: boolean;
   readonly closed: boolean;
-  readonly pendingUncertainTransaction: {
-    readonly transaction: string;
-    readonly stage: MemTErrorStage;
-  } | null;
+  readonly pendingUncertainTransaction: { readonly transaction: string; readonly stage: MemTErrorStage } | null;
   readonly serverState?: MemTSessionInspect;
 }
 
 export interface MemTRecoveryReport {
-  readonly status:
-    | "clean"
-    | "epoch_changed"
-    | "reconciled_committed"
-    | "aborted_open_transaction"
-    | "reconciled_aborted";
+  readonly status: "clean" | "epoch_changed" | "reconciled_committed" | "aborted_open_transaction" | "reconciled_aborted";
   readonly epochChanged: boolean;
   readonly previousEpoch: string;
   readonly currentEpoch: string;
@@ -136,8 +122,7 @@ export interface MemTRecoveryReport {
 
 export function estimateMemTTokens(text: string): number {
   const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes === 0) return 0;
-  return Math.max(1, Math.ceil(bytes / 3.5));
+  return bytes === 0 ? 0 : Math.max(1, Math.ceil(bytes / 3.5));
 }
 
 export function chunkTextByTokens(
@@ -145,35 +130,25 @@ export function chunkTextByTokens(
   maxTokens: number,
   tokenCounter: (value: string) => number = estimateMemTTokens,
 ): string[] {
-  if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0) {
-    throw new RangeError("maxTokens must be a positive integer");
-  }
+  if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0) throw new RangeError("maxTokens must be a positive integer");
   if (text.length === 0) return [];
   if (tokenCounter(text) <= maxTokens) return [text];
 
   const chunks: string[] = [];
   let cursor = 0;
-
   while (cursor < text.length) {
     let low = 1;
     let high = text.length - cursor;
     let best = 1;
-
     let step = Math.min(high, maxTokens * 4);
-    while (
-      step < high &&
-      tokenCounter(text.slice(cursor, cursor + step)) <= maxTokens
-    ) {
-      low = step;
-      best = step;
+    while (step < high && tokenCounter(text.slice(cursor, cursor + step)) <= maxTokens) {
+      low = best = step;
       step = Math.min(high, step * 2);
     }
     high = step;
-
     while (low <= high) {
-      const mid = Math.floor((low + high) / 2);
-      const candidate = text.slice(cursor, cursor + mid);
-      if (tokenCounter(candidate) <= maxTokens) {
+      const mid = (low + high) >>> 1;
+      if (tokenCounter(text.slice(cursor, cursor + mid)) <= maxTokens) {
         best = mid;
         low = mid + 1;
       } else {
@@ -184,38 +159,27 @@ export function chunkTextByTokens(
     let end = cursor + best;
     if (end < text.length) {
       const prevCode = text.charCodeAt(end - 1);
-      if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
-        end -= 1;
-      }
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff) end -= 1;
     }
-
     if (end < text.length) {
       const floor = cursor + Math.max(1, Math.floor((end - cursor) * 0.75));
       const slice = text.slice(floor, end);
-      const paraIdx = slice.lastIndexOf("\n\n");
-      const lineIdx = slice.lastIndexOf("\n");
-      const spaceIdx = slice.lastIndexOf(" ");
-      if (paraIdx >= 0) {
-        end = floor + paraIdx + 2;
-      } else if (lineIdx >= 0) {
-        end = floor + lineIdx + 1;
-      } else if (spaceIdx >= 0) {
-        end = floor + spaceIdx + 1;
+      for (const [sep, offset] of [["\n\n", 2], ["\n", 1], [" ", 1]] as const) {
+        const idx = slice.lastIndexOf(sep);
+        if (idx >= 0) {
+          end = floor + idx + offset;
+          break;
+        }
       }
     }
-
     if (end <= cursor) {
       const code = text.charCodeAt(cursor);
       end = cursor + (code >= 0xd800 && code <= 0xdbff ? 2 : 1);
     }
-
     const chunk = text.slice(cursor, end);
-    if (chunk.length > 0) {
-      chunks.push(chunk);
-    }
+    if (chunk.length > 0) chunks.push(chunk);
     cursor = end;
   }
-
   return chunks;
 }
 
@@ -224,109 +188,59 @@ function normalizeBaseUrl(rawUrl: string): string {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new MemTClientError(`Invalid MemT server URL: ${rawUrl}`, {
-      code: "invalid_config",
-      stage: "transport",
-    });
+    throw new MemTClientError(`Invalid MemT server URL: ${rawUrl}`, { code: "invalid_config", stage: "transport" });
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new MemTClientError(
-      `MemT server URL must use http or https (got ${parsed.protocol})`,
-      { code: "invalid_config", stage: "transport" },
-    );
+    throw new MemTClientError(`MemT server URL must use http or https (got ${parsed.protocol})`, { code: "invalid_config", stage: "transport" });
   }
   return parsed.toString().replace(/\/+$/, "");
 }
 
-function combineSignals(
-  timeoutMs: number,
-  external?: AbortSignal,
-): { signal: AbortSignal; cleanup: () => void } {
+function combineSignals(timeoutMs: number, external?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
   const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(new Error(`MemT request timed out after ${timeoutMs}ms`));
-  }, timeoutMs);
-
-  const onExternalAbort = (): void => {
-    controller.abort(external?.reason ?? new Error("MemT request aborted"));
-  };
+  const timer = setTimeout(() => controller.abort(new Error(`MemT request timed out after ${timeoutMs}ms`)), timeoutMs);
+  const onExternalAbort = (): void => controller.abort(external?.reason ?? new Error("MemT request aborted"));
   if (external !== undefined) {
-    if (external.aborted) {
-      onExternalAbort();
-    } else {
-      external.addEventListener("abort", onExternalAbort, { once: true });
-    }
+    if (external.aborted) onExternalAbort();
+    else external.addEventListener("abort", onExternalAbort, { once: true });
   }
-
   return {
     signal: controller.signal,
     cleanup: () => {
       clearTimeout(timer);
-      if (external !== undefined) {
-        external.removeEventListener("abort", onExternalAbort);
-      }
+      external?.removeEventListener("abort", onExternalAbort);
     },
   };
 }
 
-function extractErrorDetails(body: unknown): {
-  message?: string;
-  code?: string;
-  epoch?: string;
-  answer?: string;
-} {
-  if (!isPlainObject(body)) return {};
-  const errObj = isPlainObject(body["error"]) ? body["error"] : body;
-  const message =
-    typeof errObj["message"] === "string"
-      ? errObj["message"]
-      : typeof body["detail"] === "string"
-        ? body["detail"]
-        : typeof body["error"] === "string"
-          ? body["error"]
-          : undefined;
-  const code =
-    typeof errObj["code"] === "string"
-      ? errObj["code"]
-      : typeof body["code"] === "string"
-        ? body["code"]
-        : undefined;
-  const epochRaw = errObj["epoch"] ?? body["epoch"] ?? body["memt_epoch"];
-  const epoch =
-    typeof epochRaw === "string"
-      ? epochRaw
-      : typeof epochRaw === "number"
-        ? String(epochRaw)
-        : undefined;
-  const answer =
-    typeof body["text"] === "string"
-      ? body["text"]
-      : typeof body["answer"] === "string"
-        ? body["answer"]
-        : undefined;
-  return {
-    ...(message !== undefined ? { message } : {}),
-    ...(code !== undefined ? { code } : {}),
-    ...(epoch !== undefined ? { epoch } : {}),
-    ...(answer !== undefined ? { answer } : {}),
-  };
+function firstString(...values: unknown[]): string | undefined {
+  for (const v of values) if (typeof v === "string") return v;
+  return undefined;
 }
 
-function mapActionToStage(action: MemTControlAction): MemTErrorStage {
-  switch (action) {
-    case "begin":
-      return "begin";
-    case "publish":
-      return "publish";
-    case "abort":
-      return "abort";
-    case "export":
-      return "export";
-    case "import":
-      return "import";
-    default:
-      return "control";
-  }
+function extractErrorDetails(body: unknown): { message?: string; code?: string; epoch?: string; answer?: string } {
+  if (!isPlainObject(body)) return {};
+  const errObj = isPlainObject(body["error"]) ? body["error"] : body;
+  const epochRaw = errObj["epoch"] ?? body["epoch"] ?? body["memt_epoch"];
+  return omitUndefined({
+    message: firstString(errObj["message"], body["detail"], body["error"]),
+    code: firstString(errObj["code"], body["code"]),
+    epoch: typeof epochRaw === "string" ? epochRaw : typeof epochRaw === "number" ? String(epochRaw) : undefined,
+    answer: firstString(body["text"], body["answer"]),
+  });
+}
+
+const STAGE_ACTIONS = new Set<MemTControlAction>(["begin", "publish", "abort", "export", "import"]);
+const mapActionToStage = (action: MemTControlAction): MemTErrorStage =>
+  STAGE_ACTIONS.has(action) ? (action as MemTErrorStage) : "control";
+
+interface RequestMeta {
+  readonly stage: MemTErrorStage;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly uncertainOnTransportFailure: boolean;
+  readonly transaction?: string;
+  readonly expectedEpoch?: string;
 }
 
 export class MemTClient {
@@ -339,239 +253,186 @@ export class MemTClient {
 
   constructor(options: MemTClientOptions) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
-    this.apiKey =
-      typeof options.apiKey === "string" && options.apiKey.length > 0
-        ? options.apiKey
-        : undefined;
+    this.apiKey = typeof options.apiKey === "string" && options.apiKey.length > 0 ? options.apiKey : undefined;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.probeTimeoutMs = options.probeTimeoutMs ?? 1_500;
     this.fetchImpl = options.fetch ?? fetch;
   }
 
-  get epoch(): string | null {
-    return this.trackedEpoch;
-  }
-
-  setEpoch(epoch: string): void {
-    this.trackedEpoch = epoch;
-  }
+  get epoch(): string | null { return this.trackedEpoch; }
+  setEpoch(epoch: string): void { this.trackedEpoch = epoch; }
 
   async getIdentity(options: MemTRequestOptions = {}): Promise<MemTIdentity> {
-    const raw = await this.requestJson("GET", "/memt/identity", undefined, {
-      stage: "identity",
+    const raw = await this.requestJson("GET", "/memt/identity", undefined, omitUndefined({
+      stage: "identity" as const,
       timeoutMs: options.timeoutMs ?? this.probeTimeoutMs,
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      signal: options.signal,
       uncertainOnTransportFailure: false,
-    });
+    }));
     return parseMemTIdentity(raw);
   }
 
-  async getCapabilities(
-    options: MemTRequestOptions = {},
-  ): Promise<MemTCapabilities> {
-    const raw = await this.requestJson("GET", "/memt/capabilities", undefined, {
-      stage: "capabilities",
+  async getCapabilities(options: MemTRequestOptions = {}): Promise<MemTCapabilities> {
+    const raw = await this.requestJson("GET", "/memt/capabilities", undefined, omitUndefined({
+      stage: "capabilities" as const,
       timeoutMs: options.timeoutMs ?? this.probeTimeoutMs,
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      signal: options.signal,
       uncertainOnTransportFailure: false,
-    });
+    }));
     const caps = parseMemTCapabilities(raw);
     this.trackedEpoch = caps.epoch;
     return caps;
   }
 
-  async control(
-    request: MemTControlRequest,
-    options: MemTRequestOptions = {},
-  ): Promise<MemTControlResponse> {
+  async control(request: MemTControlRequest, options: MemTRequestOptions = {}): Promise<MemTControlResponse> {
     const stage = mapActionToStage(request.action);
-    if (
-      (request.action === "acquire" ||
-        request.action === "renew" ||
-        request.action === "create") &&
-      request.ttl !== undefined
-    ) {
+    if ((request.action === "acquire" || request.action === "renew" || request.action === "create") && request.ttl !== undefined) {
       validateLeaseTtl(request.ttl, stage);
     }
-
     const expectedEpoch = request.epoch ?? this.trackedEpoch ?? undefined;
-    const payload: Record<string, unknown> = {
-      ...request,
-      ...(expectedEpoch !== undefined ? { epoch: expectedEpoch } : {}),
-    };
-    const transaction =
-      "transaction" in request ? request.transaction : undefined;
+    const transaction = "transaction" in request ? request.transaction : undefined;
     const session = "session" in request ? request.session : undefined;
     const uncertainOnTransportFailure = request.action === "publish";
 
-    const raw = await this.requestJson("POST", "/memt/control", payload, {
-      stage,
-      timeoutMs: options.timeoutMs ?? this.timeoutMs,
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-      uncertainOnTransportFailure,
-      ...(transaction !== undefined ? { transaction } : {}),
-      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
-    });
+    const raw = await this.requestJson(
+      "POST",
+      "/memt/control",
+      { ...request, ...(expectedEpoch !== undefined ? { epoch: expectedEpoch } : {}) },
+      omitUndefined({
+        stage,
+        timeoutMs: options.timeoutMs ?? this.timeoutMs,
+        signal: options.signal,
+        uncertainOnTransportFailure,
+        transaction,
+        expectedEpoch,
+      }),
+    );
 
     const parsed = parseMemTControlResponse(request.action, raw, session);
     if (parsed.epoch !== undefined) {
-      if (
-        expectedEpoch !== undefined &&
-        parsed.epoch !== expectedEpoch &&
-        request.action !== "create" &&
-        request.action !== "inspect"
-      ) {
+      if (expectedEpoch !== undefined && parsed.epoch !== expectedEpoch && request.action !== "create" && request.action !== "inspect") {
         throw new MemTClientError(
           `MemT server epoch changed from '${expectedEpoch}' to '${parsed.epoch}' during '${request.action}'`,
-          {
-            code: "epoch_mismatch",
-            stage,
-            uncertain: uncertainOnTransportFailure,
-            epoch: parsed.epoch,
-            expectedEpoch,
-            ...(transaction !== undefined ? { transaction } : {}),
-          },
+          omitUndefined({ code: "epoch_mismatch", stage, uncertain: uncertainOnTransportFailure, epoch: parsed.epoch, expectedEpoch, transaction }),
         );
       }
       this.trackedEpoch = parsed.epoch;
     }
-
     if (!parsed.ok) {
       throw new MemTClientError(
         `MemT control action '${request.action}' returned ok=false`,
-        {
-          code: "control_rejected",
-          stage,
-          uncertain: false,
-          ...(parsed.epoch !== undefined ? { epoch: parsed.epoch } : {}),
-          ...(transaction !== undefined ? { transaction } : {}),
-        },
+        omitUndefined({ code: "control_rejected", stage, uncertain: false, epoch: parsed.epoch, transaction }),
       );
     }
-
     return parsed;
   }
 
-  async generate(
-    request: MemTGenerateRequest,
-    options: MemTRequestOptions = {},
-  ): Promise<MemTGenerateResponse> {
-    const parsedRid = validateGenerateRequest(request);
-    const stage: "query" | "commit" = parsedRid.mode;
+  async generate(request: MemTGenerateRequest, options: MemTRequestOptions = {}): Promise<MemTGenerateResponse> {
+    const stage: "query" | "commit" = validateGenerateRequest(request).mode;
     const uncertainOnTransportFailure = stage === "commit";
-
-    const raw = await this.requestJson("POST", "/generate", request, {
+    const raw = await this.requestJson("POST", "/generate", request, omitUndefined({
       stage,
       timeoutMs: options.timeoutMs ?? this.timeoutMs,
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      signal: options.signal,
       uncertainOnTransportFailure,
-      ...(request.memt_transaction !== undefined
-        ? { transaction: request.memt_transaction }
-        : {}),
+      transaction: request.memt_transaction,
       expectedEpoch: request.memt_epoch,
-    });
-
+    }));
     const parsed = parseMemTGenerateResponse(raw, stage);
     if (parsed.memt_epoch !== undefined) {
       if (parsed.memt_epoch !== request.memt_epoch) {
         throw new MemTClientError(
           `MemT server epoch changed from '${request.memt_epoch}' to '${parsed.memt_epoch}' during ${stage}`,
-          {
+          omitUndefined({
             code: "epoch_mismatch",
             stage,
             uncertain: uncertainOnTransportFailure,
             epoch: parsed.memt_epoch,
             expectedEpoch: request.memt_epoch,
-            ...(request.memt_transaction !== undefined
-              ? { transaction: request.memt_transaction }
-              : {}),
-            ...(parsed.text.length > 0 ? { answer: parsed.text } : {}),
-          },
+            transaction: request.memt_transaction,
+            answer: parsed.text.length > 0 ? parsed.text : undefined,
+          }),
         );
       }
       this.trackedEpoch = parsed.memt_epoch;
     }
-
     return parsed;
   }
 
-  async createSession(
-    options: MemTSessionCreateOptions = {},
-  ): Promise<MemTSession> {
-    const [capabilities, identity] = await Promise.all([
-      this.getCapabilities(),
-      this.getIdentity().catch(() => null),
-    ]);
-    const ttl = validateLeaseTtl(options.leaseTtlSeconds ?? 300, "control");
-
-    const createReq: MemTControlRequest = {
-      action: "create",
-      epoch: capabilities.epoch,
-      memory_read: options.memoryRead ?? true,
-      retain_kv: options.retainKv ?? false,
-      ...(options.session !== undefined ? { session: options.session } : {}),
-      ...(options.source !== undefined ? { source: options.source } : {}),
-      ...(options.sourceLease !== undefined
-        ? { source_lease: options.sourceLease }
-        : {}),
-      ttl,
-    };
-
-    const created = await this.control(createReq);
-    const sessionId = created.session ?? options.session;
-    if (sessionId === undefined || sessionId.length === 0) {
-      throw new MemTClientError(
-        "MemT server did not return a session id on create",
-        { code: "protocol_error", stage: "control" },
-      );
+  /** @internal Shared session creation + lease acquisition used by `createSession` and `MemTSession.reset`. */
+  async openServerSession(
+    opts: {
+      readonly epoch: string;
+      readonly ttl: number;
+      readonly memoryRead: boolean;
+      readonly retainKv: boolean;
+      readonly acquireLease: boolean;
+      readonly session?: string;
+      readonly source?: string;
+      readonly sourceLease?: string;
+      readonly context: "create" | "reset";
+    },
+  ): Promise<{ sessionId: string; epoch: string; lease: string | null; memoryRead: boolean; retainKv: boolean }> {
+    const created = await this.control(
+      omitUndefined({
+        action: "create" as const,
+        epoch: opts.epoch,
+        memory_read: opts.memoryRead,
+        retain_kv: opts.retainKv,
+        session: opts.session,
+        source: opts.source,
+        source_lease: opts.sourceLease,
+        ttl: opts.ttl,
+      }),
+    );
+    const sessionId = created.session ?? opts.session;
+    if (!sessionId) {
+      throw new MemTClientError(`MemT server did not return a session id on ${opts.context}`, { code: "protocol_error", stage: "control" });
     }
-
+    const epoch = created.epoch ?? opts.epoch;
     let lease: string | null = created.lease ?? null;
-    if (lease === null && (options.acquireLease ?? true)) {
-      const acquired = await this.control({
-        action: "acquire",
-        session: sessionId,
-        ttl,
-        epoch: created.epoch ?? capabilities.epoch,
-      });
+    if (lease === null && opts.acquireLease) {
+      const acquired = await this.control({ action: "acquire", session: sessionId, ttl: opts.ttl, epoch });
       lease = acquired.lease ?? null;
     }
+    return {
+      sessionId,
+      epoch,
+      lease,
+      memoryRead: created.memory_read ?? opts.memoryRead,
+      retainKv: created.retain_kv ?? opts.retainKv,
+    };
+  }
 
+  async createSession(options: MemTSessionCreateOptions = {}): Promise<MemTSession> {
+    const [capabilities, identity] = await Promise.all([this.getCapabilities(), this.getIdentity().catch(() => null)]);
+    const ttl = validateLeaseTtl(options.leaseTtlSeconds ?? 300, "control");
+    const opened = await this.openServerSession(
+      omitUndefined({
+        epoch: capabilities.epoch,
+        ttl,
+        memoryRead: options.memoryRead ?? true,
+        retainKv: options.retainKv ?? false,
+        acquireLease: options.acquireLease ?? true,
+        session: options.session,
+        source: options.source,
+        sourceLease: options.sourceLease,
+        context: "create" as const,
+      }),
+    );
     return new MemTSession({
       client: this,
-      sessionId,
-      epoch: created.epoch ?? capabilities.epoch,
       capabilities,
       identity,
-      lease,
       leaseTtlSeconds: ttl,
-      memoryRead: created.memory_read ?? options.memoryRead ?? true,
-      retainKv: created.retain_kv ?? options.retainKv ?? false,
+      ...opened,
     });
   }
 
-  private async requestJson(
-    method: "GET" | "POST",
-    path: string,
-    body: unknown,
-    meta: {
-      stage: MemTErrorStage;
-      timeoutMs: number;
-      signal?: AbortSignal;
-      uncertainOnTransportFailure: boolean;
-      transaction?: string;
-      expectedEpoch?: string;
-    },
-  ): Promise<unknown> {
-    const headers: Record<string, string> = {
-      accept: "application/json",
-    };
-    if (method === "POST") {
-      headers["content-type"] = "application/json";
-    }
-    if (this.apiKey !== undefined) {
-      headers["authorization"] = `Bearer ${this.apiKey}`;
-    }
+  private async requestJson(method: "GET" | "POST", path: string, body: unknown, meta: RequestMeta): Promise<unknown> {
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (method === "POST") headers["content-type"] = "application/json";
+    if (this.apiKey !== undefined) headers["authorization"] = `Bearer ${this.apiKey}`;
 
     const { signal, cleanup } = combineSignals(meta.timeoutMs, meta.signal);
     let response: Response;
@@ -584,25 +445,17 @@ export class MemTClient {
       });
     } catch (error) {
       const isAbort =
-        error instanceof Error &&
-        (error.name === "AbortError" ||
-          error.message.toLowerCase().includes("timed out"));
+        error instanceof Error && (error.name === "AbortError" || error.message.toLowerCase().includes("timed out"));
       throw new MemTClientError(
-        isAbort
-          ? `MemT ${meta.stage} request timed out after ${meta.timeoutMs}ms`
-          : `MemT ${meta.stage} transport failed`,
-        {
+        isAbort ? `MemT ${meta.stage} request timed out after ${meta.timeoutMs}ms` : `MemT ${meta.stage} transport failed`,
+        omitUndefined({
           code: isAbort ? "timeout" : "network_error",
           stage: meta.stage,
           uncertain: meta.uncertainOnTransportFailure,
-          ...(meta.transaction !== undefined
-            ? { transaction: meta.transaction }
-            : {}),
-          ...(meta.expectedEpoch !== undefined
-            ? { expectedEpoch: meta.expectedEpoch }
-            : {}),
+          transaction: meta.transaction,
+          expectedEpoch: meta.expectedEpoch,
           cause: error,
-        },
+        }),
       );
     } finally {
       cleanup();
@@ -614,16 +467,14 @@ export class MemTClient {
     } catch (error) {
       throw new MemTClientError(
         `Failed to read MemT ${meta.stage} response body`,
-        {
+        omitUndefined({
           status: response.status,
           code: "read_error",
           stage: meta.stage,
           uncertain: meta.uncertainOnTransportFailure,
-          ...(meta.transaction !== undefined
-            ? { transaction: meta.transaction }
-            : {}),
+          transaction: meta.transaction,
           cause: error,
-        },
+        }),
       );
     }
 
@@ -638,55 +489,42 @@ export class MemTClient {
 
     if (!response.ok) {
       const details = extractErrorDetails(parsed);
-      const isConflict = response.status === 409;
       const isEpochMismatch =
         details.code === "epoch_mismatch" ||
         response.status === 412 ||
-        (details.epoch !== undefined &&
-          meta.expectedEpoch !== undefined &&
-          details.epoch !== meta.expectedEpoch);
+        (details.epoch !== undefined && meta.expectedEpoch !== undefined && details.epoch !== meta.expectedEpoch);
       const code = isEpochMismatch
         ? "epoch_mismatch"
-        : isConflict
+        : response.status === 409
           ? (details.code ?? "lease_conflict")
           : (details.code ?? `http_${response.status}`);
-      const uncertain =
-        meta.uncertainOnTransportFailure && response.status >= 500;
       throw new MemTClientError(
-        details.message ??
-          `MemT ${meta.stage} failed with HTTP ${response.status}`,
-        {
+        details.message ?? `MemT ${meta.stage} failed with HTTP ${response.status}`,
+        omitUndefined({
           status: response.status,
           code,
           stage: meta.stage,
-          uncertain,
-          ...(meta.transaction !== undefined
-            ? { transaction: meta.transaction }
-            : {}),
-          ...(details.answer !== undefined ? { answer: details.answer } : {}),
-          ...(details.epoch !== undefined ? { epoch: details.epoch } : {}),
-          ...(meta.expectedEpoch !== undefined
-            ? { expectedEpoch: meta.expectedEpoch }
-            : {}),
-        },
+          uncertain: meta.uncertainOnTransportFailure && response.status >= 500,
+          transaction: meta.transaction,
+          answer: details.answer,
+          epoch: details.epoch,
+          expectedEpoch: meta.expectedEpoch,
+        }),
       );
     }
 
     if (parsed === undefined) {
       throw new MemTClientError(
         `MemT ${meta.stage} returned invalid JSON (HTTP ${response.status})`,
-        {
+        omitUndefined({
           status: response.status,
           code: "invalid_json",
           stage: meta.stage,
           uncertain: meta.uncertainOnTransportFailure,
-          ...(meta.transaction !== undefined
-            ? { transaction: meta.transaction }
-            : {}),
-        },
+          transaction: meta.transaction,
+        }),
       );
     }
-
     return parsed;
   }
 }
@@ -714,10 +552,7 @@ export class MemTSession {
   private _memoryRead: boolean;
   private _retainKv: boolean;
   private _closed = false;
-  private pendingUncertain: {
-    readonly transaction: string;
-    readonly stage: MemTErrorStage;
-  } | null = null;
+  private pendingUncertain: { readonly transaction: string; readonly stage: MemTErrorStage } | null = null;
 
   constructor(init: MemTSessionInit) {
     this.client = init.client;
@@ -731,49 +566,18 @@ export class MemTSession {
     this._retainKv = init.retainKv;
   }
 
-  get sessionId(): string {
-    return this._sessionId;
-  }
-
-  get epoch(): string {
-    return this._epoch;
-  }
-
-  get lease(): string | null {
-    return this._lease;
-  }
-
-  get capabilities(): MemTCapabilities {
-    return this._capabilities;
-  }
-
-  get identity(): MemTIdentity | null {
-    return this._identity;
-  }
-
-  get memoryRead(): boolean {
-    return this._memoryRead;
-  }
-
-  get retainKv(): boolean {
-    return this._retainKv;
-  }
-
-  get isClosed(): boolean {
-    return this._closed;
-  }
-
-  get hasUncertainTransaction(): boolean {
-    return this.pendingUncertain !== null;
-  }
+  get sessionId(): string { return this._sessionId; }
+  get epoch(): string { return this._epoch; }
+  get lease(): string | null { return this._lease; }
+  get capabilities(): MemTCapabilities { return this._capabilities; }
+  get identity(): MemTIdentity | null { return this._identity; }
+  get memoryRead(): boolean { return this._memoryRead; }
+  get retainKv(): boolean { return this._retainKv; }
+  get isClosed(): boolean { return this._closed; }
+  get hasUncertainTransaction(): boolean { return this.pendingUncertain !== null; }
 
   private assertOpen(stage: MemTErrorStage): void {
-    if (this._closed) {
-      throw new MemTClientError("MemT session is closed", {
-        code: "session_closed",
-        stage,
-      });
-    }
+    if (this._closed) throw new MemTClientError("MemT session is closed", { code: "session_closed", stage });
   }
 
   private assertNoUncertainWrite(stage: MemTErrorStage): void {
@@ -791,175 +595,113 @@ export class MemTSession {
     }
   }
 
-  async acquireLease(
-    ttlSeconds: number = this.leaseTtlSeconds,
-  ): Promise<string> {
+  private reqOpts(o: { readonly timeoutMs?: number; readonly signal?: AbortSignal }): MemTRequestOptions {
+    return omitUndefined({ timeoutMs: o.timeoutMs, signal: o.signal });
+  }
+
+  async acquireLease(ttlSeconds: number = this.leaseTtlSeconds): Promise<string> {
     this.assertOpen("control");
     const ttl = validateLeaseTtl(ttlSeconds, "control");
-    const res = await this.client.control({
-      action: "acquire",
-      session: this._sessionId,
-      ttl,
-      epoch: this._epoch,
-    });
-    if (res.lease === undefined || res.lease.length === 0) {
-      throw new MemTClientError("MemT server did not return a lease token", {
-        code: "protocol_error",
-        stage: "control",
-      });
-    }
+    const res = await this.client.control({ action: "acquire", session: this._sessionId, ttl, epoch: this._epoch });
+    if (!res.lease) throw new MemTClientError("MemT server did not return a lease token", { code: "protocol_error", stage: "control" });
     this._lease = res.lease;
     return res.lease;
   }
 
-  async renewLease(
-    ttlSeconds: number = this.leaseTtlSeconds,
-  ): Promise<string> {
+  async renewLease(ttlSeconds: number = this.leaseTtlSeconds): Promise<string> {
     this.assertOpen("control");
     const ttl = validateLeaseTtl(ttlSeconds, "control");
-    if (this._lease === null) {
-      return this.acquireLease(ttl);
-    }
-    const res = await this.client.control({
-      action: "renew",
-      session: this._sessionId,
-      lease: this._lease,
-      ttl,
-      epoch: this._epoch,
-    });
-    if (res.lease !== undefined && res.lease.length > 0) {
-      this._lease = res.lease;
-    }
+    if (this._lease === null) return this.acquireLease(ttl);
+    const res = await this.client.control({ action: "renew", session: this._sessionId, lease: this._lease, ttl, epoch: this._epoch });
+    if (res.lease) this._lease = res.lease;
     return this._lease;
   }
 
   async releaseLease(): Promise<void> {
     if (this._lease === null) return;
-    const activeLease = this._lease;
+    const lease = this._lease;
     this._lease = null;
-    await this.client.control({
-      action: "release",
-      session: this._sessionId,
-      lease: activeLease,
-      epoch: this._epoch,
-    });
+    await this.client.control({ action: "release", session: this._sessionId, lease, epoch: this._epoch });
   }
 
   private async ensureLease(): Promise<string> {
-    if (this._lease !== null) return this._lease;
-    return this.acquireLease(this.leaseTtlSeconds);
+    return this._lease ?? this.acquireLease(this.leaseTtlSeconds);
   }
 
   async setMemoryRead(enabled: boolean): Promise<boolean> {
     this.assertOpen("control");
-    const res = await this.client.control({
-      action: "memory_read",
-      session: this._sessionId,
-      ...(this._lease !== null ? { lease: this._lease } : {}),
-      memory_read: enabled,
-      epoch: this._epoch,
-    });
+    const res = await this.client.control(
+      omitUndefined({
+        action: "memory_read" as const,
+        session: this._sessionId,
+        lease: this._lease ?? undefined,
+        memory_read: enabled,
+        epoch: this._epoch,
+      }),
+    );
     this._memoryRead = res.memory_read ?? enabled;
     return this._memoryRead;
   }
 
-  async query(
-    prompt: string,
-    options: MemTQueryOptions = {},
-  ): Promise<MemTQueryResult> {
+  async query(prompt: string, options: MemTQueryOptions = {}): Promise<MemTQueryResult> {
     this.assertOpen("query");
-    const maxNewTokens = options.maxNewTokens ?? 512;
     const rid = buildQueryRid(this._sessionId);
-    const req: MemTGenerateRequest = {
+    const req: MemTGenerateRequest = omitUndefined({
       rid,
       text: prompt,
       memt_epoch: this._epoch,
-      ...(this._lease !== null ? { memt_lease: this._lease } : {}),
-      sampling_params: {
-        max_new_tokens: maxNewTokens,
-        n: 1,
-        ignore_eos: false,
-        ...(options.temperature !== undefined
-          ? { temperature: options.temperature }
-          : {}),
-        ...(options.topP !== undefined ? { top_p: options.topP } : {}),
-        ...(options.stop !== undefined ? { stop: options.stop } : {}),
-      },
-      stream: false,
-    };
-
-    const res = await this.client.generate(req, {
-      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      memt_lease: this._lease ?? undefined,
+      sampling_params: omitUndefined({
+        max_new_tokens: options.maxNewTokens ?? 512,
+        n: 1 as const,
+        ignore_eos: false as const,
+        temperature: options.temperature,
+        top_p: options.topP,
+        stop: options.stop,
+      }),
+      stream: false as const,
     });
-
-    return {
+    const res = await this.client.generate(req, this.reqOpts(options));
+    return omitUndefined({
       text: res.text,
       rid: res.rid ?? rid,
       epoch: res.memt_epoch ?? this._epoch,
-      ...(res.meta_info !== undefined ? { metaInfo: res.meta_info } : {}),
-    };
+      metaInfo: res.meta_info,
+    });
   }
 
-  async commitTurns(
-    turns: readonly MemTConversationTurn[],
-    options: MemTCommitOptions = {},
-  ): Promise<MemTCommitResult> {
+  async commitTurns(turns: readonly MemTConversationTurn[], options: MemTCommitOptions = {}): Promise<MemTCommitResult> {
     this.assertOpen("commit");
     this.assertNoUncertainWrite("commit");
     if (turns.length === 0) {
-      return {
-        session: this._sessionId,
-        epoch: this._epoch,
-        transactions: [],
-        chunksCommitted: 0,
-        tokensCommitted: 0,
-      };
+      return { session: this._sessionId, epoch: this._epoch, transactions: [], chunksCommitted: 0, tokensCommitted: 0 };
     }
-    const serialized = turns
-      .map((turn) => `[${turn.role}]\n${turn.content.trim()}`)
-      .join("\n\n");
-    return this.ingestDocument(serialized, options);
+    return this.ingestDocument(turns.map((t) => `[${t.role}]\n${t.content.trim()}`).join("\n\n"), options);
   }
 
-  async ingestDocument(
-    text: string,
-    options: MemTCommitOptions = {},
-  ): Promise<MemTCommitResult> {
+  async ingestDocument(text: string, options: MemTCommitOptions = {}): Promise<MemTCommitResult> {
     this.assertOpen("commit");
     this.assertNoUncertainWrite("commit");
-
     const trimmed = text.trim();
     if (trimmed.length === 0) {
-      return {
-        session: this._sessionId,
-        epoch: this._epoch,
-        transactions: [],
-        chunksCommitted: 0,
-        tokensCommitted: 0,
-      };
+      return { session: this._sessionId, epoch: this._epoch, transactions: [], chunksCommitted: 0, tokensCommitted: 0 };
     }
 
     const tokenCounter = options.tokenCounter ?? estimateMemTTokens;
     const chunkSize = Math.min(
-      options.chunkTokens ??
-        this._capabilities.chunk_tokens ??
-        MEMT_DEFAULT_CHUNK_TOKENS,
+      options.chunkTokens ?? this._capabilities.chunk_tokens ?? MEMT_DEFAULT_CHUNK_TOKENS,
       this._capabilities.max_commit_tokens,
     );
     const chunks = chunkTextByTokens(trimmed, chunkSize, tokenCounter);
     const lease = await this.ensureLease();
+    const reqOpts = this.reqOpts(options);
 
     const batches: string[][] = [];
     let currentBatch: string[] = [];
     let currentBatchTokens = 0;
-
     for (const chunk of chunks) {
       const tokens = Math.max(1, tokenCounter(chunk));
-      if (
-        currentBatch.length > 0 &&
-        currentBatchTokens + tokens > this._capabilities.max_commit_tokens
-      ) {
+      if (currentBatch.length > 0 && currentBatchTokens + tokens > this._capabilities.max_commit_tokens) {
         batches.push(currentBatch);
         currentBatch = [];
         currentBatchTokens = 0;
@@ -967,9 +709,7 @@ export class MemTSession {
       currentBatch.push(chunk);
       currentBatchTokens += tokens;
     }
-    if (currentBatch.length > 0) {
-      batches.push(currentBatch);
-    }
+    if (currentBatch.length > 0) batches.push(currentBatch);
 
     const transactions: string[] = [];
     let chunksCommitted = 0;
@@ -977,88 +717,43 @@ export class MemTSession {
 
     for (const batch of batches) {
       const beginRes = await this.client.control(
-        {
-          action: "begin",
-          session: this._sessionId,
-          lease,
-          epoch: this._epoch,
-        },
-        {
-          ...(options.timeoutMs !== undefined
-            ? { timeoutMs: options.timeoutMs }
-            : {}),
-          ...(options.signal !== undefined ? { signal: options.signal } : {}),
-        },
+        { action: "begin", session: this._sessionId, lease, epoch: this._epoch },
+        reqOpts,
       );
       const transaction = beginRes.transaction;
-      if (transaction === undefined || transaction.length === 0) {
-        throw new MemTClientError(
-          "MemT server did not return a transaction id on begin",
-          { code: "protocol_error", stage: "begin" },
-        );
+      if (!transaction) {
+        throw new MemTClientError("MemT server did not return a transaction id on begin", { code: "protocol_error", stage: "begin" });
       }
-
       try {
         for (const chunk of batch) {
           const tokenCount = Math.max(1, tokenCounter(chunk));
-          const rid = buildCommitRid(this._sessionId, tokenCount);
           await this.client.generate(
             {
-              rid,
+              rid: buildCommitRid(this._sessionId, tokenCount),
               text: chunk,
               memt_epoch: this._epoch,
               memt_lease: lease,
               memt_transaction: transaction,
-              sampling_params: {
-                max_new_tokens: 0,
-                n: 1,
-                ignore_eos: false,
-              },
+              sampling_params: { max_new_tokens: 0, n: 1, ignore_eos: false },
               stream: false,
             },
-            {
-              ...(options.timeoutMs !== undefined
-                ? { timeoutMs: options.timeoutMs }
-                : {}),
-              ...(options.signal !== undefined ? { signal: options.signal } : {}),
-            },
+            reqOpts,
           );
           chunksCommitted += 1;
           tokensCommitted += tokenCount;
         }
-
         await this.client.control(
-          {
-            action: "publish",
-            session: this._sessionId,
-            lease,
-            transaction,
-            epoch: this._epoch,
-          },
-          {
-            ...(options.timeoutMs !== undefined
-              ? { timeoutMs: options.timeoutMs }
-              : {}),
-            ...(options.signal !== undefined ? { signal: options.signal } : {}),
-          },
+          { action: "publish", session: this._sessionId, lease, transaction, epoch: this._epoch },
+          reqOpts,
         );
         transactions.push(transaction);
       } catch (error) {
         if (error instanceof MemTClientError && error.uncertain) {
-          this.pendingUncertain = {
-            transaction,
-            stage: error.stage,
-          };
+          this.pendingUncertain = { transaction, stage: error.stage };
           throw error;
         }
         try {
-          await this.client.control({
-            action: "abort",
-            session: this._sessionId,
-            lease,
-            transaction,
-            epoch: this._epoch,
-          });
+          await this.client.control({ action: "abort", session: this._sessionId, lease, transaction, epoch: this._epoch });
         } catch {
           // Preserve original error if abort fails.
         }
@@ -1066,64 +761,48 @@ export class MemTSession {
       }
     }
 
-    return {
-      session: this._sessionId,
-      epoch: this._epoch,
-      transactions,
-      chunksCommitted,
-      tokensCommitted,
-    };
+    return { session: this._sessionId, epoch: this._epoch, transactions, chunksCommitted, tokensCommitted };
   }
 
-  private async transferSnapshot(
-    action: "export" | "import",
-    ref: string | MemTSnapshotTarget,
-  ): Promise<MemTSnapshotExportResult> {
+  private async transferSnapshot(action: "export" | "import", ref: string | MemTSnapshotTarget): Promise<MemTSnapshotExportResult> {
     this.assertOpen(action);
     this.assertNoUncertainWrite(action);
     const lease = await this.ensureLease();
     const spec: MemTSnapshotTarget = typeof ref === "string" ? { path: ref } : ref;
-    const res = await this.client.control({
-      action,
-      session: this._sessionId,
-      lease,
-      epoch: this._epoch,
-      ...(spec.path !== undefined ? { path: spec.path } : {}),
-      ...(spec.name !== undefined ? { name: spec.name } : {}),
-    });
-    return {
+    const res = await this.client.control(
+      omitUndefined({ action, session: this._sessionId, lease, epoch: this._epoch, path: spec.path, name: spec.name }),
+    );
+    return omitUndefined({
       session: this._sessionId,
       epoch: res.epoch ?? this._epoch,
-      ...(res.snapshot_path !== undefined ? { snapshotPath: res.snapshot_path } : {}),
-      ...(res.snapshot_name !== undefined ? { snapshotName: res.snapshot_name } : {}),
+      snapshotPath: res.snapshot_path,
+      snapshotName: res.snapshot_name,
       raw: res.raw,
-    };
+    });
   }
 
-  async saveSnapshot(
-    target: string | MemTSnapshotTarget,
-  ): Promise<MemTSnapshotExportResult> {
+  async saveSnapshot(target: string | MemTSnapshotTarget): Promise<MemTSnapshotExportResult> {
     return this.transferSnapshot("export", target);
   }
 
-  async loadSnapshot(
-    source: string | MemTSnapshotTarget,
-  ): Promise<MemTSnapshotImportResult> {
+  async loadSnapshot(source: string | MemTSnapshotTarget): Promise<MemTSnapshotImportResult> {
     return this.transferSnapshot("import", source);
   }
 
-  async status(): Promise<MemTSessionStatus> {
-    let serverState: MemTSessionInspect | undefined;
-    if (!this._closed) {
-      const res = await this.client.control({
-        action: "inspect",
+  private inspectServer(): Promise<MemTControlResponse> {
+    return this.client.control(
+      omitUndefined({
+        action: "inspect" as const,
         session: this._sessionId,
-        ...(this._lease !== null ? { lease: this._lease } : {}),
+        lease: this._lease ?? undefined,
         epoch: this._epoch,
-      });
-      serverState = res.state;
-    }
-    return {
+      }),
+    );
+  }
+
+  async status(): Promise<MemTSessionStatus> {
+    const serverState = !this._closed ? (await this.inspectServer()).state : undefined;
+    return omitUndefined({
       session: this._sessionId,
       epoch: this._epoch,
       lease: this._lease,
@@ -1131,8 +810,8 @@ export class MemTSession {
       retainKv: this._retainKv,
       closed: this._closed,
       pendingUncertainTransaction: this.pendingUncertain,
-      ...(serverState !== undefined ? { serverState } : {}),
-    };
+      serverState,
+    });
   }
 
   async recover(): Promise<MemTRecoveryReport> {
@@ -1140,153 +819,74 @@ export class MemTSession {
     const freshCaps = await this.client.getCapabilities();
     this._capabilities = freshCaps;
 
+    const finish = (
+      status: MemTRecoveryReport["status"],
+      safeToRetry: boolean,
+      extra: { epochChanged?: boolean; transaction?: string; transactionState?: string; receipt?: MemTTransactionReceipt } = {},
+    ): MemTRecoveryReport => {
+      this.pendingUncertain = null;
+      return omitUndefined({
+        status,
+        epochChanged: extra.epochChanged ?? false,
+        previousEpoch,
+        currentEpoch: this._epoch,
+        transaction: extra.transaction,
+        transactionState: extra.transactionState,
+        safeToRetry,
+        receipt: extra.receipt,
+      });
+    };
+
     if (freshCaps.epoch !== previousEpoch) {
       const uncertainTx = this.pendingUncertain?.transaction;
       this._epoch = freshCaps.epoch;
       this._lease = null;
-      this.pendingUncertain = null;
-      return {
-        status: "epoch_changed",
-        epochChanged: true,
-        previousEpoch,
-        currentEpoch: freshCaps.epoch,
-        ...(uncertainTx !== undefined ? { transaction: uncertainTx } : {}),
-        transactionState: "lost_after_restart",
-        safeToRetry: false,
-      };
+      return finish("epoch_changed", false, omitUndefined({ epochChanged: true, transaction: uncertainTx, transactionState: "lost_after_restart" }));
     }
 
-    const inspectRes = await this.client.control({
-      action: "inspect",
-      session: this._sessionId,
-      ...(this._lease !== null ? { lease: this._lease } : {}),
-      epoch: this._epoch,
-    });
-    const state = inspectRes.state;
-    const targetTx =
-      this.pendingUncertain?.transaction ??
-      state?.active_transaction ??
-      undefined;
-
-    if (targetTx === undefined) {
-      this.pendingUncertain = null;
-      return {
-        status: "clean",
-        epochChanged: false,
-        previousEpoch,
-        currentEpoch: this._epoch,
-        safeToRetry: true,
-      };
-    }
+    const state = (await this.inspectServer()).state;
+    const targetTx = this.pendingUncertain?.transaction ?? state?.active_transaction ?? undefined;
+    if (targetTx === undefined) return finish("clean", true);
 
     const receipt =
       state?.transactions[targetTx] ??
-      (state?.last_transaction?.transaction === targetTx
-        ? state.last_transaction
-        : undefined);
-
-    if (
-      receipt !== undefined &&
-      (receipt.state === "published" || receipt.state === "committed")
-    ) {
-      this.pendingUncertain = null;
-      return {
-        status: "reconciled_committed",
-        epochChanged: false,
-        previousEpoch,
-        currentEpoch: this._epoch,
-        transaction: targetTx,
-        transactionState: receipt.state,
-        safeToRetry: false,
-        receipt,
-      };
+      (state?.last_transaction?.transaction === targetTx ? state.last_transaction : undefined);
+    if (receipt !== undefined && (receipt.state === "published" || receipt.state === "committed")) {
+      return finish("reconciled_committed", false, { transaction: targetTx, transactionState: receipt.state, receipt });
     }
-
     if (receipt?.state === "open" || state?.active_transaction === targetTx) {
       const lease = await this.ensureLease();
-      await this.client.control({
-        action: "abort",
-        session: this._sessionId,
-        lease,
-        transaction: targetTx,
-        epoch: this._epoch,
-      });
-      this.pendingUncertain = null;
-      return {
-        status: "aborted_open_transaction",
-        epochChanged: false,
-        previousEpoch,
-        currentEpoch: this._epoch,
-        transaction: targetTx,
-        transactionState: "aborted",
-        safeToRetry: true,
-        ...(receipt !== undefined ? { receipt } : {}),
-      };
+      await this.client.control({ action: "abort", session: this._sessionId, lease, transaction: targetTx, epoch: this._epoch });
+      return finish("aborted_open_transaction", true, omitUndefined({ transaction: targetTx, transactionState: "aborted", receipt }));
     }
-
-    this.pendingUncertain = null;
-    return {
-      status: "reconciled_aborted",
-      epochChanged: false,
-      previousEpoch,
-      currentEpoch: this._epoch,
-      transaction: targetTx,
-      transactionState: receipt?.state ?? "aborted",
-      safeToRetry: true,
-      ...(receipt !== undefined ? { receipt } : {}),
-    };
+    return finish("reconciled_aborted", true, omitUndefined({ transaction: targetTx, transactionState: receipt?.state ?? "aborted", receipt }));
   }
 
-  async reset(
-    options: { readonly memoryRead?: boolean; readonly retainKv?: boolean } = {},
-  ): Promise<void> {
+  async reset(options: { readonly memoryRead?: boolean; readonly retainKv?: boolean } = {}): Promise<void> {
     if (!this._closed) {
       try {
-        await this.client.control({
-          action: "close",
-          session: this._sessionId,
-          ...(this._lease !== null ? { lease: this._lease } : {}),
-          epoch: this._epoch,
-        });
+        await this.client.control(
+          omitUndefined({ action: "close" as const, session: this._sessionId, lease: this._lease ?? undefined, epoch: this._epoch }),
+        );
       } catch {
-        // Ignore close errors if server restarted or session already expired.
+        // Ignore close errors if server restarted or session expired.
       }
     }
-
     const freshCaps = await this.client.getCapabilities();
-    const memoryRead = options.memoryRead ?? this._memoryRead;
-    const retainKv = options.retainKv ?? this._retainKv;
-    const created = await this.client.control({
-      action: "create",
-      memory_read: memoryRead,
-      retain_kv: retainKv,
-      ttl: this.leaseTtlSeconds,
+    const opened = await this.client.openServerSession({
       epoch: freshCaps.epoch,
+      ttl: this.leaseTtlSeconds,
+      memoryRead: options.memoryRead ?? this._memoryRead,
+      retainKv: options.retainKv ?? this._retainKv,
+      acquireLease: true,
+      context: "reset",
     });
-    const newSessionId = created.session;
-    if (newSessionId === undefined || newSessionId.length === 0) {
-      throw new MemTClientError(
-        "MemT server did not return a session id on reset",
-        { code: "protocol_error", stage: "control" },
-      );
-    }
-    let lease: string | null = created.lease ?? null;
-    if (lease === null) {
-      const acquired = await this.client.control({
-        action: "acquire",
-        session: newSessionId,
-        ttl: this.leaseTtlSeconds,
-        epoch: created.epoch ?? freshCaps.epoch,
-      });
-      lease = acquired.lease ?? null;
-    }
-
-    this._sessionId = newSessionId;
-    this._epoch = created.epoch ?? freshCaps.epoch;
+    this._sessionId = opened.sessionId;
+    this._epoch = opened.epoch;
     this._capabilities = freshCaps;
-    this._lease = lease;
-    this._memoryRead = created.memory_read ?? memoryRead;
-    this._retainKv = created.retain_kv ?? retainKv;
+    this._lease = opened.lease;
+    this._memoryRead = opened.memoryRead;
+    this._retainKv = opened.retainKv;
     this.pendingUncertain = null;
     this._closed = false;
   }
@@ -1296,24 +896,15 @@ export class MemTSession {
     this._closed = true;
     const activeLease = this._lease;
     this._lease = null;
-    try {
-      if (activeLease !== null) {
-        await this.client.control({
-          action: "release",
-          session: this._sessionId,
-          lease: activeLease,
-          epoch: this._epoch,
-        });
+    if (activeLease !== null) {
+      try {
+        await this.client.control({ action: "release", session: this._sessionId, lease: activeLease, epoch: this._epoch });
+      } catch {
+        // Best-effort release before close.
       }
-    } catch {
-      // Best-effort release before close.
     }
     try {
-      await this.client.control({
-        action: "close",
-        session: this._sessionId,
-        epoch: this._epoch,
-      });
+      await this.client.control({ action: "close", session: this._sessionId, epoch: this._epoch });
     } catch {
       // Best-effort close.
     }

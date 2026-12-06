@@ -17,8 +17,19 @@ import {
   revokeSourceGrant,
   setSourceGrant,
   sourceEventsAllowed,
+  sourceSensitivity,
+  inspectSourceGrant,
   type SourceGrantPolicy,
+  type SourcePurpose,
 } from "../../src/ledger/source-grants";
+import type { SensitivityHint } from "../../src/contracts/event";
+import {
+  createPageReadAccess,
+  loadCanon,
+  pageDecision,
+  pageSnapshotDecision,
+  type CanonReadAccess,
+} from "../../src/serving/canon";
 import { ulid } from "../../src/util/ulid";
 import { serializePage } from "../../src/vault/frontmatter";
 import { listCanonPages, type CanonPage } from "../../src/vault/pages";
@@ -765,5 +776,204 @@ describe("assessWalkEvidence bulk parity and fast-path invalidation", () => {
     expect(result.denied).toEqual([{ reason: "held", count: 1 }]);
     const health = serveHealth(ctx);
     expect(health.data?.pages.servable).toBe(68);
+  });
+
+  test("sourceSensitivity short-circuit preserves full lattice parity and skips lookups once private", () => {
+    const f = createFixture();
+    const floors: readonly SensitivityHint[] = ["public", "personal", "private"];
+    const eventByFloor = new Map<SensitivityHint, string>();
+
+    for (const floor of floors) {
+      const key = ulid();
+      registerConnection(f.db, "fixture", key);
+      setSourceGrant(f.db, {
+        source_key: key,
+        expected_revision: 0,
+        operation_id: `sens-init-${floor}`,
+        policy: { ...FULL_POLICY, sensitivity_floor: floor },
+      });
+      const cap = accept(
+        f.db,
+        {
+          ...validEvent(),
+          connector_id: "fixture",
+          source_record_id: `sens-rec-${floor}`,
+          text: `Record at ${floor}.`,
+          sensitivity_hint: floor,
+        },
+        { source: { source_key: key, expected_revision: 1 } },
+      );
+      if (cap.status !== "stored") throw new Error(`event not stored for ${floor}`);
+      eventByFloor.set(floor, cap.event.event_id);
+    }
+
+    const rank: Record<SensitivityHint, number> = { public: 0, personal: 1, private: 2 };
+    const maxHint = (a: SensitivityHint, b: SensitivityHint): SensitivityHint =>
+      rank[a] >= rank[b] ? a : b;
+
+    // All 3x3 single-source combinations preserve the exact lattice.
+    for (const pageSens of floors) {
+      for (const grantFloor of floors) {
+        let lookups = 0;
+        const grantOf = (sourceKey: string) => {
+          lookups += 1;
+          return inspectSourceGrant(f.db, sourceKey);
+        };
+        const actual = sourceSensitivity(f.db, [eventByFloor.get(grantFloor)!], pageSens, grantOf);
+        expect(actual).toBe(maxHint(pageSens, grantFloor));
+        expect(lookups).toBe(pageSens === "private" ? 0 : 1);
+      }
+    }
+
+    // Multi-source short-circuit stops as soon as floor reaches "private".
+    const evPub = eventByFloor.get("public")!;
+    const evPer = eventByFloor.get("personal")!;
+    const evPriv = eventByFloor.get("private")!;
+
+    let earlyStopLookups = 0;
+    const earlyStop = sourceSensitivity(f.db, [evPriv, evPub, evPer], "public", (sourceKey) => {
+      earlyStopLookups += 1;
+      return inspectSourceGrant(f.db, sourceKey);
+    });
+    expect(earlyStop).toBe("private");
+    expect(earlyStopLookups).toBe(1);
+
+    let fullScanLookups = 0;
+    const mixedPersonal = sourceSensitivity(f.db, [evPub, evPer], "public", (sourceKey) => {
+      fullScanLookups += 1;
+      return inspectSourceGrant(f.db, sourceKey);
+    });
+    expect(mixedPersonal).toBe("personal");
+    expect(fullScanLookups).toBe(2);
+
+    let privateEntryLookups = 0;
+    const privateEntry = sourceSensitivity(f.db, [evPub, evPer, evPriv], "private", (sourceKey) => {
+      privateEntryLookups += 1;
+      return inspectSourceGrant(f.db, sourceKey);
+    });
+    expect(privateEntry).toBe("private");
+    expect(privateEntryLookups).toBe(0);
+  });
+
+  test("pageDecision preserves recordedTaint quoted parity and world model_inference tightening with walk batch options", async () => {
+    const f = createFixture();
+    const sourceKey = ulid();
+    registerConnection(f.db, "fixture", sourceKey);
+    setSourceGrant(f.db, {
+      source_key: sourceKey,
+      expected_revision: 0,
+      operation_id: "taint-parity-init",
+      policy: FULL_POLICY,
+    });
+    const cap = accept(
+      f.db,
+      { ...validEvent(), connector_id: "fixture", source_record_id: "taint-v1", text: "Model inference quoted text." },
+      { source: { source_key: sourceKey, expected_revision: 1 } },
+    );
+    if (cap.status !== "stored") throw new Error("v1 event not stored");
+    const v1QuotedReceipt = write(
+      f.io,
+      await storeClaim(f.db, cap.event.event_id, {
+        target: "topics/model-quoted",
+        subject: "topic:model-quoted",
+        predicate: null,
+        object: null,
+        body: "Model inference quoted text.",
+        frontmatter: { type: "topic", title: "Model Quoted" },
+        taint: "quoted",
+        producer: "model",
+        model_ref: "fixture:synthetic",
+      }),
+    );
+    const v1CleanReceipt = write(
+      f.io,
+      await storeClaim(f.db, cap.event.event_id, {
+        target: "topics/model-clean",
+        subject: "topic:model-clean",
+        predicate: null,
+        object: null,
+        body: "Model inference clean summary.",
+        frontmatter: { type: "topic", title: "Model Clean" },
+        taint: "clean",
+        producer: "model",
+        model_ref: "fixture:synthetic",
+      }),
+    );
+
+    const world = await worldFixture(f.db, { floor: "private" });
+    const worldClaims = world.claims.map((id) => getClaim(f.db, id)!);
+    const worldPath = worldCanonPath(worldClaimHandle(f.db, worldClaims[0]!.claim_id)!);
+    applyCanonWrite(
+      f.io,
+      worldClaims,
+      { action: "create", rel_path: worldPath },
+      { writer: "loop", budget: budget() },
+    );
+
+    const ctx = { db: f.db, vaultPath: f.vault, principal: OWNER };
+    const index = loadCanon(ctx, { read_only: true });
+    const v1QuotedPage = index.byPath.get(v1QuotedReceipt.page_path)!;
+    const v1CleanPage = index.byPath.get(v1CleanReceipt.page_path)!;
+    const worldPage = index.byPath.get(worldPath)!;
+    expect(v1QuotedPage.data["taint"]).toBe("quoted");
+    expect(v1CleanPage.data["taint"]).toBe("clean");
+
+    const walk = assessWalkEvidence(f.db, [v1QuotedPage, v1CleanPage, worldPage], "recall");
+    const baseAccess = createPageReadAccess(index, OWNER.grant);
+    const batchAccess: CanonReadAccess = {
+      ...baseAccess,
+      skipDecisionCache: true,
+      evidence: (page, context, historical = false) =>
+        !historical ? (walk.get(page.relPath)?.evidence ?? baseAccess.evidence(page, context, historical)) : baseAccess.evidence(page, context, historical),
+      preverifiedSourcesAllowed: (page: CanonPage, requestedPurpose: SourcePurpose, historical: boolean) =>
+        historical || requestedPurpose !== "recall" ? undefined : walk.get(page.relPath)?.derivable,
+    };
+
+    // Default decision and walk-accelerated decision must match identically across quoted v1, clean v1, and world pages.
+    for (const page of [v1QuotedPage, v1CleanPage, worldPage]) {
+      const baseline = pageDecision(index, OWNER.grant, page);
+      const accelerated = pageDecision(index, OWNER.grant, page, batchAccess);
+      expect(accelerated).toEqual(baseline);
+      expect(accelerated.allow).toBe(true);
+    }
+    const v1QuotedDecision = pageDecision(index, OWNER.grant, v1QuotedPage, batchAccess);
+    const v1CleanDecision = pageDecision(index, OWNER.grant, v1CleanPage, batchAccess);
+    expect(v1QuotedDecision.allow && v1QuotedDecision.taint).toBe("quoted");
+    expect(v1CleanDecision.allow && v1CleanDecision.taint).toBe("clean");
+
+    // Even if an earlier typed world model_inference page carried a "clean" stamp in frontmatter,
+    // pageSnapshotDecision still tightens served taint to "quoted".
+    const syntheticCleanWorldPage: CanonPage = {
+      ...worldPage,
+      data: { ...worldPage.data, taint: "clean" },
+    };
+    const tightened = pageSnapshotDecision(ctx, OWNER.grant, syntheticCleanWorldPage, false, batchAccess);
+    expect(tightened.allow).toBe(true);
+    if (tightened.allow) {
+      expect(tightened.taint).toBe("quoted");
+    }
+
+    // Revoking the v1 grant denies the page immediately under both baseline and walk-accelerated paths.
+    revokeSourceGrant(f.db, {
+      source_key: sourceKey,
+      expected_revision: 1,
+      operation_id: "taint-parity-revoke",
+    });
+    const walkAfterRevoke = assessWalkEvidence(f.db, [v1QuotedPage], "recall");
+    const batchAfterRevoke: CanonReadAccess = {
+      ...createPageReadAccess(index, OWNER.grant),
+      skipDecisionCache: true,
+      evidence: (page, context, historical = false) =>
+        !historical ? (walkAfterRevoke.get(page.relPath)?.evidence ?? baseAccess.evidence(page, context, historical)) : baseAccess.evidence(page, context, historical),
+      preverifiedSourcesAllowed: (page: CanonPage, requestedPurpose: SourcePurpose, historical: boolean) =>
+        historical || requestedPurpose !== "recall" ? undefined : walkAfterRevoke.get(page.relPath)?.derivable,
+    };
+    expect(pageDecision(index, OWNER.grant, v1QuotedPage, batchAfterRevoke)).toEqual(
+      pageDecision(index, OWNER.grant, v1QuotedPage),
+    );
+    expect(pageDecision(index, OWNER.grant, v1QuotedPage, batchAfterRevoke)).toEqual({
+      allow: false,
+      reason: "held",
+    });
   });
 });

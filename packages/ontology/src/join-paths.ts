@@ -1,13 +1,10 @@
 import {
+  getOrInit,
   maxOntologySensitivity,
   termMatchesAllowedSubjects,
   withinOntologySensitivity,
 } from "./types";
-import type {
-  OntologyRelation,
-  OntologySensitivity,
-  OntologyTerm,
-} from "./types";
+import type { OntologyRelation, OntologySensitivity, OntologyTerm } from "./types";
 
 export interface JoinPathEdge {
   readonly relationId: string;
@@ -52,38 +49,21 @@ interface SearchState {
   readonly lexicalKey: string;
 }
 
-function isNodeAllowed(
-  nodeId: string,
-  ceiling: OntologySensitivity | undefined,
-  termMap: ReadonlyMap<string, OntologyTerm> | undefined,
-  allowedSubjects: readonly string[] | null | undefined,
-): boolean {
+function isNodeAllowed(nodeId: string, opts: FindJoinPathOptions): boolean {
+  const { sensitivityCeiling: ceiling, termMap, allowedSubjects } = opts;
   if (termMap === undefined) {
-    // Without a termMap, subject restrictions cannot be proven; fail closed on empty array.
-    if (allowedSubjects !== undefined && allowedSubjects !== null && allowedSubjects.length === 0) {
-      return false;
-    }
-    return true;
+    return !(allowedSubjects !== undefined && allowedSubjects !== null && allowedSubjects.length === 0);
   }
   const term = termMap.get(nodeId);
   if (term === undefined) return false;
-  if (ceiling !== undefined && !withinOntologySensitivity(term.sensitivity, ceiling)) {
-    return false;
-  }
-  if (!termMatchesAllowedSubjects(term, allowedSubjects)) {
-    return false;
-  }
-  return true;
+  if (ceiling !== undefined && !withinOntologySensitivity(term.sensitivity, ceiling)) return false;
+  return termMatchesAllowedSubjects(term, allowedSubjects);
 }
 
 function compareStates(a: SearchState, b: SearchState, preferDefault: boolean): number {
   if (a.hops !== b.hops) return a.hops - b.hops;
-  if (preferDefault && a.nonDefaultCount !== b.nonDefaultCount) {
-    return a.nonDefaultCount - b.nonDefaultCount;
-  }
-  if (a.totalEvidence !== b.totalEvidence) {
-    return b.totalEvidence - a.totalEvidence;
-  }
+  if (preferDefault && a.nonDefaultCount !== b.nonDefaultCount) return a.nonDefaultCount - b.nonDefaultCount;
+  if (a.totalEvidence !== b.totalEvidence) return b.totalEvidence - a.totalEvidence;
   return a.lexicalKey.localeCompare(b.lexicalKey);
 }
 
@@ -92,19 +72,16 @@ export function formatJoinPath(
   edges: readonly JoinPathEdge[],
   termMap?: ReadonlyMap<string, OntologyTerm>,
 ): string {
-  const label = (id: string): string => termMap?.get(id)?.canonicalName ?? id;
-  if (nodeIds.length === 0) return "";
   const first = nodeIds[0];
   if (first === undefined) return "";
+  const label = (id: string): string => termMap?.get(id)?.canonicalName ?? id;
   if (edges.length === 0) return label(first);
-
   const parts: string[] = [label(first)];
   for (const edge of edges) {
-    const arrow =
-      edge.direction === "forward"
-        ? `--[${edge.relationKind}]-->`
-        : `<--[${edge.relationKind}]--`;
-    parts.push(arrow, label(edge.toTermId));
+    parts.push(
+      edge.direction === "forward" ? `--[${edge.relationKind}]-->` : `<--[${edge.relationKind}]--`,
+      label(edge.toTermId),
+    );
   }
   return parts.join(" ");
 }
@@ -113,30 +90,13 @@ function buildAdjacency(
   relations: readonly OntologyRelation[],
   opts: FindJoinPathOptions,
 ): Map<string, JoinPathEdge[]> {
-  const ceiling = opts.sensitivityCeiling;
-  const termMap = opts.termMap;
-  const allowedSubjects = opts.allowedSubjects;
   const preferDefault = opts.preferDefaultJoins ?? true;
-
   const adjacency = new Map<string, JoinPathEdge[]>();
-  const addAdj = (node: string, edge: JoinPathEdge): void => {
-    let list = adjacency.get(node);
-    if (list === undefined) {
-      list = [];
-      adjacency.set(node, list);
-    }
-    list.push(edge);
-  };
 
   for (const rel of relations) {
-    if (ceiling !== undefined && !withinOntologySensitivity(rel.sensitivity, ceiling)) continue;
-    if (
-      !isNodeAllowed(rel.sourceTermId, ceiling, termMap, allowedSubjects) ||
-      !isNodeAllowed(rel.targetTermId, ceiling, termMap, allowedSubjects)
-    ) {
-      continue;
-    }
+    if (opts.sensitivityCeiling !== undefined && !withinOntologySensitivity(rel.sensitivity, opts.sensitivityCeiling)) continue;
     if (rel.sourceTermId === rel.targetTermId) continue;
+    if (!isNodeAllowed(rel.sourceTermId, opts) || !isNodeAllowed(rel.targetTermId, opts)) continue;
 
     const shared = {
       relationId: rel.relationId,
@@ -146,8 +106,12 @@ function buildAdjacency(
       isDefaultJoin: rel.isDefaultJoin,
       sensitivity: rel.sensitivity,
     };
-    addAdj(rel.sourceTermId, { ...shared, fromTermId: rel.sourceTermId, toTermId: rel.targetTermId, direction: "forward" });
-    addAdj(rel.targetTermId, { ...shared, fromTermId: rel.targetTermId, toTermId: rel.sourceTermId, direction: "reverse" });
+    getOrInit(adjacency, rel.sourceTermId, () => []).push({
+      ...shared, fromTermId: rel.sourceTermId, toTermId: rel.targetTermId, direction: "forward",
+    });
+    getOrInit(adjacency, rel.targetTermId, () => []).push({
+      ...shared, fromTermId: rel.targetTermId, toTermId: rel.sourceTermId, direction: "reverse",
+    });
   }
 
   for (const list of adjacency.values()) {
@@ -168,17 +132,10 @@ function searchAdjacency(
   opts: FindJoinPathOptions,
 ): JoinPath | null {
   const maxHops = opts.maxHops ?? 6;
-  const ceiling = opts.sensitivityCeiling;
-  const termMap = opts.termMap;
-  const allowedSubjects = opts.allowedSubjects;
   const preferDefault = opts.preferDefaultJoins ?? true;
+  const { termMap } = opts;
 
-  if (
-    !isNodeAllowed(fromTermId, ceiling, termMap, allowedSubjects) ||
-    !isNodeAllowed(toTermId, ceiling, termMap, allowedSubjects)
-  ) {
-    return null;
-  }
+  if (!isNodeAllowed(fromTermId, opts) || !isNodeAllowed(toTermId, opts)) return null;
 
   const startSens: OntologySensitivity = termMap?.get(fromTermId)?.sensitivity ?? "public";
   if (fromTermId === toTermId) {
@@ -196,7 +153,7 @@ function searchAdjacency(
   }
   if (maxHops <= 0) return null;
 
-  const startState: SearchState = {
+  let frontier: SearchState[] = [{
     nodeId: fromTermId,
     hops: 0,
     nonDefaultCount: 0,
@@ -205,27 +162,16 @@ function searchAdjacency(
     nodeIds: [fromTermId],
     maxSensitivity: startSens,
     lexicalKey: fromTermId,
-  };
-
-  let frontier: SearchState[] = [startState];
+  }];
   const finalized = new Set<string>([fromTermId]);
 
   for (let depth = 1; depth <= maxHops && frontier.length > 0; depth += 1) {
     const nextLayer = new Map<string, SearchState>();
-
     for (const current of frontier) {
-      const outEdges = adjacency.get(current.nodeId);
-      if (outEdges === undefined) continue;
-
-      for (const edge of outEdges) {
+      for (const edge of adjacency.get(current.nodeId) ?? []) {
         const nextNode = edge.toTermId;
         if (finalized.has(nextNode) || current.nodeIds.includes(nextNode)) continue;
-
         const nextNodeSens = termMap?.get(nextNode)?.sensitivity ?? "public";
-        const nextMaxSens = maxOntologySensitivity(
-          maxOntologySensitivity(current.maxSensitivity, edge.sensitivity),
-          nextNodeSens,
-        );
         const candidate: SearchState = {
           nodeId: nextNode,
           hops: depth,
@@ -233,10 +179,12 @@ function searchAdjacency(
           totalEvidence: current.totalEvidence + edge.evidenceCount,
           edges: [...current.edges, edge],
           nodeIds: [...current.nodeIds, nextNode],
-          maxSensitivity: nextMaxSens,
+          maxSensitivity: maxOntologySensitivity(
+            maxOntologySensitivity(current.maxSensitivity, edge.sensitivity),
+            nextNodeSens,
+          ),
           lexicalKey: `${current.lexicalKey}|${edge.relationId}|${nextNode}`,
         };
-
         const existing = nextLayer.get(nextNode);
         if (existing === undefined || compareStates(candidate, existing, preferDefault) < 0) {
           nextLayer.set(nextNode, candidate);
@@ -266,12 +214,6 @@ function searchAdjacency(
   return null;
 }
 
-/**
- * Shortest-path BFS over ontology relations with deterministic preference for
- * `isDefaultJoin = true` and higher `evidenceCount`. Strictly enforces
- * `sensitivityCeiling` (and `allowedSubjects` when `termMap` is supplied) on
- * every traversed edge and every endpoint/intermediate node.
- */
 export function findJoinPath(
   relations: readonly OntologyRelation[],
   fromTermId: string,
@@ -281,11 +223,6 @@ export function findJoinPath(
   return searchAdjacency(buildAdjacency(relations, opts), fromTermId, toTermId, opts);
 }
 
-/**
- * Finds concise data-confirmed connecting join paths among a set of resolved
- * term IDs. Deduplicates pairs and prefers shortest, highest-evidence paths
- * spanning all connected components.
- */
 export function findConnectingPaths(
   relations: readonly OntologyRelation[],
   termIds: readonly string[],
@@ -294,37 +231,26 @@ export function findConnectingPaths(
   const uniqueIds = [...new Set(termIds.filter((id) => id.length > 0))];
   if (uniqueIds.length < 2) return [];
 
-  // Build and sort the filtered adjacency graph ONCE across all pairs.
   const adjacency = buildAdjacency(relations, opts);
   const candidatePaths: JoinPath[] = [];
   for (let i = 0; i < uniqueIds.length; i += 1) {
-    const left = uniqueIds[i]!;
     for (let j = i + 1; j < uniqueIds.length; j += 1) {
-      const path = searchAdjacency(adjacency, left, uniqueIds[j]!, opts);
+      const path = searchAdjacency(adjacency, uniqueIds[i]!, uniqueIds[j]!, opts);
       if (path !== null) candidatePaths.push(path);
     }
   }
 
-  // Sort shortest, all-default-join, highest-evidence first, then build a
-  // spanning forest over the requested terms so we avoid redundant detours.
   candidatePaths.sort((a, b) => {
     if (a.hops !== b.hops) return a.hops - b.hops;
-    if (a.allDefaultJoins !== b.allDefaultJoins) {
-      return a.allDefaultJoins ? -1 : 1;
-    }
-    if (a.totalEvidence !== b.totalEvidence) {
-      return b.totalEvidence - a.totalEvidence;
-    }
+    if (a.allDefaultJoins !== b.allDefaultJoins) return a.allDefaultJoins ? -1 : 1;
+    if (a.totalEvidence !== b.totalEvidence) return b.totalEvidence - a.totalEvidence;
     return a.pathString.localeCompare(b.pathString);
   });
 
-  const parent = new Map<string, string>();
-  for (const id of uniqueIds) parent.set(id, id);
+  const parent = new Map(uniqueIds.map((id) => [id, id]));
   const find = (x: string): string => {
     let curr = x;
-    while (parent.get(curr) !== curr) {
-      curr = parent.get(curr) ?? curr;
-    }
+    while (parent.get(curr) !== curr) curr = parent.get(curr) ?? curr;
     return curr;
   };
 
@@ -337,6 +263,5 @@ export function findConnectingPaths(
       selected.push(path);
     }
   }
-
   return selected;
 }

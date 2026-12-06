@@ -1,10 +1,7 @@
 import { findConnectingPaths } from "./join-paths";
 import type { JoinPath } from "./join-paths";
 import type { OntologyStore } from "./store";
-import {
-  isOntologySensitivity,
-  normalizeTermKey,
-} from "./types";
+import { assertValidSensitivity, normalizeTermKey, tokenizeLower } from "./types";
 import type {
   OntologyCertification,
   OntologyMetric,
@@ -14,7 +11,6 @@ import type {
 } from "./types";
 
 export type AnswerabilityVerdict = "answerable" | "partial" | "unanswerable";
-
 export type ConceptMatchKind =
   | "exact_canonical"
   | "exact_synonym"
@@ -47,10 +43,6 @@ export interface OntologyCoverageReport {
 }
 
 export interface AnswerabilityOptions {
-  /**
-   * Fail-closed default: `"public"`. Callers acting for a privileged owner or
-   * scoped agent must pass their explicit grant ceiling.
-   */
   readonly sensitivityCeiling?: OntologySensitivity | undefined;
   readonly allowedSubjects?: readonly string[] | null | undefined;
   readonly maxJoinHops?: number | undefined;
@@ -77,52 +69,26 @@ const QUESTION_STOPWORDS: ReadonlySet<string> = new Set([
 ]);
 
 function tokenizeForMatching(text: string): string[] {
-  return text
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((tok) => tok.length > 0 && !QUESTION_STOPWORDS.has(tok));
+  return tokenizeLower(text).filter((tok) => !QUESTION_STOPWORDS.has(tok));
 }
 
-function tokenSetOverlapScore(
-  qSet: ReadonlySet<string>,
-  tSet: ReadonlySet<string>,
-): number {
+function tokenSetOverlapScore(qSet: ReadonlySet<string>, tSet: ReadonlySet<string>): number {
   if (qSet.size === 0 || tSet.size === 0) return 0;
   let hits = 0;
-  for (const tok of qSet) {
-    if (tSet.has(tok)) hits += 1;
-  }
+  for (const tok of qSet) if (tSet.has(tok)) hits += 1;
   if (hits === 0) return 0;
-  const containment = hits / Math.min(qSet.size, tSet.size);
-  const jaccard = hits / (qSet.size + tSet.size - hits);
-  return 0.6 * containment + 0.4 * jaccard;
-}
-
-interface TextSpan {
-  readonly start: number;
-  readonly end: number;
-  readonly text: string;
-}
-
-function spansOverlap(a: TextSpan, b: TextSpan): boolean {
-  return a.start < b.end && b.start < a.end;
+  return 0.6 * (hits / Math.min(qSet.size, tSet.size)) + 0.4 * (hits / (qSet.size + tSet.size - hits));
 }
 
 function findPhraseOccurrences(haystackLower: string, phraseLower: string): Array<[number, number]> {
   const results: Array<[number, number]> = [];
   if (phraseLower.length < 2) return results;
-  let fromIndex = 0;
-  while (fromIndex < haystackLower.length) {
+  for (let fromIndex = 0; fromIndex < haystackLower.length; ) {
     const idx = haystackLower.indexOf(phraseLower, fromIndex);
     if (idx === -1) break;
     const before = idx > 0 ? haystackLower[idx - 1] ?? " " : " ";
-    const after =
-      idx + phraseLower.length < haystackLower.length
-        ? haystackLower[idx + phraseLower.length] ?? " "
-        : " ";
-    const boundaryBefore = !/[a-z0-9_]/.test(before);
-    const boundaryAfter = !/[a-z0-9_]/.test(after);
-    if (boundaryBefore && boundaryAfter) {
+    const after = idx + phraseLower.length < haystackLower.length ? haystackLower[idx + phraseLower.length] ?? " " : " ";
+    if (!/[a-z0-9_]/.test(before) && !/[a-z0-9_]/.test(after)) {
       results.push([idx, idx + phraseLower.length]);
     }
     fromIndex = idx + phraseLower.length;
@@ -130,106 +96,56 @@ function findPhraseOccurrences(haystackLower: string, phraseLower: string): Arra
   return results;
 }
 
-/**
- * Extracts candidate semantic concepts from a natural-language question:
- * 1. Quoted phrases (`"..."` or `'...'`).
- * 2. Longest visible known ontology phrases (strictly from already-scoped
- *    visible terms/metrics so restricted entries can never leak).
- * 3. Technical identifiers (`OLD_ROOMS`, `person:ada`, `v2_billing`, `camelCase`).
- * 4. Capitalized entity phrases (`Project Apollo`, `Ada Lovelace`).
- * 5. Remaining meaningful non-stopword content phrases/unigrams.
- */
-export function extractQuestionConcepts(
-  question: string,
-  visibleLexicon: readonly string[] = [],
-): string[] {
+export function extractQuestionConcepts(question: string, visibleLexicon: readonly string[] = []): string[] {
   const trimmed = question.trim();
   if (trimmed.length === 0) return [];
 
-  const chosenSpans: TextSpan[] = [];
+  const chosenSpans: Array<{ start: number; end: number; text: string }> = [];
   const addSpanIfFree = (start: number, end: number, rawText: string): void => {
     const cleaned = rawText.trim().replace(/^["'`.,;:!?()[\]]+|["'`.,;:!?()[\]]+$/g, "");
-    if (cleaned.length < 2) return;
-    const lower = cleaned.toLowerCase();
-    if (QUESTION_STOPWORDS.has(lower)) return;
-    const candidate: TextSpan = { start, end, text: cleaned };
-    for (const existing of chosenSpans) {
-      if (spansOverlap(existing, candidate)) return;
-    }
-    chosenSpans.push(candidate);
+    if (cleaned.length < 2 || QUESTION_STOPWORDS.has(cleaned.toLowerCase())) return;
+    if (chosenSpans.some((s) => s.start < end && start < s.end)) return;
+    chosenSpans.push({ start, end, text: cleaned });
   };
 
-  // 1. Quoted phrases
-  const quoteRe = /"([^"]{2,})"|'([^']{2,})'/g;
-  for (const match of trimmed.matchAll(quoteRe)) {
-    const inner = match[1] ?? match[2];
-    if (inner !== undefined && match.index !== undefined) {
-      addSpanIfFree(match.index, match.index + match[0].length, inner);
-    }
+  for (const m of trimmed.matchAll(/"([^"]{2,})"|'([^']{2,})'/g)) {
+    const inner = m[1] ?? m[2];
+    if (inner !== undefined && m.index !== undefined) addSpanIfFree(m.index, m.index + m[0].length, inner);
   }
 
-  // 2. Visible lexicon longest-match scan (canonical names, synonyms, metrics)
   const lowerQuestion = trimmed.toLowerCase();
   const sortedLexicon = [...new Set(visibleLexicon)]
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length >= 2 && !QUESTION_STOPWORDS.has(entry.toLowerCase()))
+    .map((e) => e.trim())
+    .filter((e) => e.length >= 2 && !QUESTION_STOPWORDS.has(e.toLowerCase()))
     .sort((a, b) => b.length - a.length);
-
   for (const phrase of sortedLexicon) {
-    const phraseLower = phrase.toLowerCase();
-    for (const [start, end] of findPhraseOccurrences(lowerQuestion, phraseLower)) {
+    for (const [start, end] of findPhraseOccurrences(lowerQuestion, phrase.toLowerCase())) {
       addSpanIfFree(start, end, trimmed.slice(start, end));
     }
   }
 
-  // 3. Technical identifiers (underscores, colons, digits, internal camelCase)
-  const techRe = /\b[A-Za-z][A-Za-z0-9]*(?:[_:-][A-Za-z0-9]+)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b/g;
-  for (const match of trimmed.matchAll(techRe)) {
-    if (match.index !== undefined) {
-      addSpanIfFree(match.index, match.index + match[0].length, match[0]);
-    }
+  for (const m of trimmed.matchAll(/\b[A-Za-z][A-Za-z0-9]*(?:[_:-][A-Za-z0-9]+)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b/g)) {
+    if (m.index !== undefined) addSpanIfFree(m.index, m.index + m[0].length, m[0]);
   }
 
-  // 4. Capitalized multi-word entity phrases (ignoring sentence-leading stopword)
-  const capPhraseRe = /\b([A-Z][A-Za-z0-9]*(?:\s+[A-Z][A-Za-z0-9]*)+)\b/g;
-  for (const match of trimmed.matchAll(capPhraseRe)) {
-    const full = match[1];
-    if (full === undefined || match.index === undefined) continue;
-    const words = full.split(/\s+/);
+  for (const m of trimmed.matchAll(/\b([A-Z][A-Za-z0-9]*(?:\s+[A-Z][A-Za-z0-9]*)+)\b/g)) {
+    if (m[1] === undefined || m.index === undefined) continue;
+    const words = m[1].split(/\s+/);
     let offset = 0;
-    while (words.length > 1) {
-      const head = words[0];
-      if (head !== undefined && QUESTION_STOPWORDS.has(head.toLowerCase())) {
-        offset += head.length + 1;
-        words.shift();
-      } else {
-        break;
-      }
+    while (words.length > 1 && QUESTION_STOPWORDS.has(words[0]!.toLowerCase())) {
+      offset += words.shift()!.length + 1;
     }
     const candidate = words.join(" ");
-    if (candidate.length >= 2) {
-      addSpanIfFree(
-        match.index + offset,
-        match.index + offset + candidate.length,
-        candidate,
-      );
-    }
+    if (candidate.length >= 2) addSpanIfFree(m.index + offset, m.index + offset + candidate.length, candidate);
   }
 
-  // 5. Remaining meaningful content words (unmatched spans)
-  const wordRe = /[A-Za-z0-9][A-Za-z0-9_-]*/g;
-  for (const match of trimmed.matchAll(wordRe)) {
-    const word = match[0];
-    if (match.index === undefined) continue;
-    if (word.length < 2) continue;
-    if (QUESTION_STOPWORDS.has(word.toLowerCase())) continue;
-    if (/^\d+$/.test(word)) continue;
-    addSpanIfFree(match.index, match.index + word.length, word);
+  for (const m of trimmed.matchAll(/[A-Za-z0-9][A-Za-z0-9_-]*/g)) {
+    const word = m[0];
+    if (m.index === undefined || word.length < 2 || QUESTION_STOPWORDS.has(word.toLowerCase()) || /^\d+$/.test(word)) continue;
+    addSpanIfFree(m.index, m.index + word.length, word);
   }
 
   chosenSpans.sort((a, b) => a.start - b.start);
-
-  // Deduplicate by normalized key while keeping original order.
   const seenKeys = new Set<string>();
   const concepts: string[] = [];
   for (const span of chosenSpans) {
@@ -276,32 +192,19 @@ function resolveConcept(
   const conceptTokenSet = new Set(tokenizeForMatching(concept));
 
   let best: CandidateResolution | null = null;
-  const consider = (candidate: CandidateResolution): void => {
-    if (best === null) {
-      best = candidate;
+  const consider = (cand: CandidateResolution): void => {
+    if (best === null || cand.score > best.score) {
+      best = cand;
       return;
     }
-    if (candidate.score !== best.score) {
-      if (candidate.score > best.score) best = candidate;
-      return;
-    }
-    // Tie-break: prefer certified terms over draft terms.
-    const candCert =
-      (candidate.term?.certification ?? candidate.metric?.certification) ===
-      "certified"
-        ? 1
-        : 0;
-    const bestCert =
-      (best.term?.certification ?? best.metric?.certification) === "certified"
-        ? 1
-        : 0;
+    if (cand.score < best.score) return;
+    const candCert = (cand.term?.certification ?? cand.metric?.certification) === "certified" ? 1 : 0;
+    const bestCert = (best.term?.certification ?? best.metric?.certification) === "certified" ? 1 : 0;
     if (candCert !== bestCert) {
-      if (candCert > bestCert) best = candidate;
+      if (candCert > bestCert) best = cand;
       return;
     }
-    const candEv = candidate.term?.evidenceCount ?? 0;
-    const bestEv = best.term?.evidenceCount ?? 0;
-    if (candEv > bestEv) best = candidate;
+    if ((cand.term?.evidenceCount ?? 0) > (best.term?.evidenceCount ?? 0)) best = cand;
   };
 
   for (const item of indexedTerms) {
@@ -314,26 +217,18 @@ function resolveConcept(
       consider({ term, matchedBy: "exact_synonym", score: 0.95 });
       continue;
     }
-    if (term.familyId !== null) {
-      const family = familiesById.get(term.familyId);
-      if (family !== undefined) {
-        const baseName = family.members[term.termId];
-        if (
-          family.prefix.toLowerCase() === conceptLower ||
-          (baseName !== undefined && normalizeTermKey(baseName) === normConcept)
-        ) {
-          consider({ term, matchedBy: "family_prefix", score: 0.85 });
-          continue;
-        }
-      }
+    const family = term.familyId !== null ? familiesById.get(term.familyId) : undefined;
+    const baseName = family?.members[term.termId];
+    if (
+      family !== undefined &&
+      (family.prefix.toLowerCase() === conceptLower || (baseName !== undefined && normalizeTermKey(baseName) === normConcept))
+    ) {
+      consider({ term, matchedBy: "family_prefix", score: 0.85 });
+      continue;
     }
     const overlap = tokenSetOverlapScore(conceptTokenSet, item.tokenSet);
     if (overlap >= minTokenOverlap) {
-      consider({
-        term,
-        matchedBy: "token_overlap",
-        score: Number((0.5 + 0.34 * overlap).toFixed(4)),
-      });
+      consider({ term, matchedBy: "token_overlap", score: Number((0.5 + 0.34 * overlap).toFixed(4)) });
     }
   }
 
@@ -346,109 +241,61 @@ function resolveConcept(
     }
     const overlap = tokenSetOverlapScore(conceptTokenSet, item.fullTokenSet);
     if (overlap >= metricThreshold) {
-      consider({
-        metric,
-        matchedBy: "metric_match",
-        score: Number((0.5 + 0.3 * overlap).toFixed(4)),
-      });
+      consider({ metric, matchedBy: "metric_match", score: Number((0.5 + 0.3 * overlap).toFixed(4)) });
     }
   }
 
   return best;
 }
 
-/**
- * Pre-flight answerability and semantic coverage grader.
- *
- * Extracts semantic concepts from `question`, resolves them against compiled
- * terms and metrics strictly within `sensitivityCeiling` (fail-closed default:
- * `"public"`) and optional `allowedSubjects`, finds data-confirmed join paths
- * connecting resolved terms, and generates an actionable clarification prompt
- * whenever coverage is below 1.0.
- */
 export function checkAnswerable(
   store: OntologyStore,
   question: string,
   opts: AnswerabilityOptions = {},
 ): OntologyCoverageReport {
-  const sensitivityCeiling: OntologySensitivity =
-    opts.sensitivityCeiling ?? "public";
-  if (!isOntologySensitivity(sensitivityCeiling)) {
-    throw new Error(`Invalid sensitivityCeiling: ${String(sensitivityCeiling)}`);
-  }
+  const sensitivityCeiling = assertValidSensitivity(opts.sensitivityCeiling ?? "public");
   const minTokenOverlap = opts.minTokenOverlap ?? 0.5;
-  const scope = {
-    sensitivityCeiling,
-    allowedSubjects: opts.allowedSubjects,
-  };
+  const { terms: visibleTerms, relations: visibleRelations, metrics: visibleMetrics } =
+    store.listScopedSnapshot({ sensitivityCeiling, allowedSubjects: opts.allowedSubjects });
 
-  // Load strictly scoped visible ontology elements in a single pass (fail-closed!).
-  const {
-    terms: visibleTerms,
-    relations: visibleRelations,
-    metrics: visibleMetrics,
-  } = store.listScopedSnapshot(scope);
   const termMap = new Map<string, OntologyTerm>();
   const lexicon: string[] = [];
-  const indexedTerms: IndexedTerm[] = [];
-
-  for (const term of visibleTerms) {
+  const indexedTerms: IndexedTerm[] = visibleTerms.map((term) => {
     termMap.set(term.termId, term);
-    lexicon.push(term.canonicalName);
-    const synonymLowers = new Set<string>();
-    const synonymNorms = new Set<string>();
-    for (const syn of term.synonyms) {
-      lexicon.push(syn);
-      synonymLowers.add(syn.toLowerCase());
-      synonymNorms.add(normalizeTermKey(syn));
-    }
-    indexedTerms.push({
+    lexicon.push(term.canonicalName, ...term.synonyms);
+    return {
       term,
       canonicalLower: term.canonicalName.toLowerCase(),
-      synonymLowers,
-      synonymNorms,
-      tokenSet: new Set(
-        tokenizeForMatching([term.canonicalName, ...term.synonyms, term.domain].join(" ")),
-      ),
-    });
-  }
+      synonymLowers: new Set(term.synonyms.map((s) => s.toLowerCase())),
+      synonymNorms: new Set(term.synonyms.map(normalizeTermKey)),
+      tokenSet: new Set(tokenizeForMatching([term.canonicalName, ...term.synonyms, term.domain].join(" "))),
+    };
+  });
 
-  const indexedMetrics: IndexedMetric[] = [];
-  for (const metric of visibleMetrics) {
-    const spacedName = metric.name.replace(/_/g, " ");
-    lexicon.push(metric.name, spacedName);
-    indexedMetrics.push({
+  const indexedMetrics: IndexedMetric[] = visibleMetrics.map((metric) => {
+    const spaced = metric.name.replace(/_/g, " ");
+    lexicon.push(metric.name, spaced);
+    return {
       metric,
       nameLower: metric.name.toLowerCase(),
       nameNorm: normalizeTermKey(metric.name),
-      nameTokenSet: new Set(tokenizeForMatching(spacedName)),
-      fullTokenSet: new Set(tokenizeForMatching(`${spacedName} ${metric.description}`)),
-    });
-  }
+      nameTokenSet: new Set(tokenizeForMatching(spaced)),
+      fullTokenSet: new Set(tokenizeForMatching(`${spaced} ${metric.description}`)),
+    };
+  });
 
-  const familiesById = new Map<string, OntologyTermFamily>();
-  for (const fam of store.listTermFamilies()) {
-    familiesById.set(fam.familyId, fam);
-  }
-
+  const familiesById = new Map(store.listTermFamilies().map((f) => [f.familyId, f]));
   const candidates = extractQuestionConcepts(question, lexicon);
   const resolved: ResolvedOntologyConcept[] = [];
   const missing: string[] = [];
   const suggestedMetricsById = new Map<string, OntologyMetric>();
 
   for (const concept of candidates) {
-    const match = resolveConcept(
-      concept,
-      indexedTerms,
-      indexedMetrics,
-      familiesById,
-      minTokenOverlap,
-    );
+    const match = resolveConcept(concept, indexedTerms, indexedMetrics, familiesById, minTokenOverlap);
     if (match === null) {
       missing.push(concept);
       continue;
     }
-
     if (match.term !== undefined) {
       resolved.push({
         queryConcept: concept,
@@ -475,55 +322,38 @@ export function checkAnswerable(
     }
   }
 
-  // Suggest metrics attached to resolved terms or matching question tokens.
-  const resolvedTermIdSet = new Set<string>();
-  for (const r of resolved) {
-    if (termMap.has(r.termId)) resolvedTermIdSet.add(r.termId);
-  }
-  const resolvedTermIds = [...resolvedTermIdSet];
+  const resolvedTermIdSet = new Set(resolved.map((r) => r.termId).filter((id) => termMap.has(id)));
   const questionTokenSet = new Set(tokenizeForMatching(question));
   for (const item of indexedMetrics) {
     const { metric } = item;
-    if (metric.termId !== null && resolvedTermIdSet.has(metric.termId)) {
-      suggestedMetricsById.set(metric.metricId, metric);
-      continue;
-    }
-    if (tokenSetOverlapScore(questionTokenSet, item.nameTokenSet) >= 0.5) {
+    if (
+      (metric.termId !== null && resolvedTermIdSet.has(metric.termId)) ||
+      tokenSetOverlapScore(questionTokenSet, item.nameTokenSet) >= 0.5
+    ) {
       suggestedMetricsById.set(metric.metricId, metric);
     }
   }
 
-  const joinPaths = findConnectingPaths(visibleRelations, resolvedTermIds, {
+  const joinPaths = findConnectingPaths(visibleRelations, [...resolvedTermIdSet], {
     sensitivityCeiling,
     termMap,
     allowedSubjects: opts.allowedSubjects,
     maxHops: opts.maxJoinHops ?? 6,
   });
 
-  const coverage =
-    candidates.length === 0
-      ? 0
-      : Number((resolved.length / candidates.length).toFixed(4));
-
+  const coverage = candidates.length === 0 ? 0 : Number((resolved.length / candidates.length).toFixed(4));
   const verdict: AnswerabilityVerdict =
-    candidates.length > 0 && coverage >= 0.85
-      ? "answerable"
-      : coverage > 0
-        ? "partial"
-        : "unanswerable";
+    candidates.length > 0 && coverage >= 0.85 ? "answerable" : coverage > 0 ? "partial" : "unanswerable";
 
   let clarification: string | null = null;
   if (candidates.length === 0) {
-    clarification =
-      "No domain concepts were detected in the question. Specify the entity, project, or metric you want to inspect.";
+    clarification = "No domain concepts were detected in the question. Specify the entity, project, or metric you want to inspect.";
   } else if (coverage < 1.0) {
     const missingList = missing.map((m) => `"${m}"`).join(", ");
-    if (resolved.length === 0) {
-      clarification = `None of the requested concepts (${missingList}) exist in the visible ontology at sensitivity ceiling "${sensitivityCeiling}". Confirm the term names, certify synonyms, or broaden scope.`;
-    } else {
-      const knownList = resolved.map((r) => r.canonicalName).join(", ");
-      clarification = `Found ${knownList}, but could not resolve ${missingList} in the visible ontology at sensitivity ceiling "${sensitivityCeiling}". Clarify or map these terms before answering.`;
-    }
+    clarification =
+      resolved.length === 0
+        ? `None of the requested concepts (${missingList}) exist in the visible ontology at sensitivity ceiling "${sensitivityCeiling}". Confirm the term names, certify synonyms, or broaden scope.`
+        : `Found ${resolved.map((r) => r.canonicalName).join(", ")}, but could not resolve ${missingList} in the visible ontology at sensitivity ceiling "${sensitivityCeiling}". Clarify or map these terms before answering.`;
   }
 
   return {

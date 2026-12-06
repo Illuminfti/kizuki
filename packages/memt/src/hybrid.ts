@@ -3,10 +3,14 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { MemTClient, MemTSession } from "./client";
 import {
+  clampInt,
+  clampUnit,
   defaultMemtRegistryPath,
   defaultMemtSnapshotDir,
+  evictOldestIfFull,
   isPlainObject,
   normalizeSourceRefVariants,
+  omitUndefined,
   openMemtRegistryDb,
   sha256Hex,
   withinSensitivityCeiling,
@@ -27,26 +31,11 @@ import type {
 import type { EngramBriefing } from "./briefing";
 import type { EngramParams } from "./engram";
 import { CollaborationSliceStore } from "./collaboration";
-import type {
-  CollaborationSlice,
-  CompileCollaborationSliceInput,
-  PurgeCollaborationResult,
-} from "./collaboration";
+import type { CollaborationSlice, CompileCollaborationSliceInput, PurgeCollaborationResult } from "./collaboration";
 import { normalizeMemTModel } from "./protocol";
-import type {
-  MemTCapabilities,
-  MemTIdentity,
-  MemTModelFamily,
-} from "./protocol";
-import {
-  MemTCustodyError,
-  SnapshotCustodyRegistry,
-  validateMemTSnapshotFile,
-} from "./snapshot";
-import type {
-  InvalidateSnapshotsResult,
-  MemtSnapshotRecord,
-} from "./snapshot";
+import type { MemTCapabilities, MemTIdentity, MemTModelFamily } from "./protocol";
+import { MemTCustodyError, SnapshotCustodyRegistry, validateMemTSnapshotFile } from "./snapshot";
+import type { InvalidateSnapshotsResult, MemtSnapshotRecord } from "./snapshot";
 
 const MAX_SERVE_TOML_BYTES = 65_536;
 const MAX_TOML_CACHE_ENTRIES = 64;
@@ -69,42 +58,22 @@ function loadMemtTomlTable(tomlPath: string): Readonly<Record<string, unknown>> 
     memtTomlCache.delete(tomlPath);
     return {};
   }
-
   const cached = memtTomlCache.get(tomlPath);
-  if (
-    cached !== undefined &&
-    cached.mtimeMs === st.mtimeMs &&
-    cached.ctimeMs === st.ctimeMs &&
-    cached.size === st.size &&
-    cached.ino === st.ino
-  ) {
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size && cached.ino === st.ino) {
     return cached.table;
   }
-
   let table: Record<string, unknown> = {};
   try {
     if (st.size <= MAX_SERVE_TOML_BYTES) {
       const parsed: unknown = Bun.TOML.parse(readFileSync(tomlPath, "utf8"));
-      if (isPlainObject(parsed) && isPlainObject(parsed["memt"])) {
-        table = parsed["memt"];
-      }
+      if (isPlainObject(parsed) && isPlainObject(parsed["memt"])) table = parsed["memt"];
     }
   } catch {
     table = {};
   }
-
   const frozen = Object.freeze({ ...table });
-  if (memtTomlCache.size >= MAX_TOML_CACHE_ENTRIES) {
-    const oldest = memtTomlCache.keys().next().value;
-    if (oldest !== undefined) memtTomlCache.delete(oldest);
-  }
-  memtTomlCache.set(tomlPath, {
-    mtimeMs: st.mtimeMs,
-    ctimeMs: st.ctimeMs,
-    size: st.size,
-    ino: st.ino,
-    table: frozen,
-  });
+  evictOldestIfFull(memtTomlCache, MAX_TOML_CACHE_ENTRIES);
+  memtTomlCache.set(tomlPath, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino, table: frozen });
   return frozen;
 }
 
@@ -123,25 +92,22 @@ export interface MemtConfig {
   readonly defaultPartition: string;
 }
 
-function readBoundedInt(
-  value: unknown,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) return fallback;
-  if (value < min || value > max) return fallback;
-  return value;
+function readBoundedInt(value: unknown, fallback: number, min: number, max: number): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
+function readNonEmptyStr(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function normalizeOptionalUrl(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (trimmed.length === 0) return null;
+  const trimmed = readNonEmptyStr(value);
+  if (trimmed === null) return null;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    return parsed.toString().replace(/\/+$/, "");
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString().replace(/\/+$/, "") : null;
   } catch {
     return null;
   }
@@ -151,25 +117,7 @@ export function loadMemtConfig(
   vaultPath: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): MemtConfig {
-  const tomlPath = join(vaultPath, ".kizuki", "serve.toml");
-  const memtTable = loadMemtTomlTable(tomlPath);
-
-  const envUrl = normalizeOptionalUrl(env["KIZUKI_MEMT_URL"]);
-  const tomlUrl = normalizeOptionalUrl(memtTable["url"] ?? memtTable["endpoint"]);
-  const url = envUrl ?? tomlUrl;
-
-  const envApiKey = env["KIZUKI_MEMT_API_KEY"]?.trim();
-  const tomlApiKey =
-    typeof memtTable["api_key"] === "string"
-      ? memtTable["api_key"].trim()
-      : undefined;
-  const apiKey =
-    envApiKey !== undefined && envApiKey.length > 0
-      ? envApiKey
-      : tomlApiKey !== undefined && tomlApiKey.length > 0
-        ? tomlApiKey
-        : null;
-
+  const memtTable = loadMemtTomlTable(join(vaultPath, ".kizuki", "serve.toml"));
   const envEnabledRaw = env["KIZUKI_MEMT_ENABLED"]?.trim().toLowerCase();
   const enabled =
     envEnabledRaw === "false" || envEnabledRaw === "0"
@@ -180,55 +128,19 @@ export function loadMemtConfig(
           ? memtTable["enabled"]
           : true;
 
-  const model =
-    normalizeMemTModel(env["KIZUKI_MEMT_MODEL"] ?? memtTable["model"]) ?? null;
-
-  const snapshotDirRaw =
-    typeof memtTable["snapshot_dir"] === "string" &&
-    memtTable["snapshot_dir"].trim().length > 0
-      ? memtTable["snapshot_dir"].trim()
-      : defaultMemtSnapshotDir(vaultPath);
-
-  const registryPathRaw =
-    typeof memtTable["registry_path"] === "string" &&
-    memtTable["registry_path"].trim().length > 0
-      ? memtTable["registry_path"].trim()
-      : defaultMemtRegistryPath(vaultPath);
-
-  const defaultPartition =
-    typeof memtTable["default_partition"] === "string" &&
-    memtTable["default_partition"].trim().length > 0
-      ? memtTable["default_partition"].trim()
-      : "default";
-
   return Object.freeze({
     enabled,
-    url,
-    apiKey,
-    model,
+    url: normalizeOptionalUrl(env["KIZUKI_MEMT_URL"]) ?? normalizeOptionalUrl(memtTable["url"] ?? memtTable["endpoint"]),
+    apiKey: readNonEmptyStr(env["KIZUKI_MEMT_API_KEY"]) ?? readNonEmptyStr(memtTable["api_key"]),
+    model: normalizeMemTModel(env["KIZUKI_MEMT_MODEL"] ?? memtTable["model"]) ?? null,
     probeTimeoutMs: readBoundedInt(memtTable["probe_timeout_ms"], 1_200, 100, 15_000),
-    requestTimeoutMs: readBoundedInt(
-      memtTable["request_timeout_ms"],
-      20_000,
-      500,
-      300_000,
-    ),
-    offlineBackoffMs: readBoundedInt(
-      memtTable["offline_backoff_ms"],
-      15_000,
-      500,
-      300_000,
-    ),
-    defaultLeaseTtlSeconds: readBoundedInt(
-      memtTable["lease_ttl_seconds"],
-      300,
-      1,
-      3600,
-    ),
-    snapshotDir: snapshotDirRaw,
-    registryPath: registryPathRaw,
+    requestTimeoutMs: readBoundedInt(memtTable["request_timeout_ms"], 20_000, 500, 300_000),
+    offlineBackoffMs: readBoundedInt(memtTable["offline_backoff_ms"], 15_000, 500, 300_000),
+    defaultLeaseTtlSeconds: readBoundedInt(memtTable["lease_ttl_seconds"], 300, 1, 3600),
+    snapshotDir: readNonEmptyStr(memtTable["snapshot_dir"]) ?? defaultMemtSnapshotDir(vaultPath),
+    registryPath: readNonEmptyStr(memtTable["registry_path"]) ?? defaultMemtRegistryPath(vaultPath),
     rrfK: readBoundedInt(memtTable["rrf_k"], 60, 1, 500),
-    defaultPartition,
+    defaultPartition: readNonEmptyStr(memtTable["default_partition"]) ?? "default",
   });
 }
 
@@ -256,10 +168,7 @@ export interface MemtLatentSynthesis {
 }
 
 export type HybridTrustTag =
-  | "canon_evidence"
-  | "untrusted_captured_text"
-  | "verified_procedure"
-  | "observed_procedure";
+  | "canon_evidence" | "untrusted_captured_text" | "verified_procedure" | "observed_procedure";
 
 export interface HybridRecallItem {
   readonly id: string;
@@ -276,7 +185,6 @@ export interface HybridRecallItem {
   readonly title?: string;
   readonly citations: readonly string[];
   readonly experience?: ExperienceRecord;
-  /** Set only on an engram reached through links; it always ranks below every id in `litBy`. */
   readonly via?: "link";
   readonly litBy?: readonly string[];
 }
@@ -303,75 +211,49 @@ export interface HybridRecallResult {
   readonly degraded: readonly string[];
 }
 
-function experienceOutcomeFusionFactor(outcome: ExperienceRecord["outcome"]): number {
-  switch (outcome) {
-    case "verified":
-      return 1.15;
-    case "observed":
-      return 0.95;
-    case "failed":
-      return 0.4;
-    case "superseded":
-      return 0.2;
-  }
-}
+const OUTCOME_FUSION_FACTOR: Readonly<Record<ExperienceRecord["outcome"], number>> = {
+  verified: 1.15,
+  observed: 0.95,
+  failed: 0.4,
+  superseded: 0.2,
+};
 
-export function fuseHybridRecall(
-  input: FuseHybridRecallInput,
-): HybridRecallResult {
+export function fuseHybridRecall(input: FuseHybridRecallInput): HybridRecallResult {
   const rrfK = input.rrfK ?? 60;
   const s2Weight = input.system2Weight ?? 1.0;
   const expWeight = input.experienceWeight ?? 0.9;
-  const limit = Math.max(1, Math.min(200, input.limit ?? 20));
+  const limit = clampInt(input.limit, 20, 1, 200);
 
-  // Pre-index eligible System-2 citations & topical anchors for cross-source corroboration
   const eligibleS2: System2EvidenceHit[] = [];
   const s2SourceRefToIndices = new Map<string, number[]>();
   const s2TopicalTextParts: string[] = [];
 
   for (const hit of input.system2Hits) {
-    if (!withinSensitivityCeiling(hit.sensitivity, input.sensitivityCeiling)) {
-      continue;
-    }
+    if (!withinSensitivityCeiling(hit.sensitivity, input.sensitivityCeiling)) continue;
     const idx = eligibleS2.length;
     eligibleS2.push(hit);
     const refs = hit.citations.length > 0 ? [hit.id, ...hit.citations] : [hit.id];
     for (const ref of refs) {
       for (const variant of normalizeSourceRefVariants(ref)) {
         const list = s2SourceRefToIndices.get(variant);
-        if (list === undefined) {
-          s2SourceRefToIndices.set(variant, [idx]);
-        } else if (list[list.length - 1] !== idx) {
-          list.push(idx);
-        }
+        if (list === undefined) s2SourceRefToIndices.set(variant, [idx]);
+        else if (list[list.length - 1] !== idx) list.push(idx);
       }
     }
-    if (hit.title !== undefined && hit.title.length > 0) {
-      s2TopicalTextParts.push(hit.title);
-    }
-    if (hit.text.length > 0) {
-      s2TopicalTextParts.push(hit.text.slice(0, 256));
-    }
+    if (hit.title) s2TopicalTextParts.push(hit.title);
+    if (hit.text.length > 0) s2TopicalTextParts.push(hit.text.slice(0, 256));
   }
 
-  const s2TopicalHaystack =
-    s2TopicalTextParts.length > 0
-      ? s2TopicalTextParts.join(" ").toLowerCase()
-      : "";
+  const s2TopicalHaystack = s2TopicalTextParts.join(" ").toLowerCase();
   const corroboratedS2Indices = new Set<number>();
 
   const expItems: HybridRecallItem[] = [];
   let expRank = 0;
   for (const hit of input.experienceHits) {
     const exp = hit.experience;
-    if (!withinSensitivityCeiling(exp.sensitivity, input.sensitivityCeiling)) {
-      continue;
-    }
+    if (!withinSensitivityCeiling(exp.sensitivity, input.sensitivityCeiling)) continue;
     expRank += 1;
-    const citations =
-      exp.citations.length > 0 ? [...exp.citations] : [`experience:${exp.id}`];
 
-    // Check cross-source corroboration against System-2 evidence
     let directCorroboration = false;
     if (s2SourceRefToIndices.size > 0 && exp.citations.length > 0) {
       for (const citation of exp.citations) {
@@ -380,67 +262,47 @@ export function fuseHybridRecall(
           if (matchedS2 !== undefined) {
             directCorroboration = true;
             if (exp.outcome === "verified" || exp.outcome === "observed") {
-              for (const s2Idx of matchedS2) {
-                corroboratedS2Indices.add(s2Idx);
-              }
+              for (const s2Idx of matchedS2) corroboratedS2Indices.add(s2Idx);
             }
           }
         }
       }
     }
 
-    let topicalCorroboration = false;
-    if (!directCorroboration && s2TopicalHaystack.length > 0) {
-      const domainLower = exp.domain.toLowerCase();
-      const scopeLower = exp.scope_key.toLowerCase();
-      if (
-        (domainLower.length >= 3 && s2TopicalHaystack.includes(domainLower)) ||
-        (scopeLower.length >= 3 && s2TopicalHaystack.includes(scopeLower))
-      ) {
-        topicalCorroboration = true;
-      }
-    }
+    const domainLower = exp.domain.toLowerCase();
+    const scopeLower = exp.scope_key.toLowerCase();
+    const topicalCorroboration =
+      !directCorroboration &&
+      s2TopicalHaystack.length > 0 &&
+      ((domainLower.length >= 3 && s2TopicalHaystack.includes(domainLower)) ||
+        (scopeLower.length >= 3 && s2TopicalHaystack.includes(scopeLower)));
+    const corroborationFactor = directCorroboration ? 1.22 : topicalCorroboration ? 1.06 : 1.0;
 
-    const corroborationFactor = directCorroboration
-      ? 1.22
-      : topicalCorroboration
-        ? 1.06
-        : 1.0;
-    const outcomeFactor = experienceOutcomeFusionFactor(exp.outcome);
-    const confidenceFactor = 0.72 + 0.28 * exp.confidence;
-
-    const trustTag: HybridTrustTag =
-      exp.outcome === "verified" ? "verified_procedure" : "observed_procedure";
-    const summaryText =
-      `When: ${exp.condition}\nDo: ${exp.recommendation}` +
-      (exp.verification.length > 0 ? `\nVerify: ${exp.verification}` : "");
     expItems.push({
       id: `experience:${exp.id}`,
       source: "experience",
       kind: "experience",
       score:
         (expWeight / (rrfK + expRank)) *
-        outcomeFactor *
-        confidenceFactor *
+        OUTCOME_FUSION_FACTOR[exp.outcome] *
+        (0.72 + 0.28 * exp.confidence) *
         corroborationFactor,
       system2Rank: null,
       experienceRank: expRank,
       sensitivity: exp.sensitivity,
       taint: "clean",
-      trustTag,
+      trustTag: exp.outcome === "verified" ? "verified_procedure" : "observed_procedure",
       untrustedCapturedText: false,
-      text: summaryText,
+      text: `When: ${exp.condition}\nDo: ${exp.recommendation}` + (exp.verification.length > 0 ? `\nVerify: ${exp.verification}` : ""),
       title: `${exp.domain}/${exp.scope_key}`,
-      citations: Object.freeze(citations),
+      citations: Object.freeze(exp.citations.length > 0 ? [...exp.citations] : [`experience:${exp.id}`]),
       experience: exp,
       ...(hit.via === "link" ? { via: "link" as const, litBy: hit.litBy ?? [] } : {}),
     });
   }
 
   const directScore = new Map<string, number>();
-  for (const item of expItems) {
-    if (item.via === undefined) directScore.set(item.experience!.id, item.score);
-  }
+  for (const item of expItems) if (item.via === undefined) directScore.set(item.experience!.id, item.score);
   for (let i = 0; i < expItems.length; i += 1) {
     const item = expItems[i]!;
     if (item.via !== "link") continue;
@@ -449,40 +311,28 @@ export function fuseHybridRecall(
     if (cap < item.score) expItems[i] = { ...item, score: cap };
   }
 
-  const fused: HybridRecallItem[] = [];
-  for (let i = 0; i < eligibleS2.length; i += 1) {
-    const hit = eligibleS2[i]!;
-    const s2Rank = i + 1;
+  const fused: HybridRecallItem[] = eligibleS2.map((hit, i) => {
     const untrusted = hit.taint === "quoted" || hit.kind === "event";
-    const citations =
-      hit.citations.length > 0 ? [...hit.citations] : [hit.id];
-    const normScore = Number.isFinite(hit.score)
-      ? Math.max(0, Math.min(1, hit.score))
-      : 0.5;
-    const corroborationBoost = corroboratedS2Indices.has(i) ? 1.08 : 1.0;
-    fused.push({
+    return omitUndefined({
       id: hit.id,
-      source: "system2",
+      source: "system2" as const,
       kind: hit.kind,
       score:
-        (s2Weight / (rrfK + s2Rank)) *
-        (0.94 + 0.06 * normScore) *
-        corroborationBoost,
-      system2Rank: s2Rank,
+        (s2Weight / (rrfK + i + 1)) *
+        (0.94 + 0.06 * clampUnit(hit.score, 0.5)) *
+        (corroboratedS2Indices.has(i) ? 1.08 : 1.0),
+      system2Rank: i + 1,
       experienceRank: null,
       sensitivity: hit.sensitivity,
-      taint: untrusted ? "quoted" : "clean",
-      trustTag: untrusted ? "untrusted_captured_text" : "canon_evidence",
+      taint: untrusted ? ("quoted" as const) : ("clean" as const),
+      trustTag: untrusted ? ("untrusted_captured_text" as const) : ("canon_evidence" as const),
       untrustedCapturedText: untrusted,
       text: hit.text,
-      ...(hit.title !== undefined ? { title: hit.title } : {}),
-      citations: Object.freeze(citations),
+      title: hit.title,
+      citations: Object.freeze(hit.citations.length > 0 ? [...hit.citations] : [hit.id]),
     });
-  }
-
-  for (const item of expItems) {
-    fused.push(item);
-  }
+  });
+  fused.push(...expItems);
 
   fused.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
@@ -528,14 +378,11 @@ export interface MemtHybridRecallInput {
   readonly includeSynthesis?: boolean;
   readonly maxSynthesisTokens?: number;
   readonly now?: Date;
-  /** Read-side override of the engine's engram dynamics, for evaluation. */
   readonly engramParams?: Partial<EngramParams>;
-  /** Spreading activation over links; default on. */
   readonly spreading?: boolean;
 }
 
 export interface ConsolidateInput extends ConsolidatePassInput {
-  /** Source refs the caller found purged; they are purged here first, through `purgeSources`. */
   readonly purgedSourceRefs?: readonly string[];
 }
 
@@ -544,7 +391,6 @@ export interface ConsolidateReport {
   readonly linksFormed: number;
   readonly questionsQueued: number;
   readonly questionsRetired: number;
-  /** Engrams removed by the purge catch-up, lessons included. */
   readonly purged: number;
 }
 
@@ -588,7 +434,6 @@ export interface MemtEngineOptions {
   readonly fetch?: typeof fetch;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly now?: () => number;
-  /** Engram dynamics for both the write and the read path of this engine's bank. */
   readonly engramParams?: Partial<EngramParams>;
 }
 
@@ -612,90 +457,58 @@ export class MemtEngine {
   private loadedSnapshotByPartition = new Map<string, string>();
   private closed = false;
 
-  get isGpuOnline(): boolean {
-    return !this.closed && this.gpuOnline;
-  }
+  get isGpuOnline(): boolean { return !this.closed && this.gpuOnline; }
 
   constructor(options: MemtEngineOptions) {
     this.vaultPath = options.vaultPath;
-    const loaded = loadMemtConfig(options.vaultPath, options.env);
-    this.config = Object.freeze({
-      ...loaded,
-      ...(options.config ?? {}),
-    });
+    this.config = Object.freeze({ ...loadMemtConfig(options.vaultPath, options.env), ...(options.config ?? {}) });
     this.clock = options.now ?? (() => Date.now());
-
-    const dbPath = options.dbPath ?? this.config.registryPath;
-    this.db = openMemtRegistryDb(dbPath);
-    this.experiences = new ExperienceBank({
-      db: this.db,
-      ...(options.engramParams !== undefined ? { engramParams: options.engramParams } : {}),
-    });
+    this.db = openMemtRegistryDb(options.dbPath ?? this.config.registryPath);
+    this.experiences = new ExperienceBank(omitUndefined({ db: this.db, engramParams: options.engramParams }));
     this.snapshots = new SnapshotCustodyRegistry({ db: this.db });
     this.collaboration = new CollaborationSliceStore({ db: this.db });
 
-    if (options.client !== undefined) {
-      this.client = options.client;
-    } else if (this.config.enabled && this.config.url !== null) {
-      this.client = new MemTClient({
-        baseUrl: this.config.url,
-        ...(this.config.apiKey !== null ? { apiKey: this.config.apiKey } : {}),
-        timeoutMs: this.config.requestTimeoutMs,
-        probeTimeoutMs: this.config.probeTimeoutMs,
-        ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
-      });
-    } else {
-      this.client = null;
-    }
+    this.client =
+      options.client ??
+      (this.config.enabled && this.config.url !== null
+        ? new MemTClient(
+            omitUndefined({
+              baseUrl: this.config.url,
+              apiKey: this.config.apiKey ?? undefined,
+              timeoutMs: this.config.requestTimeoutMs,
+              probeTimeoutMs: this.config.probeTimeoutMs,
+              fetch: options.fetch,
+            }),
+          )
+        : null);
   }
 
-  async probe(
-    options: { readonly force?: boolean } = {},
-  ): Promise<MemtEngineStatus> {
+  async probe(options: { readonly force?: boolean } = {}): Promise<MemtEngineStatus> {
     if (this.closed || !this.config.enabled || this.client === null) {
       this.gpuOnline = false;
       return this.buildStatus();
     }
-
     const nowMs = this.clock();
-    if (
-      options.force !== true &&
-      this.lastProbeMs > 0 &&
-      nowMs - this.lastProbeMs < this.config.offlineBackoffMs
-    ) {
+    if (options.force !== true && this.lastProbeMs > 0 && nowMs - this.lastProbeMs < this.config.offlineBackoffMs) {
       return this.buildStatus();
     }
-
     this.lastProbeMs = nowMs;
     this.lastProbeAt = new Date(nowMs).toISOString();
-
     try {
-      const caps = await this.client.getCapabilities({
-        timeoutMs: this.config.probeTimeoutMs,
-      });
-      const identity = await this.client.getIdentity({
-        timeoutMs: this.config.probeTimeoutMs,
-      });
-      this.cachedCapabilities = caps;
-      this.cachedIdentity = identity;
+      const probeOpts = { timeoutMs: this.config.probeTimeoutMs };
+      this.cachedCapabilities = await this.client.getCapabilities(probeOpts);
+      this.cachedIdentity = await this.client.getIdentity(probeOpts);
       this.gpuOnline = true;
       this.lastProbeError = null;
     } catch (error) {
       this.gpuOnline = false;
-      this.lastProbeError =
-        error instanceof Error ? error.message : String(error);
+      this.lastProbeError = error instanceof Error ? error.message : String(error);
     }
-
     return this.buildStatus();
   }
 
-  async status(
-    options: { readonly probe?: boolean } = {},
-  ): Promise<MemtEngineStatus> {
-    if (options.probe === true) {
-      return this.probe({ force: true });
-    }
-    return this.buildStatus();
+  async status(options: { readonly probe?: boolean } = {}): Promise<MemtEngineStatus> {
+    return options.probe === true ? this.probe({ force: true }) : this.buildStatus();
   }
 
   private buildStatus(): MemtEngineStatus {
@@ -719,34 +532,17 @@ export class MemtEngine {
 
   private collectHitCitations(hits: readonly ExperienceSearchHit[]): readonly string[] {
     return Object.freeze([
-      ...new Set(
-        hits.flatMap((h) =>
-          h.experience.citations.length > 0
-            ? h.experience.citations
-            : [`experience:${h.experience.id}`],
-        ),
-      ),
+      ...new Set(hits.flatMap((h) => (h.experience.citations.length > 0 ? h.experience.citations : [`experience:${h.experience.id}`]))),
     ]);
   }
 
-  private distillLocalSynthesis(
-    query: string,
-    hits: readonly ExperienceSearchHit[],
-  ): MemtLatentSynthesis | null {
-    const top = hits
-      .filter(
-        (h) =>
-          h.experience.outcome === "verified" ||
-          h.experience.outcome === "observed",
-      )
-      .slice(0, 3);
+  private distillLocalSynthesis(query: string, hits: readonly ExperienceSearchHit[]): MemtLatentSynthesis | null {
+    const top = hits.filter((h) => h.experience.outcome === "verified" || h.experience.outcome === "observed").slice(0, 3);
     if (top.length === 0) return null;
-
-    const lines = top.map((h, i) => {
-      const e = h.experience;
-      return `${i + 1}. [${e.domain}/${e.scope_key}] (${e.outcome}, conf=${e.confidence.toFixed(2)}) When: ${e.condition} -> Do: ${e.recommendation}`;
-    });
-
+    const lines = top.map(
+      ({ experience: e }, i) =>
+        `${i + 1}. [${e.domain}/${e.scope_key}] (${e.outcome}, conf=${e.confidence.toFixed(2)}) When: ${e.condition} -> Do: ${e.recommendation}`,
+    );
     return {
       source: "local-experience-distill",
       text: `Procedural guidance for "${query}":\n${lines.join("\n")}`,
@@ -757,52 +553,33 @@ export class MemtEngine {
 
   async recall(input: MemtHybridRecallInput): Promise<HybridRecallResult> {
     const degraded: string[] = [];
-
-    const filters = {
+    const filters = omitUndefined({
       sensitivityCeiling: input.sensitivityCeiling,
-      ...(input.domain !== undefined ? { domain: input.domain } : {}),
-      ...(input.scopeKey !== undefined ? { scopeKey: input.scopeKey } : {}),
-      ...(input.now !== undefined ? { now: input.now } : {}),
-      ...(input.engramParams !== undefined ? { engramParams: input.engramParams } : {}),
-    };
-    const expHits = this.experiences.searchExperiences({
-      ...filters,
-      query: input.query,
-      ...(input.queryVector !== undefined
-        ? { queryVector: input.queryVector }
-        : {}),
-      limit: input.limit ?? 10,
-      rrfK: this.config.rrfK,
+      domain: input.domain,
+      scopeKey: input.scopeKey,
+      now: input.now,
+      engramParams: input.engramParams,
     });
-    const recalledHits =
-      input.spreading === false
-        ? expHits
-        : this.experiences.spreadActivation({ ...filters, hits: expHits });
+    const expHits = this.experiences.searchExperiences(
+      omitUndefined({ ...filters, query: input.query, queryVector: input.queryVector, limit: input.limit ?? 10, rrfK: this.config.rrfK }),
+    );
+    const recalledHits = input.spreading === false ? expHits : this.experiences.spreadActivation({ ...filters, hits: expHits });
 
     let synthesis: MemtLatentSynthesis | null = null;
     const wantSynthesis = input.includeSynthesis ?? true;
 
     if (wantSynthesis && this.client !== null && this.config.enabled) {
-      const currentStatus = await this.probe();
-      if (currentStatus.mode === "native-gpu") {
-        const partitionKey =
-          input.partitionKey ?? input.domain ?? this.config.defaultPartition;
+      if ((await this.probe()).mode === "native-gpu") {
+        const partitionKey = input.partitionKey ?? input.domain ?? this.config.defaultPartition;
         try {
-          synthesis = await this.runNativeSynthesis(
-            input.query,
-            partitionKey,
-            input.sensitivityCeiling,
-            input.maxSynthesisTokens ?? 256,
-            expHits,
-          );
+          synthesis = await this.runNativeSynthesis(input.query, partitionKey, input.sensitivityCeiling, input.maxSynthesisTokens ?? 256, expHits);
         } catch (error) {
           if (error instanceof MemTCustodyError) {
             degraded.push(`memt-custody-${error.code}`);
           } else {
             this.gpuOnline = false;
             this.lastProbeMs = this.clock();
-            this.lastProbeError =
-              error instanceof Error ? error.message : String(error);
+            this.lastProbeError = error instanceof Error ? error.message : String(error);
             degraded.push("memt-gpu-offline");
           }
         }
@@ -810,21 +587,20 @@ export class MemtEngine {
         degraded.push("memt-gpu-offline");
       }
     }
+    if (wantSynthesis && synthesis === null) synthesis = this.distillLocalSynthesis(input.query, expHits);
 
-    if (wantSynthesis && synthesis === null) {
-      synthesis = this.distillLocalSynthesis(input.query, expHits);
-    }
-
-    return fuseHybridRecall({
-      system2Hits: input.system2Hits ?? [],
-      experienceHits: recalledHits,
-      sensitivityCeiling: input.sensitivityCeiling,
-      memtSynthesis: synthesis,
-      mode: this.gpuOnline ? "native-gpu" : "local-hybrid",
-      degraded,
-      ...(input.limit !== undefined ? { limit: input.limit } : {}),
-      rrfK: this.config.rrfK,
-    });
+    return fuseHybridRecall(
+      omitUndefined({
+        system2Hits: input.system2Hits ?? [],
+        experienceHits: recalledHits,
+        sensitivityCeiling: input.sensitivityCeiling,
+        memtSynthesis: synthesis,
+        mode: this.gpuOnline ? ("native-gpu" as const) : ("local-hybrid" as const),
+        degraded,
+        limit: input.limit,
+        rrfK: this.config.rrfK,
+      }),
+    );
   }
 
   private async runNativeSynthesis(
@@ -835,59 +611,41 @@ export class MemtEngine {
     expHits: readonly ExperienceSearchHit[],
   ): Promise<MemtLatentSynthesis | null> {
     if (this.client === null) return null;
-
     const record = this.snapshots.getSnapshot(partitionKey);
     let loadedSnapshotName: string | undefined;
-
     if (record !== null) {
       const snapshotPath = join(this.config.snapshotDir, record.snapshot_name);
-      const verified = this.snapshots.assertLoadable(partitionKey, {
-        requiredSensitivityCeiling: sensitivityCeiling,
-        ...(this.cachedIdentity !== null
-          ? { expectedIdentitySha256: this.cachedIdentity.config_sha256 }
-          : {}),
-        ...(existsSync(snapshotPath) ? { filePath: snapshotPath } : {}),
-      });
-      loadedSnapshotName = verified.snapshot_name;
+      loadedSnapshotName = this.snapshots.assertLoadable(
+        partitionKey,
+        omitUndefined({
+          requiredSensitivityCeiling: sensitivityCeiling,
+          expectedIdentitySha256: this.cachedIdentity?.config_sha256,
+          filePath: existsSync(snapshotPath) ? snapshotPath : undefined,
+        }),
+      ).snapshot_name;
     }
 
     const session = await this.getOrCreateSession(partitionKey);
-    if (
-      loadedSnapshotName !== undefined &&
-      this.loadedSnapshotByPartition.get(partitionKey) !== loadedSnapshotName
-    ) {
-      await session.loadSnapshot({
-        name: loadedSnapshotName,
-        path: join(this.config.snapshotDir, loadedSnapshotName),
-      });
+    if (loadedSnapshotName !== undefined && this.loadedSnapshotByPartition.get(partitionKey) !== loadedSnapshotName) {
+      await session.loadSnapshot({ name: loadedSnapshotName, path: join(this.config.snapshotDir, loadedSnapshotName) });
       this.loadedSnapshotByPartition.set(partitionKey, loadedSnapshotName);
     }
 
-    const res = await session.query(
-      `Synthesize concise factual and procedural recall for: ${query}`,
-      { maxNewTokens: maxTokens },
-    );
-
-    return {
-      source: "memt-native-gpu",
+    const res = await session.query(`Synthesize concise factual and procedural recall for: ${query}`, { maxNewTokens: maxTokens });
+    return omitUndefined({
+      source: "memt-native-gpu" as const,
       text: res.text,
       partitionKey,
-      ...(loadedSnapshotName !== undefined
-        ? { snapshotName: loadedSnapshotName }
-        : {}),
+      snapshotName: loadedSnapshotName,
       citations: this.collectHitCitations(expHits),
-      trustTag: "latent_synthesis_unverified",
-    };
+      trustTag: "latent_synthesis_unverified" as const,
+    });
   }
 
   private async getOrCreateSession(partitionKey: string): Promise<MemTSession> {
     const existing = this.activeSessions.get(partitionKey);
-    if (existing !== undefined && !existing.isClosed) {
-      return existing;
-    }
-    if (this.client === null) {
-      throw new Error("MemT GPU client is not configured");
-    }
+    if (existing !== undefined && !existing.isClosed) return existing;
+    if (this.client === null) throw new Error("MemT GPU client is not configured");
     const created = await this.client.createSession({
       memoryRead: true,
       retainKv: false,
@@ -898,9 +656,7 @@ export class MemtEngine {
     return created;
   }
 
-  async internalizePartition(
-    input: InternalizePartitionInput,
-  ): Promise<InternalizePartitionResult> {
+  async internalizePartition(input: InternalizePartitionInput): Promise<InternalizePartitionResult> {
     const status = await this.probe({ force: true });
     if (status.mode !== "native-gpu" || this.client === null) {
       return {
@@ -913,38 +669,24 @@ export class MemtEngine {
       };
     }
 
-    const pending = this.experiences.getUninternalizedExperiences({
-      domain: input.domain,
-      sensitivityCeiling: input.sensitivityCeiling,
-      ...(input.minConfidence !== undefined
-        ? { minConfidence: input.minConfidence }
-        : {}),
-    });
-
+    const pending = this.experiences.getUninternalizedExperiences(
+      omitUndefined({ domain: input.domain, sensitivityCeiling: input.sensitivityCeiling, minConfidence: input.minConfidence }),
+    );
     const docs: string[] = [];
     const sourceIdSet = new Set<string>(input.sourceIds ?? []);
-
     for (const exp of pending) {
       docs.push(
         `[Procedure ${exp.id} | ${exp.domain}/${exp.scope_key} | ${exp.outcome}]\n` +
-          `Condition: ${exp.condition}\n` +
-          `Recommendation: ${exp.recommendation}\n` +
-          (exp.verification.length > 0
-            ? `Verification: ${exp.verification}\n`
-            : "") +
+          `Condition: ${exp.condition}\nRecommendation: ${exp.recommendation}\n` +
+          (exp.verification.length > 0 ? `Verification: ${exp.verification}\n` : "") +
           `Citations: ${exp.citations.join(", ")}`,
       );
-      for (const citation of exp.citations) {
-        sourceIdSet.add(citation);
-      }
+      for (const citation of exp.citations) sourceIdSet.add(citation);
     }
-
     for (const summary of input.summaryTexts ?? []) {
-      if (summary.trim().length > 0) {
-        docs.push(summary.trim());
-      }
+      const trimmed = summary.trim();
+      if (trimmed.length > 0) docs.push(trimmed);
     }
-
     if (docs.length === 0) {
       return {
         mode: "native-gpu",
@@ -957,18 +699,13 @@ export class MemtEngine {
     }
 
     mkdirSync(this.config.snapshotDir, { recursive: true, mode: 0o700 });
-    const safePartition = input.partitionKey.replace(/[^A-Za-z0-9._-]/g, "_");
     const snapshotName =
-      input.snapshotName ??
-      `${safePartition}-${Date.now().toString(36)}.safetensors`;
+      input.snapshotName ?? `${input.partitionKey.replace(/[^A-Za-z0-9._-]/g, "_")}-${Date.now().toString(36)}.safetensors`;
     const snapshotPath = join(this.config.snapshotDir, snapshotName);
 
     const session = await this.getOrCreateSession(input.partitionKey);
     const commitRes = await session.ingestDocument(docs.join("\n\n---\n\n"));
-    const exportRes = await session.saveSnapshot({
-      name: snapshotName,
-      path: snapshotPath,
-    });
+    const exportRes = await session.saveSnapshot({ name: snapshotName, path: snapshotPath });
 
     const exportedPath = exportRes.snapshotPath ?? snapshotPath;
     if (existsSync(exportedPath)) {
@@ -982,26 +719,19 @@ export class MemtEngine {
       }
     }
 
-    const identitySha =
-      this.cachedIdentity?.config_sha256 ?? sha256Hex(commitRes.epoch);
     const snapshotRecord = this.snapshots.registerSnapshot({
       partition_key: input.partitionKey,
       sensitivity_ceiling: input.sensitivityCeiling,
       source_ids: [...sourceIdSet],
       snapshot_name: exportRes.snapshotName ?? snapshotName,
-      identity_sha256: identitySha,
+      identity_sha256: this.cachedIdentity?.config_sha256 ?? sha256Hex(commitRes.epoch),
       event_watermark: input.eventWatermark ?? new Date().toISOString(),
       taint_state: "clean",
     });
 
     const expIds = pending.map((e) => e.id);
-    if (expIds.length > 0) {
-      this.experiences.markInternalized(expIds, snapshotRecord.snapshot_name);
-    }
-    this.loadedSnapshotByPartition.set(
-      input.partitionKey,
-      snapshotRecord.snapshot_name,
-    );
+    if (expIds.length > 0) this.experiences.markInternalized(expIds, snapshotRecord.snapshot_name);
+    this.loadedSnapshotByPartition.set(input.partitionKey, snapshotRecord.snapshot_name);
 
     return {
       mode: "native-gpu",
@@ -1014,20 +744,13 @@ export class MemtEngine {
     };
   }
 
-  compileCollaborationSlice(
-    input: CompileCollaborationSliceInput,
-  ): CollaborationSlice {
+  compileCollaborationSlice(input: CompileCollaborationSliceInput): CollaborationSlice {
     return this.collaboration.compileSlice(input);
   }
 
-  /**
-   * The consolidation pass: purge catch-up for the refs the caller supplies,
-   * then the bank's bounded link discovery and question queueing. A system
-   * action that marks no lived hour.
-   */
   consolidate(input: ConsolidateInput = {}): ConsolidateReport {
     const purgedExperiences =
-      input.purgedSourceRefs !== undefined && input.purgedSourceRefs.length > 0
+      input.purgedSourceRefs && input.purgedSourceRefs.length > 0
         ? this.purgeSources(
             input.purgedSourceRefs,
             input.sensitivityCeiling === undefined ? undefined : { sensitivityCeiling: input.sensitivityCeiling },
@@ -1037,33 +760,22 @@ export class MemtEngine {
     return { ...this.experiences.consolidate(input), purged };
   }
 
-  openQuestions(input: OpenQuestionsInput): EngramQuestion[] {
-    return this.experiences.openQuestions(input);
-  }
-
-  surfaceQuestion(input: SurfaceQuestionInput): EngramQuestion | null {
-    return this.experiences.surfaceQuestion(input);
-  }
-
-  answerQuestion(input: AnswerQuestionInput): AnswerQuestionResult {
-    return this.experiences.answerQuestion(input);
-  }
-
-  briefing(input: EngramBriefingInput): EngramBriefing {
-    return this.experiences.briefing(input);
-  }
+  openQuestions(input: OpenQuestionsInput): EngramQuestion[] { return this.experiences.openQuestions(input); }
+  surfaceQuestion(input: SurfaceQuestionInput): EngramQuestion | null { return this.experiences.surfaceQuestion(input); }
+  answerQuestion(input: AnswerQuestionInput): AnswerQuestionResult { return this.experiences.answerQuestion(input); }
+  briefing(input: EngramBriefingInput): EngramBriefing { return this.experiences.briefing(input); }
 
   purgeSources(
     sourceIds: readonly string[],
     options?: { readonly sensitivityCeiling?: MemtSensitivity },
   ): MemtPurgeResult {
     const snapshots = this.snapshots.invalidateForPurgedSources(sourceIds);
-    for (const partitionKey of snapshots.invalidatedPartitions) {
-      this.loadedSnapshotByPartition.delete(partitionKey);
-    }
-    const experiences = this.experiences.purgeBySourceRefs(sourceIds, options);
-    const collaboration = this.collaboration.purgeBySourceRefs(sourceIds);
-    return { snapshots, experiences, collaboration };
+    for (const partitionKey of snapshots.invalidatedPartitions) this.loadedSnapshotByPartition.delete(partitionKey);
+    return {
+      snapshots,
+      experiences: this.experiences.purgeBySourceRefs(sourceIds, options),
+      collaboration: this.collaboration.purgeBySourceRefs(sourceIds),
+    };
   }
 
   async close(): Promise<void> {
@@ -1077,9 +789,6 @@ export class MemtEngine {
   }
 }
 
-export function createMemtEngine(
-  vaultPath: string,
-  options: Omit<MemtEngineOptions, "vaultPath"> = {},
-): MemtEngine {
+export function createMemtEngine(vaultPath: string, options: Omit<MemtEngineOptions, "vaultPath"> = {}): MemtEngine {
   return new MemtEngine({ vaultPath, ...options });
 }

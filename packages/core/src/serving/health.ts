@@ -14,7 +14,7 @@ import { tableExists } from "../ledger/schema";
 import { inspectSourceGrant, type SourceGrant } from "../ledger/source-grants";
 import { assessLivePageEvidence, assessWalkEvidence, hasAnyCanonRecoveryPending } from "../vault/provenance";
 import { claimReader } from "./claims";
-import { asSensitivity, asTaint, eligible, loadCanon, pageDecision, pageScope, registerServingCacheTrimmer } from "./canon";
+import { asSensitivity, asTaint, createPageReadAccess, eligible, loadCanon, pageDecision, pageScope, registerServingCacheTrimmer, type CanonReadAccess } from "./canon";
 import { auditArguments, gate, principalName } from "./gate";
 import type { Served } from "./gate";
 import { buildHealthV2, type HealthV2Data, type HealthV2Rail } from "./health-v2";
@@ -223,27 +223,35 @@ export function serveHealth<C extends ResponseContract = typeof ENVELOPE_SCHEMA>
           sourceGrants.set(sourceKey, loaded);
           return loaded;
         };
-        const skipRecovery = !hasAnyCanonRecoveryPending(ctx.db);
-        let readAccess: {
-          evidence: (page: (typeof index.pages)[number], context: ServeContext, historical?: boolean) => ReturnType<typeof assessLivePageEvidence>;
-          grantOf: typeof grantOf;
-        };
+        let readAccess: CanonReadAccess;
         if (ctx.principal.kind === "owner" && ctx.selection === undefined) {
+          const baseReadAccess = createPageReadAccess(index, grant, grantOf);
+          const purpose = ctx.sourcePurpose ?? "recall";
           const eligibleLivePages = index.pages.filter((page) => !index.deniedPaths.has(page.relPath) && eligible(page));
           const walkEvidence = eligibleLivePages.length > 0
-            ? assessWalkEvidence(ctx.db, eligibleLivePages, ctx.sourcePurpose ?? "recall")
+            ? assessWalkEvidence(ctx.db, eligibleLivePages, purpose)
             : null;
           readAccess = {
+            ...baseReadAccess,
+            skipDecisionCache: true,
             evidence: (page, context, historical = false) => {
               if (!historical && walkEvidence !== null) {
                 const entry = walkEvidence.get(page.relPath);
                 if (entry !== undefined) return entry.evidence;
               }
-              return assessLivePageEvidence(ctx.db, page, undefined, context, historical, undefined, skipRecovery);
+              return baseReadAccess.evidence(page, context, historical);
             },
-            grantOf,
+            ...(walkEvidence === null
+              ? {}
+              : {
+                  preverifiedSourcesAllowed: (page, requestedPurpose, historical) => {
+                    if (historical || requestedPurpose !== purpose) return undefined;
+                    return walkEvidence.get(page.relPath)?.derivable;
+                  },
+                }),
           };
         } else {
+          const skipRecovery = !hasAnyCanonRecoveryPending(ctx.db);
           // Build one shared authority resolver + source grant / live event caches
           // instead of CanonAccessPhase (which self-invalidates inside transactions).
           const eligiblePaths = index.pages
