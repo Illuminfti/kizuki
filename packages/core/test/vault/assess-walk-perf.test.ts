@@ -2,8 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { initAgents, OWNER } from "../../src/agents";
+import { auditRowChanges, withCommittedAuditChanges } from "../../src/agents/audit";
 import { serveEntities } from "../../src/serving/entities";
 import { serveHealth } from "../../src/serving/health";
+import { serveWorldView } from "../../src/serving/world-view";
 import { collectRetrievalDomain } from "../../src/serving/retrieval-domain";
 import { applyCanonWrite } from "../../src/canon/apply";
 import { CanonAuthorityResolver } from "../../src/canon/authority";
@@ -1066,5 +1068,44 @@ describe("assessWalkEvidence bulk parity and fast-path invalidation", () => {
     expect(after.get(rText.page_path)?.evidence).toEqual({ admitted: false, reason: "sources_unavailable" });
     expect(after.get(rMeta.page_path)?.evidence).toEqual({ admitted: false, reason: "sources_unavailable" });
     expect(after.get(rClean.page_path)?.evidence.admitted).toBe(true);
+  });
+
+  test("owner world_view read credits transactional audit writes without invalidating snapshot caches or masking rollbacks", async () => {
+    const f = createFixture();
+    await worldFixture(f.db, { floor: "private" });
+    const ctx = { db: f.db, vaultPath: f.vault, principal: OWNER };
+    const netChanges = () =>
+      (f.db.query<{ tc: number }, []>("SELECT total_changes() AS tc").get()!.tc) - auditRowChanges(f.db);
+
+    const auditBefore = auditRowChanges(f.db);
+    // Warm up namespace and wire refs on the first discovery call.
+    const res1 = serveWorldView(ctx, {
+      operation: "find_concepts",
+      label: "",
+      valid: { kind: "all" },
+      knownAt: { kind: "current" },
+    });
+    expect(res1.data && "result" in res1.data && (res1.data.result.status === "current" || res1.data.result.status === "incomplete")).toBe(true);
+    expect(auditRowChanges(f.db)).toBeGreaterThan(auditBefore);
+
+    // A pure read-only world_view operation (describe) credits its transactional audit row so netChanges stays flat.
+    const netBeforeDescribe = netChanges();
+    const auditBeforeDescribe = auditRowChanges(f.db);
+    const desc = serveWorldView(ctx, { operation: "describe" });
+    expect(desc.data && "result" in desc.data && desc.data.result.status === "current").toBe(true);
+    expect(auditRowChanges(f.db)).toBe(auditBeforeDescribe + 1);
+    expect(netChanges()).toBe(netBeforeDescribe);
+
+    // Rolled-back transactions never credit auditRowChanges.
+    const auditBeforeRollback = auditRowChanges(f.db);
+    expect(() =>
+      withCommittedAuditChanges(f.db, () =>
+        f.db.transaction(() => {
+          f.db.query("INSERT INTO agent_audit (audit_id, agent_id, tool, query_shape, served, denied, served_count, denied_count, grant_epoch, at) VALUES (?, 'owner', 'search', '{}', '[]', '[]', 0, 0, NULL, '2026-10-01T00:00:00.000Z')").run(ulid());
+          throw new Error("force rollback");
+        }).immediate(),
+      ),
+    ).toThrow("force rollback");
+    expect(auditRowChanges(f.db)).toBe(auditBeforeRollback);
   });
 });

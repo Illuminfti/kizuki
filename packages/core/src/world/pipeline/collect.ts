@@ -310,7 +310,7 @@ export function scanMatches(
     { handle_id: string },
     (string | number)[]
   >(`SELECT b.handle_id ${joins} WHERE b.handle_id>? AND ${classification}
-    GROUP BY b.handle_id ORDER BY b.handle_id LIMIT ${DISCOVERY_SCAN}`);
+    GROUP BY b.handle_id ORDER BY b.handle_id LIMIT ?`);
 
   let candidatesStmt: ReturnType<typeof ctx.db.query<{ claim_id: string }, (string | number)[]>> | null = null;
   const getCandidatesStmt = () => {
@@ -336,9 +336,12 @@ export function scanMatches(
                    PARTITION BY b.handle_id
                    ORDER BY CASE c.predicate WHEN 'world.kind' THEN 0 ELSE 1 END, c.claim_id
                  ) AS rn
-          ${joins}
-          WHERE b.handle_id IN (SELECT value FROM json_each(?))
-            AND c.discriminator='assertion' AND c.predicate IN ('world.kind',?)
+          FROM json_each(?) j
+          CROSS JOIN semantic_bindings b ON b.handle_id = j.value
+          CROSS JOIN claim_v2_semantics c
+            ON c.subject_kind=b.raw_kind AND c.subject_id=b.raw_id AND coalesce(json_extract(c.payload,'$.subject.namespace'),'')=b.raw_namespace
+          CROSS JOIN claims base ON base.claim_id=c.claim_id
+          WHERE c.discriminator='assertion' AND c.predicate IN ('world.kind',?)
             AND c.polarity='positive' AND json_extract(c.payload,'$.perspective.mode')='asserted'
             AND ${claimVisibleSql(frame, "base")} AND ${claim.sql} AND ${time.sql}
             AND ${admitted.sql}
@@ -410,14 +413,23 @@ export function scanMatches(
   const getGroupedStmt = () => {
     if (groupedStmt === null) {
       groupedStmt = ctx.db.query<{ handle_id: string }, (string | number)[]>(
-        `SELECT b.handle_id ${joins} WHERE b.handle_id IN (SELECT value FROM json_each(?)) AND ${classification}
+        `SELECT b.handle_id FROM json_each(?) j
+          CROSS JOIN semantic_bindings b ON b.handle_id = j.value
+          CROSS JOIN claim_v2_semantics c
+            ON c.subject_kind=b.raw_kind AND c.subject_id=b.raw_id AND coalesce(json_extract(c.payload,'$.subject.namespace'),'')=b.raw_namespace
+          CROSS JOIN claims base ON base.claim_id=c.claim_id
+          WHERE ${classification}
           GROUP BY b.handle_id ORDER BY b.handle_id LIMIT 257`,
       );
     }
     return groupedStmt;
   };
+  const tightPageScan = wanted.length === 0 && (groupers.length === 0 || skipIdentityGrouping);
   scanning: for (;;) {
-    const rows = scan.all(position, ...policyBindings);
+    const scanLimit = tightPageScan
+      ? Math.min(DISCOVERY_SCAN, Math.max(1, MAX_WORLD_MATCHES + 1 - found.length))
+      : DISCOVERY_SCAN;
+    const rows = scan.all(position, ...policyBindings, scanLimit);
     for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
       const row = rows[rowIndex]!;
       if (scanned === scanBudget) {
@@ -512,7 +524,7 @@ export function scanMatches(
       last = row.handle_id;
       traversal ||= overflow;
     }
-    if (rows.length < DISCOVERY_SCAN) break;
+    if (rows.length < scanLimit) break;
   }
   return {
     found,

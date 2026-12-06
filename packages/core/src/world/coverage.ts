@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { OWNER } from "../agents";
+import { auditRowChanges } from "../agents/audit";
 import type { ViewGap } from "../contracts/concept-card";
 import type { WorldKindPopulation } from "../contracts/world-kinds";
 import { activeWorldRegistry } from "../contracts/world-vocabulary";
@@ -113,6 +114,29 @@ function extractBacklog(
  * visible source's import or run state is shown whole, while events outside the
  * grant never count toward visibility or backlog.
  */
+interface OwnerCoverageCache {
+  readonly version: number;
+  readonly schemaVersion: number;
+  readonly netChanges: number;
+  readonly sources: readonly string[];
+  readonly gaps: readonly SourceCoverageGap[];
+}
+const ownerCoverageCaches = new WeakMap<Database, OwnerCoverageCache>();
+const cleanCoverageTxBaseline = new WeakMap<Database, number>();
+
+/** Marks a top-level read transaction's pre-write net change count so owner coverage can cache safely. */
+export function runWithCleanCoverageSnapshot<T>(db: Database, run: () => T): T {
+  if (db.inTransaction || cleanCoverageTxBaseline.has(db)) return run();
+  const raw = db.query<{ tc: number }, []>("SELECT total_changes() AS tc").get();
+  if (raw === null) return run();
+  cleanCoverageTxBaseline.set(db, raw.tc - auditRowChanges(db));
+  try {
+    return run();
+  } finally {
+    cleanCoverageTxBaseline.delete(db);
+  }
+}
+
 export function sourceCoverage(ctx: ServeContext, dependencies?: WorldDependencies): SourceCoverageGap[] {
   const { db } = ctx;
   if (
@@ -120,12 +144,47 @@ export function sourceCoverage(ctx: ServeContext, dependencies?: WorldDependenci
     !tableExists(db, "source_event_bindings")
   )
     return [];
+  const ownerEligible = ctx.principal.kind === "owner" && ctx.selection === undefined;
+  let ownerSnap: { version: number; schemaVersion: number; netChanges: number; cacheable: boolean } | null = null;
+  if (ownerEligible) {
+    const raw = db
+      .query<{ changes: number; version: number; schemaVersion: number }, []>(
+        "SELECT total_changes() AS changes, (SELECT data_version FROM pragma_data_version) AS version, (SELECT schema_version FROM pragma_schema_version) AS schemaVersion",
+      )
+      .get();
+    if (raw !== null) {
+      const netChanges = raw.changes - auditRowChanges(db);
+      const cached = ownerCoverageCaches.get(db);
+      if (
+        cached !== undefined &&
+        cached.version === raw.version &&
+        cached.schemaVersion === raw.schemaVersion &&
+        cached.netChanges === netChanges
+      ) {
+        if (dependencies !== undefined) {
+          dependencies.coverage = { sources: [...cached.sources], gaps: [...cached.gaps] };
+        }
+        return [...cached.gaps];
+      }
+      const cacheable = !db.inTransaction || cleanCoverageTxBaseline.get(db) === netChanges;
+      ownerSnap = { version: raw.version, schemaVersion: raw.schemaVersion, netChanges, cacheable };
+    }
+  }
   const eventFilter = authorizedEventSql(ctx);
   const visible = visibleSources(ctx, eventFilter);
   const gaps: SourceCoverageGap[] = [];
   if (visible.length > 0) {
     if (sourceIncomplete(db, visible)) gaps.push("coverage");
     if (extractBacklog(ctx, visible, eventFilter)) gaps.push("pending_consolidation");
+  }
+  if (ownerSnap !== null && ownerSnap.cacheable) {
+    ownerCoverageCaches.set(db, {
+      version: ownerSnap.version,
+      schemaVersion: ownerSnap.schemaVersion,
+      netChanges: ownerSnap.netChanges,
+      sources: [...visible],
+      gaps: [...gaps],
+    });
   }
   if (dependencies !== undefined) dependencies.coverage = { sources: visible, gaps };
   return gaps;

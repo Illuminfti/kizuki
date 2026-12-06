@@ -1,6 +1,7 @@
 import { groundingDigest, validateWorldAdmissionProofs, witnessEventIds, type GroundingReadCache } from "../../claims/world-grounding";
 import { mintOccurrenceId } from "../../claims/occurrences";
 import { authorize, OWNER } from "../../agents";
+import { auditRowChanges } from "../../agents/audit";
 import type { Database } from "bun:sqlite";
 import { compareRfc3339 } from "../../agents/time";
 import { semanticKey, supportKey } from "../../claims/claim-v2-keys";
@@ -70,6 +71,7 @@ type OwnerCacheEntry = { readonly item: Eligible | null; readonly bytes: number 
 type OwnerSnapshotCache = {
   version: number;
   changes: number;
+  schemaVersion: number;
   deriveMatchesRecall: boolean;
   entries: Map<string, OwnerCacheEntry>;
   reuse: ReadReuse;
@@ -281,9 +283,9 @@ export function prefetchWorldClaims(
     const rows = ctx.db
       .query<ClaimMetaRow & { claim_id: string }, [string]>(
         `SELECT c.claim_id, c.status, c.kind, c.asserted_at, c.is_world_typed, s.payload AS semantic_payload
-           FROM claims c
-           LEFT JOIN claim_v2_semantics s ON s.claim_id = c.claim_id
-          WHERE c.claim_id IN (SELECT value FROM json_each(?))`,
+           FROM json_each(?) j
+           CROSS JOIN claims c ON c.claim_id = j.value
+           LEFT JOIN claim_v2_semantics s ON s.claim_id = c.claim_id`,
       )
       .all(JSON.stringify(missingClaims));
     for (const row of rows) {
@@ -303,9 +305,9 @@ export function prefetchWorldClaims(
              SELECT s.claim_id, s.support_origin, s.support_key, s.source_key, s.grant_revision,
                     s.anchors, s.admission, s.admitted_at,
                     ROW_NUMBER() OVER (PARTITION BY s.claim_id ORDER BY s.support_key) AS rn
-               FROM claim_v2_support s
-              WHERE s.claim_id IN (SELECT value FROM json_each(?))
-                AND ${permitted.sql}
+               FROM json_each(?) j
+               CROSS JOIN claim_v2_support s ON s.claim_id = j.value
+              WHERE ${permitted.sql}
            )
           WHERE rn <= ${MAX_SUPPORTS + 1}`,
       )
@@ -329,10 +331,10 @@ export function prefetchWorldClaims(
   const eventIdsToLoad = new Set<string>();
   const supportEventRows = ctx.db
     .query<{ support_key: string; event_id: string; event_content_hash: string }, [string]>(
-      `SELECT support_key, event_id, event_content_hash
-         FROM claim_v2_support_events
-        WHERE support_key IN (SELECT value FROM json_each(?))
-        ORDER BY support_key, event_id`,
+      `SELECT se.support_key, se.event_id, se.event_content_hash
+         FROM json_each(?) j
+         CROSS JOIN claim_v2_support_events se ON se.support_key = j.value
+        ORDER BY se.support_key, se.event_id`,
     )
     .all(supportKeysJson);
   for (const row of supportEventRows) {
@@ -346,9 +348,9 @@ export function prefetchWorldClaims(
   const allocRows = ctx.db
     .query<{ support_key: string; raw_kind: string; raw_namespace: string; raw_id: string }, [string]>(
       `SELECT a.support_key, b.raw_kind, b.raw_namespace, b.raw_id
-         FROM semantic_allocations a
-         JOIN semantic_bindings b USING(handle_id)
-        WHERE a.support_key IN (SELECT value FROM json_each(?))`,
+         FROM json_each(?) j
+         CROSS JOIN semantic_allocations a ON a.support_key = j.value
+         JOIN semantic_bindings b USING(handle_id)`,
     )
     .all(supportKeysJson);
   for (const row of allocRows) {
@@ -370,9 +372,9 @@ export function prefetchWorldClaims(
                      AND n.event_content_hash = e.content_hash
                      AND e.origin_binding_kind = 'native' AND e.connector_id = 'kizuki.owner'
                 ) AS native_valid
-           FROM events e
-           LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
-          WHERE e.event_id IN (SELECT value FROM json_each(?))`,
+           FROM json_each(?) j
+           CROSS JOIN events e ON e.event_id = j.value
+           LEFT JOIN source_event_bindings b ON b.event_id = e.event_id`,
       )
       .all(JSON.stringify(missingEvents));
     for (const row of eventRows) {
@@ -573,15 +575,22 @@ export function eligibleWorldClaim(
     ctx.selection === undefined
   ) {
     const snap = ctx.db
-      .query<{ changes: number; version: number }, []>(
-        "SELECT total_changes() AS changes, (SELECT data_version FROM pragma_data_version) AS version",
+      .query<{ changes: number; version: number; schemaVersion: number }, []>(
+        "SELECT total_changes() AS changes, (SELECT data_version FROM pragma_data_version) AS version, (SELECT schema_version FROM pragma_schema_version) AS schemaVersion",
       )
       .get()!;
+    const netChanges = snap.changes - auditRowChanges(ctx.db);
     let ownerCache = ownerEligibleCaches.get(ctx.db);
-    if (ownerCache === undefined || ownerCache.version !== snap.version || ownerCache.changes !== snap.changes) {
+    if (
+      ownerCache === undefined ||
+      ownerCache.version !== snap.version ||
+      ownerCache.changes !== netChanges ||
+      ownerCache.schemaVersion !== snap.schemaVersion
+    ) {
       ownerCache = {
         version: snap.version,
-        changes: snap.changes,
+        changes: netChanges,
+        schemaVersion: snap.schemaVersion,
         deriveMatchesRecall: activeGrantsMatchDeriveRecall(ctx.db),
         entries: new Map(),
         reuse: createReadReuse(ctx.db),

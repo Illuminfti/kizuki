@@ -361,6 +361,7 @@ const grantEpochOf = (principal: Principal): number | null => (principal.kind ==
 const stampIso = (at: string, field = "at"): string => new Date(rfc3339Millis(at, field)).toISOString();
 
 const auditChangesByDb = new WeakMap<Database, number>();
+const pendingTxAuditChanges = new WeakMap<Database, number>();
 
 interface AuditStatements {
   insert: ReturnType<Database["query"]>;
@@ -431,6 +432,33 @@ const sqliteTotalChanges = (db: Database): number =>
 
 function addAuditRowChanges(db: Database, delta: number): void {
   if (delta > 0) auditChangesByDb.set(db, (auditChangesByDb.get(db) ?? 0) + delta);
+}
+
+/**
+ * Credits `agent_audit` row changes executed inside a top-level read-only
+ * commit transaction strictly after the transaction commits. Rollbacks never
+ * credit, and any non-audit writes inside the same transaction still advance
+ * `total_changes() - auditRowChanges(db)`.
+ */
+export function withCommittedAuditChanges<T>(db: Database, run: () => T): T {
+  if (isInTransaction(db) || pendingTxAuditChanges.has(db)) return run();
+  pendingTxAuditChanges.set(db, 0);
+  try {
+    const result = run();
+    const delta = pendingTxAuditChanges.get(db) ?? 0;
+    pendingTxAuditChanges.delete(db);
+    if (delta > 0) addAuditRowChanges(db, delta);
+    return result;
+  } catch (error) {
+    pendingTxAuditChanges.delete(db);
+    throw error;
+  }
+}
+
+function recordTxAuditDelta(db: Database, delta: number): void {
+  if (delta <= 0) return;
+  const pending = pendingTxAuditChanges.get(db);
+  if (pending !== undefined) pendingTxAuditChanges.set(db, pending + delta);
 }
 
 /** Cumulative SQLite `total_changes()` delta attributable to committed `agent_audit` writes on this handle. */
@@ -540,6 +568,7 @@ export function recordImmediateAudit(
   const payload = serializeAuditPayload(args, served, denied);
   const auditId = ulid();
   const trackChanges = !isInTransaction(db);
+  const trackPending = !trackChanges && pendingTxAuditChanges.has(db);
   const stmts = auditStatements(db);
   const committed = runImmediate(
     db,
@@ -550,21 +579,22 @@ export function recordImmediateAudit(
           payload.servedCount, payload.deniedCount, grantEpoch, stamped,
         );
         options?.beforeCommit?.();
-        return { auditId, delta: trackChanges ? 1 : 0 };
+        return { auditId, delta: trackChanges || trackPending ? 1 : 0 };
       }
-      const before = trackChanges ? sqliteTotalChanges(db) : 0;
+      const before = trackChanges || trackPending ? sqliteTotalChanges(db) : 0;
       stmts.insertPlaceholder.run(auditId, agentId, tool, grantEpoch, stamped);
       stmts.update.run(payload.shaped, payload.servedJson, payload.deniedJson, payload.servedCount, payload.deniedCount, auditId);
       if ((stmts.changes.get() as { n: number } | null)?.n !== 1) {
         throw new Error("serving audit update was not recorded");
       }
-      const delta = trackChanges ? sqliteTotalChanges(db) - before : 0;
+      const delta = trackChanges || trackPending ? sqliteTotalChanges(db) - before : 0;
       options?.beforeCommit?.();
       return { auditId, delta };
     },
     options?.attempts,
   );
   if (trackChanges) addAuditRowChanges(db, committed.delta);
+  else if (trackPending) recordTxAuditDelta(db, committed.delta);
   return committed.auditId;
 }
 
@@ -609,10 +639,12 @@ export function updateAudit(
 ): void {
   const payload = serializeAuditPayload(args, served, denied);
   const trackChanges = !isInTransaction(db);
+  const trackPending = !trackChanges && pendingTxAuditChanges.has(db);
   const stmts = auditStatements(db);
-  const before = trackChanges ? sqliteTotalChanges(db) : 0;
+  const before = trackChanges || trackPending ? sqliteTotalChanges(db) : 0;
   stmts.update.run(payload.shaped, payload.servedJson, payload.deniedJson, payload.servedCount, payload.deniedCount, auditId);
   if (trackChanges) addAuditRowChanges(db, sqliteTotalChanges(db) - before);
+  else if (trackPending) recordTxAuditDelta(db, sqliteTotalChanges(db) - before);
 }
 
 function parseTool(value: string): AuditRow["tool"] {

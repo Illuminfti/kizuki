@@ -48,6 +48,7 @@ import {
 import { openView, settleView } from "../world/views/session";
 import type { ViewSession } from "../world/views/session";
 import { worldDependencies, worldDependenciesCurrent, type WorldDependencies } from "../world/dependencies";
+import { runWithCleanCoverageSnapshot } from "../world/coverage";
 import { wireDigest } from "../world/views/store";
 import { lookupResume, type ShareData } from "../world/views/resume";
 import { isPlainObject } from "../util/validate";
@@ -392,13 +393,17 @@ export function serveWorldView(
     dependencies = worldDependencies();
     if (cutoff !== undefined) dependencies.cutoff = cutoff;
     try {
-      return ctx.db.transaction(() => {
-        const response = read({ ...live, worldReadBudget: budget }, args, registry, dependencies);
-        const principal = resolvePrincipal(ctx.db, live.principal);
-        if (principal === null) throw new ServeError("unknown_agent", "unknown agent");
-        readPrincipal = principal;
-        return { canon: [], quoted: [...response.quoted], withheld: [], data: response.data };
-      }).immediate();
+      const runProject = () =>
+        ctx.db.transaction(() => {
+          const response = read({ ...live, worldReadBudget: budget }, args, registry, dependencies);
+          const principal = resolvePrincipal(ctx.db, live.principal);
+          if (principal === null) throw new ServeError("unknown_agent", "unknown agent");
+          readPrincipal = principal;
+          return { canon: [], quoted: [...response.quoted], withheld: [], data: response.data };
+        }).immediate();
+      return live.principal.kind === "owner" && live.selection === undefined
+        ? runWithCleanCoverageSnapshot(ctx.db, runProject)
+        : runProject();
     } catch (error) {
       if (error instanceof WorldViewError)
         throw new ServeError("invalid_arguments", "invalid arguments: world_view");

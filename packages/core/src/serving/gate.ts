@@ -3,7 +3,7 @@ import { isLedgerBusy } from "../ledger/busy";
 import { purgeReadEpoch } from "../derived-holds";
 import { canonReadGeneration } from "../canon/write-intent";
 import { sourcePolicyEpoch } from "../ledger/source-grants";
-import { auditRowChanges } from "../agents/audit";
+import { auditRowChanges, withCommittedAuditChanges } from "../agents/audit";
 import {
   resolvePrincipal,
   denyClassesOf,
@@ -573,8 +573,8 @@ function readGateEpochs(
 
 /**
  * The single enforcement point below the prompt layer. The rolling count
- * and the row are one reservation — a revoked client's stale limit still
- * bounds it — then the row is marked unknown_agent or tool_not_granted
+ * and the row are one reservation (a revoked client's stale limit still
+ * bounds it), then the row is marked unknown_agent or tool_not_granted
  * when those apply. Every path out of here leaves that one row behind.
  */
 function enter(
@@ -793,15 +793,19 @@ function gated<T, C extends ResponseContract, V = T | null, Q extends readonly u
     if (recheck !== undefined) {
       try {
         const served = run({ ctx: live, at });
-        return live.db.transaction(() => {
-          const current = liveContext(live);
-          if (current === null) throw new ServeError("unknown_agent", "unknown agent");
-          if (!toolAllowed(current.principal.grant, tool)) throw new ServeError("tool_not_granted", "tool not granted");
-          const fresh = { ...current, redactor: createRedactor(current.principal, current.servingSecrets) };
-          const final = recheck({ ctx: fresh, at }, served);
-          validatePublication(fresh, tool, final);
-          return envelopeOf<T, C, V, Q>(fresh, tool, args, at, audit_id, final, contract);
-        }).immediate();
+        const commitRecheck = () =>
+          live.db.transaction(() => {
+            const current = liveContext(live);
+            if (current === null) throw new ServeError("unknown_agent", "unknown agent");
+            if (!toolAllowed(current.principal.grant, tool)) throw new ServeError("tool_not_granted", "tool not granted");
+            const fresh = { ...current, redactor: createRedactor(current.principal, current.servingSecrets) };
+            const final = recheck({ ctx: fresh, at }, served);
+            validatePublication(fresh, tool, final);
+            return envelopeOf<T, C, V, Q>(fresh, tool, args, at, audit_id, final, contract);
+          }).immediate();
+        return live.principal.kind === "owner" && isReadOnlyTool(tool)
+          ? withCommittedAuditChanges(live.db, commitRecheck)
+          : commitRecheck();
       } catch (error) {
         failed(live, tool, args, at, audit_id, error);
       }
@@ -822,15 +826,19 @@ function gated<T, C extends ResponseContract, V = T | null, Q extends readonly u
           assertPublicationAuthority(ctx, live);
           return run({ ctx: live, at });
         }).deferred();
-        return live.db.transaction(() => {
-          const after = readGateEpochs(live.db, epochOpts);
-          if (after.purgeEpoch !== before.purgeEpoch) throw new ServeError("held", "canon unavailable during purge recovery");
-          if (after.canonGeneration !== before.canonGeneration) throw new ServeError("held", "canon changed during request; retry");
-          if (after.sourceEpoch !== before.sourceEpoch) throw new ServeError("error", "source authorization changed during serving");
-          if (before.claimsEpoch !== null && after.claimsEpoch !== before.claimsEpoch) throw new ServeError("error", "memory changed during request; retry");
-          assertPublicationAuthority(ctx, live);
-          return envelopeOf<T, C, V, Q>(live, tool, args, at, audit_id, served, contract);
-        }).immediate();
+        const commitV2Read = () =>
+          live.db.transaction(() => {
+            const after = readGateEpochs(live.db, epochOpts);
+            if (after.purgeEpoch !== before.purgeEpoch) throw new ServeError("held", "canon unavailable during purge recovery");
+            if (after.canonGeneration !== before.canonGeneration) throw new ServeError("held", "canon changed during request; retry");
+            if (after.sourceEpoch !== before.sourceEpoch) throw new ServeError("error", "source authorization changed during serving");
+            if (before.claimsEpoch !== null && after.claimsEpoch !== before.claimsEpoch) throw new ServeError("error", "memory changed during request; retry");
+            assertPublicationAuthority(ctx, live);
+            return envelopeOf<T, C, V, Q>(live, tool, args, at, audit_id, served, contract);
+          }).immediate();
+        return live.principal.kind === "owner"
+          ? withCommittedAuditChanges(live.db, commitV2Read)
+          : commitV2Read();
       } catch (error) {
         failed(live, tool, args, at, audit_id, error);
       }
@@ -904,11 +912,15 @@ async function gatedAsync<T, C extends ResponseContract, V = T | null, Q extends
   if (contract === ENVELOPE_V2_SCHEMA) {
     try {
       const served = await run({ ctx: live, at });
-      return live.db.transaction(() => {
-        assertPublicationAuthority(ctx, live);
-        validatePublication(live, tool, served);
-        return envelopeOf<T, C, V, Q>(live, tool, args, at, audit_id, served, contract);
-      }).immediate();
+      const commitAsyncV2 = () =>
+        live.db.transaction(() => {
+          assertPublicationAuthority(ctx, live);
+          validatePublication(live, tool, served);
+          return envelopeOf<T, C, V, Q>(live, tool, args, at, audit_id, served, contract);
+        }).immediate();
+      return live.principal.kind === "owner" && isReadOnlyTool(tool)
+        ? withCommittedAuditChanges(live.db, commitAsyncV2)
+        : commitAsyncV2();
     } catch (error) {
       failed(live, tool, args, at, audit_id, error);
     }
