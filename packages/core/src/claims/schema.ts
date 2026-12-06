@@ -53,6 +53,7 @@ const CLAIMS_INDEXES = `
 CREATE INDEX IF NOT EXISTS claims_by_key ON claims(claim_key, status, valid_from);
 CREATE INDEX IF NOT EXISTS claims_by_status ON claims(status, created_at);
 CREATE INDEX IF NOT EXISTS claims_by_subject ON claims(subject, status);
+CREATE INDEX IF NOT EXISTS claims_owner_correction_idx ON claims(authority) WHERE authority = 'owner_correction';
 ${LEGACY_SOURCE_INDEX}
 `;
 

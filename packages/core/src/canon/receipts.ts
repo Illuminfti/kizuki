@@ -1,9 +1,13 @@
-import { isWorldCanonReceipt, parseWorldCanonReceipt, type WorldCanonReceiptRecord, type ErasedWorldCanonReceipt, type RetainedWorldCanonReceipt } from "./world-receipt";
+import { isWorldCanonReceipt, parseWorldCanonReceipt, WORLD_CANON_RECEIPT_SCHEMA, type WorldCanonBasis, type WorldClaimBasis, type WorldCanonReceiptRecord, type ErasedWorldCanonReceipt, type RetainedWorldCanonReceipt } from "./world-receipt";
 import { completedEventPurgeProofs } from "../ledger/purge";
+import { MAX_CANON_IDENTITY_BINDINGS } from "../ledger/canon-recovery-schema";
 import { canonicalJson } from "../util/hash";
+import { isRfc3339 } from "../util/time";
+import { isUlid } from "../util/ulid";
+import { isPlainObject } from "../util/validate";
 import { ABSENT_PAGE_HASH } from "../vault/write";
 import { RECEIPTS_PATH } from "./receipt-path";
-import { assertReceiptPaths } from "./paths";
+import { assertPageRelPath, assertReceiptPaths } from "./paths";
 import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -101,8 +105,327 @@ function parseJson<T>(raw: string, fallback: T): T {
   }
 }
 
-export function rowToReceipt(row: CanonReceiptRow): CanonReceipt {
-  if (row.receipt_state === "erased") throw new Error("canon_receipt_erased");
+const RECEIPT_HASH_RE = /^[0-9a-f]{64}$/;
+const WORLD_CANON_PATH_RE = /^auto\/world\/[0-9a-f]{32}\.md$/;
+const PRODUCER_AGENT_RE = /^agent:[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const VALID_RECEIPT_KINDS = new Set<string>(["write", "revert", "purge_rewrite"]);
+const VALID_PAGE_ACTIONS = new Set<string>(["create", "edit", "archive"]);
+const VALID_WRITERS = new Set<string>(["loop", "correction", "revert", "import"]);
+const VALID_AUTHORITIES = new Set<string>(["owner_correction", "owner_authored", "connector_evidence", "model_inference"]);
+const VALID_SENSITIVITIES = new Set<string>(["public", "personal", "private"]);
+const VALID_TAINTS = new Set<string>(["clean", "quoted"]);
+const VALID_PRODUCERS = new Set<string>(["deterministic", "model", "owner"]);
+const WORLD_RECEIPT_DIRECT_MAX_RAW_BYTES = 3 * 1024 * 1024;
+
+function isBoundedText(value: unknown, max = 1024): value is string {
+  if (typeof value !== "string" || value.length > max || value.includes("\0")) return false;
+  return value.length * 3 <= max || Buffer.byteLength(value, "utf8") <= max;
+}
+
+function isNonEmptyId(value: unknown): value is string {
+  return isBoundedText(value, 1024) && value.length > 0;
+}
+
+function validateUniqueIdList(value: unknown): value is string[] {
+  if (!Array.isArray(value) || value.length > MAX_CANON_IDENTITY_BINDINGS) return false;
+  const len = value.length;
+  if (len === 0) return true;
+  if (len === 1) return isNonEmptyId(value[0]);
+  if (len <= 6) {
+    for (let i = 0; i < len; i += 1) {
+      const item = value[i];
+      if (!isNonEmptyId(item)) return false;
+      for (let j = 0; j < i; j += 1) {
+        if (value[j] === item) return false;
+      }
+    }
+    return true;
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < len; i += 1) {
+    const item = value[i];
+    if (!isNonEmptyId(item) || seen.has(item)) return false;
+    seen.add(item);
+  }
+  return true;
+}
+
+function validateWorldBasisClaims(
+  input: unknown,
+  skipSupportHexRegex = false,
+): input is WorldClaimBasis[] | null {
+  if (input === null) return true;
+  if (!Array.isArray(input) || input.length === 0 || input.length > 256) return false;
+  let last = "";
+  for (let i = 0; i < input.length; i += 1) {
+    const claim = input[i] as Record<string, unknown> | null;
+    if (claim === null || typeof claim !== "object" || Array.isArray(claim)) return false;
+    const claimId = claim["claim_id"];
+    const semanticKeyVal = claim["semantic_key"];
+    const supports = claim["supports"];
+    const rendering = claim["rendering"];
+    const expectedKeys = rendering !== undefined ? 4 : 3;
+    if (
+      typeof claimId !== "string" ||
+      !isUlid(claimId) ||
+      claimId <= last ||
+      typeof semanticKeyVal !== "string" ||
+      !RECEIPT_HASH_RE.test(semanticKeyVal) ||
+      !Array.isArray(supports) ||
+      supports.length === 0 ||
+      supports.length > 32 ||
+      (rendering !== undefined && rendering !== "semantic/v1") ||
+      Object.keys(claim).length !== expectedKeys
+    ) {
+      return false;
+    }
+    let prior = "";
+    for (let j = 0; j < supports.length; j += 1) {
+      const support = supports[j] as Record<string, unknown> | null;
+      if (support === null || typeof support !== "object" || Array.isArray(support)) return false;
+      const supportKeyVal = support["support_key"];
+      const admissionHashVal = support["admission_hash"];
+      if (
+        typeof supportKeyVal !== "string" ||
+        (skipSupportHexRegex ? supportKeyVal.length !== 64 : !RECEIPT_HASH_RE.test(supportKeyVal)) ||
+        supportKeyVal <= prior ||
+        typeof admissionHashVal !== "string" ||
+        (skipSupportHexRegex ? admissionHashVal.length !== 64 : !RECEIPT_HASH_RE.test(admissionHashVal)) ||
+        Object.keys(support).length !== 2
+      ) {
+        return false;
+      }
+      prior = supportKeyVal;
+    }
+    last = claimId;
+  }
+  return true;
+}
+
+/**
+ * Direct strict validator for retained `kizuki.canon-receipt/v2` SQLite rows.
+ * Enforces every structural, path, bound, ordering, and claim-membership rule
+ * of `parseWorldCanonReceipt` + `validateRetainedReceipt` without redundant
+ * double deep-cloning (`cloneExactJson` + `structuredClone`).
+ */
+function parseRetainedWorldReceiptRow(row: CanonReceiptRow): RetainedWorldCanonReceipt {
+  const fastWorldPath =
+    row.archive_path === null &&
+    typeof row.page_path === "string" &&
+    WORLD_CANON_PATH_RE.test(row.page_path);
+  if (!fastWorldPath) assertReceiptPaths(row);
+  if (
+    row.record_codec !== WORLD_CANON_RECEIPT_SCHEMA ||
+    row.receipt_state !== "retained" ||
+    row.own_id_origin !== "core" ||
+    row.world_basis === null ||
+    row.world_basis === undefined
+  ) {
+    throw new Error("canon_receipt_invalid");
+  }
+  // Delegate oversized rows to the full byte-budgeting parser.
+  const rawEstimate =
+    row.world_basis.length +
+    row.claim_ids.length +
+    row.provenance.length +
+    row.superseded.length +
+    row.candidates.length +
+    row.retrieval_ops.length;
+  if (rawEstimate > WORLD_RECEIPT_DIRECT_MAX_RAW_BYTES) {
+    return parseRetainedWorldReceiptRowSlow(row);
+  }
+
+  if (
+    !isUlid(row.receipt_id) ||
+    (row.prior_receipt_id !== null &&
+      row.prior_receipt_id !== undefined &&
+      (typeof row.prior_receipt_id !== "string" ||
+        !isUlid(row.prior_receipt_id) ||
+        row.prior_receipt_id === row.receipt_id)) ||
+    row.prior_receipt_id === undefined ||
+    !VALID_RECEIPT_KINDS.has(row.receipt_kind) ||
+    !VALID_PAGE_ACTIONS.has(row.page_action) ||
+    (!fastWorldPath && !isNonEmptyId(row.page_path)) ||
+    (row.before_hash !== null &&
+      (typeof row.before_hash !== "string" || !RECEIPT_HASH_RE.test(row.before_hash))) ||
+    typeof row.after_hash !== "string" ||
+    !RECEIPT_HASH_RE.test(row.after_hash) ||
+    (row.archive_path !== null && !isNonEmptyId(row.archive_path)) ||
+    !VALID_WRITERS.has(row.writer) ||
+    typeof row.producer !== "string" ||
+    (!VALID_PRODUCERS.has(row.producer) && !PRODUCER_AGENT_RE.test(row.producer)) ||
+    row.producer.length > 4096 ||
+    (row.model_ref !== null && !isNonEmptyId(row.model_ref)) ||
+    !VALID_AUTHORITIES.has(row.authority) ||
+    typeof row.confidence !== "number" ||
+    !Number.isFinite(row.confidence) ||
+    row.confidence < 0 ||
+    row.confidence > 1 ||
+    !VALID_SENSITIVITIES.has(row.sensitivity) ||
+    !VALID_TAINTS.has(row.taint) ||
+    (row.reverts !== null && !isNonEmptyId(row.reverts)) ||
+    (row.reverted_by !== null && (typeof row.reverted_by !== "string" || !isUlid(row.reverted_by))) ||
+    typeof row.at !== "string" ||
+    !isRfc3339(row.at)
+  ) {
+    throw new Error("canon_receipt_invalid");
+  }
+  if (!fastWorldPath) {
+    try {
+      assertPageRelPath(row.page_path);
+    } catch {
+      throw new Error("canon_receipt_invalid");
+    }
+  }
+
+  let basisRaw: unknown;
+  try {
+    basisRaw = JSON.parse(row.world_basis);
+  } catch {
+    throw new Error("canon_receipt_invalid");
+  }
+  if (
+    !isPlainObject(basisRaw) ||
+    Object.keys(basisRaw).length !== 3 ||
+    basisRaw["schema"] !== "kizuki.world-canon-basis/v1" ||
+    !Object.hasOwn(basisRaw, "before") ||
+    !Object.hasOwn(basisRaw, "after") ||
+    !validateWorldBasisClaims(basisRaw["before"]) ||
+    !validateWorldBasisClaims(basisRaw["after"]) ||
+    (basisRaw["before"] === null && basisRaw["after"] === null)
+  ) {
+    throw new Error("canon_receipt_invalid");
+  }
+  const basis = basisRaw as unknown as WorldCanonBasis;
+
+  const claimIds = row.claim_ids === "[]" ? [] : parseJson<unknown>(row.claim_ids, []);
+  const provenance = row.provenance === "[]" ? [] : parseJson<unknown>(row.provenance, []);
+  const superseded = row.superseded === "[]" ? [] : parseJson<unknown>(row.superseded, []);
+  const candidates = row.candidates === "[]" ? [] : parseJson<unknown>(row.candidates, []);
+  const retrievalOps = row.retrieval_ops === "[]" ? [] : parseJson<unknown>(row.retrieval_ops, []);
+
+  if (!validateUniqueIdList(claimIds) || !validateUniqueIdList(provenance)) {
+    throw new Error("canon_receipt_invalid");
+  }
+  if (!Array.isArray(superseded) || superseded.length > MAX_CANON_IDENTITY_BINDINGS) {
+    throw new Error("canon_receipt_invalid");
+  }
+  for (let i = 0; i < superseded.length; i += 1) {
+    const item = superseded[i];
+    if (
+      !isPlainObject(item) ||
+      Object.keys(item).length !== 2 ||
+      !isNonEmptyId(item["claim_id"]) ||
+      (item["claim_key"] !== null && !isNonEmptyId(item["claim_key"]))
+    ) {
+      throw new Error("canon_receipt_invalid");
+    }
+  }
+  if (!Array.isArray(candidates) || candidates.length > 512) {
+    throw new Error("canon_receipt_invalid");
+  }
+  for (let i = 0; i < candidates.length; i += 1) {
+    const item = candidates[i];
+    if (
+      !isPlainObject(item) ||
+      Object.keys(item).length !== 4 ||
+      !isNonEmptyId(item["page_id"]) ||
+      !isNonEmptyId(item["rel_path"]) ||
+      typeof item["authority"] !== "string" ||
+      !VALID_AUTHORITIES.has(item["authority"]) ||
+      !isBoundedText(item["created_at"], 64)
+    ) {
+      throw new Error("canon_receipt_invalid");
+    }
+    try {
+      assertPageRelPath(item["rel_path"]);
+    } catch {
+      throw new Error("canon_receipt_invalid");
+    }
+  }
+  if (!Array.isArray(retrievalOps) || retrievalOps.length > 512) {
+    throw new Error("canon_receipt_invalid");
+  }
+  for (let i = 0; i < retrievalOps.length; i += 1) {
+    const item = retrievalOps[i];
+    if (
+      !isPlainObject(item) ||
+      Object.keys(item).length !== 3 ||
+      !isNonEmptyId(item["store"]) ||
+      (item["op"] !== "upsert" && item["op"] !== "remove") ||
+      !isNonEmptyId(item["doc"]) ||
+      !item["doc"].startsWith("page:")
+    ) {
+      throw new Error("canon_receipt_invalid");
+    }
+  }
+
+  if (claimIds.length > 0) {
+    const before = basis.before;
+    const after = basis.after;
+    const totalBasis = (before?.length ?? 0) + (after?.length ?? 0);
+    if (totalBasis <= 8) {
+      for (let i = 0; i < claimIds.length; i += 1) {
+        const cid = claimIds[i]!;
+        let found = false;
+        if (before !== null) {
+          for (let j = 0; j < before.length; j += 1) {
+            if (before[j]!.claim_id === cid) { found = true; break; }
+          }
+        }
+        if (!found && after !== null) {
+          for (let j = 0; j < after.length; j += 1) {
+            if (after[j]!.claim_id === cid) { found = true; break; }
+          }
+        }
+        if (!found) throw new Error("canon_receipt_invalid");
+      }
+    } else {
+      const basisIds = new Set<string>();
+      if (before !== null) {
+        for (let i = 0; i < before.length; i += 1) basisIds.add(before[i]!.claim_id);
+      }
+      if (after !== null) {
+        for (let i = 0; i < after.length; i += 1) basisIds.add(after[i]!.claim_id);
+      }
+      for (let i = 0; i < claimIds.length; i += 1) {
+        if (!basisIds.has(claimIds[i]!)) throw new Error("canon_receipt_invalid");
+      }
+    }
+  }
+
+  return {
+    receipt_id: row.receipt_id,
+    kind: row.receipt_kind as ReceiptKind,
+    claim_ids: claimIds,
+    page_path: row.page_path,
+    page_action: row.page_action as PageAction,
+    before_hash: row.before_hash,
+    after_hash: row.after_hash,
+    archive_path: row.archive_path,
+    writer: row.writer as Writer,
+    producer: row.producer as CanonicalProducer,
+    model_ref: row.model_ref,
+    authority: row.authority as AuthorityTier,
+    confidence: row.confidence,
+    sensitivity: row.sensitivity as Sensitivity,
+    taint: row.taint as ClaimTaint,
+    provenance,
+    superseded: superseded as CanonReceipt["superseded"],
+    candidates: candidates as PageCandidate[],
+    retrieval_ops: retrievalOps as RetrievalOpRef[],
+    reverts: row.reverts,
+    reverted_by: row.reverted_by,
+    at: row.at,
+    schema: WORLD_CANON_RECEIPT_SCHEMA,
+    state: "retained",
+    own_id_origin: "core",
+    prior_receipt_id: row.prior_receipt_id,
+    basis,
+  };
+}
+
+function parseRetainedWorldReceiptRowSlow(row: CanonReceiptRow): RetainedWorldCanonReceipt {
   assertReceiptPaths(row);
   const receipt: CanonReceipt = {
     receipt_id: row.receipt_id,
@@ -128,11 +451,48 @@ export function rowToReceipt(row: CanonReceiptRow): CanonReceipt {
     reverted_by: row.reverted_by,
     at: row.at,
   };
+  const typed = parseWorldCanonReceipt({
+    ...receipt,
+    schema: row.record_codec,
+    state: row.receipt_state,
+    own_id_origin: row.own_id_origin,
+    prior_receipt_id: row.prior_receipt_id,
+    basis: parseJson(row.world_basis ?? "", null),
+  });
+  if (typed === null || typed.state !== "retained") throw new Error("canon_receipt_invalid");
+  return typed;
+}
+
+export function rowToReceipt(row: CanonReceiptRow): CanonReceipt {
+  if (row.receipt_state === "erased") throw new Error("canon_receipt_erased");
   if (row.record_codec === "kizuki.canon-receipt/v2") {
-    const typed = parseWorldCanonReceipt({...receipt, schema:row.record_codec, state:row.receipt_state, own_id_origin:row.own_id_origin, prior_receipt_id:row.prior_receipt_id, basis:parseJson(row.world_basis ?? "", null)});
-    if (typed === null || typed.state !== "retained") throw new Error("canon_receipt_invalid");
-    return typed;
+    return parseRetainedWorldReceiptRow(row);
   }
+  assertReceiptPaths(row);
+  const receipt: CanonReceipt = {
+    receipt_id: row.receipt_id,
+    kind: row.receipt_kind as ReceiptKind,
+    claim_ids: parseJson<string[]>(row.claim_ids, []),
+    page_path: row.page_path,
+    page_action: row.page_action as PageAction,
+    before_hash: row.before_hash,
+    after_hash: row.after_hash,
+    archive_path: row.archive_path,
+    writer: row.writer as Writer,
+    producer: row.producer as CanonicalProducer,
+    model_ref: row.model_ref,
+    authority: row.authority as AuthorityTier,
+    confidence: row.confidence,
+    sensitivity: row.sensitivity as Sensitivity,
+    taint: row.taint as ClaimTaint,
+    provenance: parseJson<string[]>(row.provenance, []),
+    superseded: parseJson<CanonReceipt["superseded"]>(row.superseded, []),
+    candidates: parseJson<PageCandidate[]>(row.candidates, []),
+    retrieval_ops: parseJson<RetrievalOpRef[]>(row.retrieval_ops, []),
+    reverts: row.reverts,
+    reverted_by: row.reverted_by,
+    at: row.at,
+  };
   if (row.record_codec !== undefined && row.record_codec !== "v1") throw new Error("canon_receipt_invalid");
   return receipt;
 }
@@ -241,10 +601,228 @@ export function getCanonReceipt(db: Database, receiptId: string): CanonReceipt |
   return record === null || isErasedReceipt(record) ? null : record;
 }
 
-/** Typed-proof callers need no legacy JSON payload, but retain every refusal. */
-export function getWorldCanonReceipt(db: Database, receiptId: string): RetainedWorldCanonReceipt | null {
-  const row = canonReceiptRow(db, receiptId);
-  if (row === null) return null;
+/** Tuple shape returned by bulk `.values()` queries for retained v2 world receipts. */
+export type RetainedWorldReceiptTuple = readonly [
+  receiptId: string,
+  receiptKind: string,
+  pagePath: string | null,
+  pageAction: string,
+  beforeHash: string | null,
+  afterHash: string,
+  archivePath: string | null,
+  writer: string,
+  producer: string,
+  modelRef: string | null,
+  authority: string,
+  confidence: number,
+  sensitivity: string,
+  taint: string,
+  reverts: string | null,
+  revertedBy: string | null,
+  at: string,
+  recordCodec: string,
+  receiptState: string,
+  ownIdOrigin: string | null,
+  priorReceiptId: string | null,
+  claimIds: string,
+  provenance: string,
+  worldBasis: string | null,
+  emptyExtras: number,
+];
+
+/**
+ * Direct strict validator for retained v2 `.values()` tuples where
+ * `superseded = '[]'`, `candidates = '[]'`, and `retrieval_ops = '[]'`.
+ * Returns `null` when caller should fall back to full row fetch (non-empty extras or oversized raw JSON);
+ * throws `"canon_receipt_invalid"` on any validation failure.
+ */
+export function parseRetainedWorldReceiptTuple(
+  tuple: RetainedWorldReceiptTuple,
+): RetainedWorldCanonReceipt | null {
+  const [
+    receiptId,
+    receiptKind,
+    pagePath,
+    pageAction,
+    beforeHash,
+    afterHash,
+    archivePath,
+    writer,
+    producer,
+    modelRef,
+    authority,
+    confidence,
+    sensitivity,
+    taint,
+    reverts,
+    revertedBy,
+    at,
+    recordCodec,
+    receiptState,
+    ownIdOrigin,
+    priorReceiptId,
+    claimIdsRaw,
+    provenanceRaw,
+    worldBasisRaw,
+    emptyExtras,
+  ] = tuple;
+
+  if (emptyExtras !== 1) return null;
+  if (
+    recordCodec !== WORLD_CANON_RECEIPT_SCHEMA ||
+    receiptState !== "retained" ||
+    ownIdOrigin !== "core" ||
+    worldBasisRaw === null ||
+    pagePath === null
+  ) {
+    throw new Error("canon_receipt_invalid");
+  }
+  if (
+    worldBasisRaw.length + claimIdsRaw.length + provenanceRaw.length + 6 >
+    WORLD_RECEIPT_DIRECT_MAX_RAW_BYTES
+  ) {
+    return null;
+  }
+  const fastWorldPath = archivePath === null && WORLD_CANON_PATH_RE.test(pagePath);
+  if (!fastWorldPath) {
+    assertReceiptPaths({ page_path: pagePath, archive_path: archivePath });
+  }
+  if (
+    !isUlid(receiptId) ||
+    (priorReceiptId !== null &&
+      (typeof priorReceiptId !== "string" ||
+        !isUlid(priorReceiptId) ||
+        priorReceiptId === receiptId)) ||
+    !VALID_RECEIPT_KINDS.has(receiptKind) ||
+    !VALID_PAGE_ACTIONS.has(pageAction) ||
+    (!fastWorldPath && !isNonEmptyId(pagePath)) ||
+    (beforeHash !== null && (typeof beforeHash !== "string" || !RECEIPT_HASH_RE.test(beforeHash))) ||
+    typeof afterHash !== "string" ||
+    !RECEIPT_HASH_RE.test(afterHash) ||
+    (archivePath !== null && !isNonEmptyId(archivePath)) ||
+    !VALID_WRITERS.has(writer) ||
+    typeof producer !== "string" ||
+    (!VALID_PRODUCERS.has(producer) && !PRODUCER_AGENT_RE.test(producer)) ||
+    producer.length > 4096 ||
+    (modelRef !== null && !isNonEmptyId(modelRef)) ||
+    !VALID_AUTHORITIES.has(authority) ||
+    typeof confidence !== "number" ||
+    !Number.isFinite(confidence) ||
+    confidence < 0 ||
+    confidence > 1 ||
+    !VALID_SENSITIVITIES.has(sensitivity) ||
+    !VALID_TAINTS.has(taint) ||
+    (reverts !== null && !isNonEmptyId(reverts)) ||
+    (revertedBy !== null && (typeof revertedBy !== "string" || !isUlid(revertedBy))) ||
+    typeof at !== "string" ||
+    !isRfc3339(at)
+  ) {
+    throw new Error("canon_receipt_invalid");
+  }
+  if (!fastWorldPath) {
+    try {
+      assertPageRelPath(pagePath);
+    } catch {
+      throw new Error("canon_receipt_invalid");
+    }
+  }
+
+  let basisRaw: unknown;
+  try {
+    basisRaw = JSON.parse(worldBasisRaw);
+  } catch {
+    throw new Error("canon_receipt_invalid");
+  }
+  if (
+    basisRaw === null ||
+    typeof basisRaw !== "object" ||
+    Array.isArray(basisRaw) ||
+    Object.keys(basisRaw).length !== 3 ||
+    (basisRaw as Record<string, unknown>)["schema"] !== "kizuki.world-canon-basis/v1" ||
+    !Object.hasOwn(basisRaw, "before") ||
+    !Object.hasOwn(basisRaw, "after") ||
+    !validateWorldBasisClaims((basisRaw as Record<string, unknown>)["before"], false) ||
+    !validateWorldBasisClaims((basisRaw as Record<string, unknown>)["after"], true) ||
+    ((basisRaw as Record<string, unknown>)["before"] === null &&
+      (basisRaw as Record<string, unknown>)["after"] === null)
+  ) {
+    throw new Error("canon_receipt_invalid");
+  }
+  const basis = basisRaw as unknown as WorldCanonBasis;
+
+  const claimIds = claimIdsRaw === "[]" ? [] : parseJson<unknown>(claimIdsRaw, []);
+  const provenance = provenanceRaw === "[]" ? [] : parseJson<unknown>(provenanceRaw, []);
+  if (!validateUniqueIdList(claimIds) || !validateUniqueIdList(provenance)) {
+    throw new Error("canon_receipt_invalid");
+  }
+
+  if (claimIds.length > 0) {
+    const before = basis.before;
+    const after = basis.after;
+    const totalBasis = (before?.length ?? 0) + (after?.length ?? 0);
+    if (totalBasis <= 8) {
+      for (let i = 0; i < claimIds.length; i += 1) {
+        const cid = claimIds[i]!;
+        let found = false;
+        if (before !== null) {
+          for (let j = 0; j < before.length; j += 1) {
+            if (before[j]!.claim_id === cid) { found = true; break; }
+          }
+        }
+        if (!found && after !== null) {
+          for (let j = 0; j < after.length; j += 1) {
+            if (after[j]!.claim_id === cid) { found = true; break; }
+          }
+        }
+        if (!found) throw new Error("canon_receipt_invalid");
+      }
+    } else {
+      const basisIds = new Set<string>();
+      if (before !== null) {
+        for (let i = 0; i < before.length; i += 1) basisIds.add(before[i]!.claim_id);
+      }
+      if (after !== null) {
+        for (let i = 0; i < after.length; i += 1) basisIds.add(after[i]!.claim_id);
+      }
+      for (let i = 0; i < claimIds.length; i += 1) {
+        if (!basisIds.has(claimIds[i]!)) throw new Error("canon_receipt_invalid");
+      }
+    }
+  }
+
+  return {
+    receipt_id: receiptId,
+    kind: receiptKind as ReceiptKind,
+    claim_ids: claimIds,
+    page_path: pagePath,
+    page_action: pageAction as PageAction,
+    before_hash: beforeHash,
+    after_hash: afterHash,
+    archive_path: archivePath,
+    writer: writer as Writer,
+    producer: producer as CanonicalProducer,
+    model_ref: modelRef,
+    authority: authority as AuthorityTier,
+    confidence,
+    sensitivity: sensitivity as Sensitivity,
+    taint: taint as ClaimTaint,
+    provenance,
+    superseded: [],
+    candidates: [],
+    retrieval_ops: [],
+    reverts,
+    reverted_by: revertedBy,
+    at,
+    schema: WORLD_CANON_RECEIPT_SCHEMA,
+    state: "retained",
+    own_id_origin: "core",
+    prior_receipt_id: priorReceiptId,
+    basis,
+  };
+}
+
+/** Parse one stored row for typed-only callers, preserving every legacy/erased/codec refusal. */
+export function worldCanonReceiptFromRow(row: CanonReceiptRow): RetainedWorldCanonReceipt | null {
   if (row.receipt_state !== "erased" && (row.record_codec === undefined || row.record_codec === "v1")) {
     assertReceiptPaths(row);
     return null;
@@ -253,6 +831,35 @@ export function getWorldCanonReceipt(db: Database, receiptId: string): RetainedW
   // the existing parser. In particular, an erased v1 row is still invalid.
   const record = rowToReceiptRecord(row);
   return isErasedReceipt(record) || !isWorldCanonReceipt(record) ? null : record;
+}
+
+/** Typed-proof callers need no legacy JSON payload, but retain every refusal. */
+export function getWorldCanonReceipt(db: Database, receiptId: string): RetainedWorldCanonReceipt | null {
+  const row = canonReceiptRow(db, receiptId);
+  return row === null ? null : worldCanonReceiptFromRow(row);
+}
+
+/** Batched equivalent of `getWorldCanonReceipt` over chunked `json_each(?)` lookups. */
+export function getWorldCanonReceipts(
+  db: Database,
+  receiptIds: readonly string[],
+): Map<string, RetainedWorldCanonReceipt> {
+  const results = new Map<string, RetainedWorldCanonReceipt>();
+  if (receiptIds.length === 0 || !tableExists(db, "canon_receipts")) return results;
+  const unique = [...new Set(receiptIds)];
+  const stmt = db.query<CanonReceiptRow, [string]>(
+    "SELECT * FROM canon_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
+  );
+  for (let offset = 0; offset < unique.length; offset += 1000) {
+    const chunk = unique.slice(offset, offset + 1000);
+    const rows = stmt.all(JSON.stringify(chunk));
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      const typed = worldCanonReceiptFromRow(row);
+      if (typed !== null) results.set(typed.receipt_id, typed);
+    }
+  }
+  return results;
 }
 
 /** One bounded causal history in the existing journal, including erased bridges.
@@ -279,17 +886,22 @@ function receiptJournalShape(db: Database): { exists: boolean; typed: boolean } 
 }
 
 function typedReceiptChain(db: Database, pagePath: string): WorldCanonReceiptRecord[] {
-  const anchors = db.query<{ receipt_id: string }, [string]>(
-    "SELECT receipt_id FROM canon_receipts WHERE page_path=? AND record_codec='kizuki.canon-receipt/v2' LIMIT 4097",
+  const anchors = db.query<CanonReceiptRow, [string]>(
+    "SELECT * FROM canon_receipts WHERE page_path=? AND record_codec='kizuki.canon-receipt/v2' LIMIT 4097",
   ).all(pagePath);
   if (anchors.length === 0) return [];
   const fail = (): never => { throw new Error("typed canon receipt lineage invalid"); };
   if (anchors.length > 4096) fail();
+  const anchorById = new Map<string, CanonReceiptRow>();
+  for (let i = 0; i < anchors.length; i += 1) {
+    anchorById.set(anchors[i]!.receipt_id, anchors[i]!);
+  }
   const cache = new Map<string, WorldCanonReceiptRecord>();
   const read = (id: string): WorldCanonReceiptRecord => {
     const cached = cache.get(id); if (cached !== undefined) return cached;
     if (cache.size >= 4096) fail();
-    const record = getCanonReceiptRecord(db, id);
+    const anchorRow = anchorById.get(id);
+    const record = anchorRow !== undefined ? rowToReceiptRecord(anchorRow) : getCanonReceiptRecord(db, id);
     if (record === null || (!isErasedReceipt(record) && !isWorldCanonReceipt(record))) return fail();
     if (isErasedReceipt(record)) {
       const event = db.query<{ event_id: string }, [string]>(

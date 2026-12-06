@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { auditRowChanges } from "./agents/audit";
 import { assertDerivedDiscoveryReady, readDerivedHolds } from "./derived-holds";
 import { stampDerived, type DerivedStamp } from "./derived-meta";
 import { refreshSearchHealth, searchHealthStamp } from "./derived-health";
@@ -43,7 +44,11 @@ function planReconcile(db: Database, report: CanonPageReport, hadFts: boolean): 
   const stored = new Map(db.query<{ path: string; doc_id: string; title: string; body: string; page_type: string; sensitivity: string; taint: string; authority: string; subjects: string; provenance: string }, []>(
     "SELECT path, doc_id, title, body, page_type, sensitivity, taint, authority, subjects, provenance FROM search_documents WHERE scope='canon'",
   ).all().map(row => [row.path, row]));
-  const served = db.query("SELECT 1 FROM search_docs f JOIN search_documents d ON d.rowid=f.rowid WHERE d.doc_id=? AND f.doc_id=d.doc_id");
+  const served = new Set(
+    db.query<{ doc_id: string }, []>(
+      "SELECT d.doc_id FROM search_documents d JOIN search_docs f ON d.rowid=f.rowid WHERE d.scope='canon' AND f.doc_id=d.doc_id",
+    ).all().map(row => row.doc_id),
+  );
   const withdraw: string[] = [];
   const replace: CanonPage[] = [];
   for (const page of report.pages) {
@@ -59,7 +64,7 @@ function planReconcile(db: Database, report: CanonPageReport, hadFts: boolean): 
       && previous.body === next.body && previous.page_type === next.pageType && previous.sensitivity === next.sensitivity
       && previous.taint === next.taint && previous.authority === next.authority
       && previous.subjects === JSON.stringify(next.subjects) && previous.provenance === JSON.stringify(next.provenance)
-      && served.get(next.docId) !== null) continue;
+      && served.has(next.docId)) continue;
     replace.push(page);
   }
   withdraw.push(...stored.keys());
@@ -133,7 +138,8 @@ function reconcilePass(db: Database, vaultPath: string, finish: boolean): PassRe
       if (reconcileLedgerStamp(db) === plan.inputs && pageFilesStamp(vaultPath) === files) {
         applyReconcile(db, report, plan);
         // Stamps change no row the plan compared, so what it verified still stands.
-        return { wrote: true, inputs: plan.restoreFts || plan.graph ? null : reconcileLedgerStamp(db) };
+        // Pass cacheable=false inside this uncommitted write transaction so a rollback cannot poison the cache.
+        return { wrote: true, inputs: plan.restoreFts || plan.graph ? null : reconcileLedgerStamp(db, false) };
       }
       if (unlocked < RECONCILE_UNLOCKED_PLANS) return null;
       // Creating a missing table left no row that says it was missing, so the
@@ -171,34 +177,70 @@ export function reconcileDerivedPages(db: Database, vaultPath: string): boolean 
  */
 const RECONCILE_UNREAD_TABLES: ReadonlySet<string> = new Set(["agent_audit", "connection_runs", "run_receipts"]);
 
+/**
+ * Heavy FTS5 shadow tables whose membership is already tracked by
+ * `search_docs_docsize` (one compact row per indexed document) and `PRAGMA schema_version`.
+ */
+const RECONCILE_HEAVY_SHADOW_TABLES: ReadonlySet<string> = new Set([
+  "search_docs_content",
+  "search_docs_data",
+  "search_docs_idx",
+]);
+
 /** Small state a pass reads whole and writers change in place. Every canon write advances the read generation. */
 const RECONCILE_STATE_TABLES = ["canon_holds", "canon_write_intents", "canon_projection_obligations", "canon_read_generation", "connector_sensitivity", "derived_meta", "graph_registry"] as const;
 
+interface LedgerStampMemo {
+  readonly key: string;
+  readonly stamp: string;
+}
+const ledgerStampMemo = new WeakMap<Database, LedgerStampMemo>();
+
+function fastLedgerStateKey(db: Database): string | null {
+  const ver = db.query<{ dv: number; sv: number; tc: number }, []>(
+    "SELECT (SELECT data_version FROM pragma_data_version) AS dv, (SELECT schema_version FROM pragma_schema_version) AS sv, total_changes() AS tc",
+  ).get();
+  if (ver === null) return null;
+  return `${ver.dv}:${ver.sv}:${ver.tc - auditRowChanges(db)}`;
+}
+
 /**
  * The ledger as a pass could read it, on the caller's snapshot: the schema
- * version, then for every table but the run logs its row count and, where it
- * has one, its highest rowid, and the small state tables whole. Every table is
- * counted, so one this file has never heard of is covered too. Rows added or
- * removed move a count, and a row added moves the highest rowid unless it
- * takes the place of the newest row. That case, and a row changed in place in
- * a table not read whole, move nothing here. A plan written past such a change
- * is the one a pass just before it would have written, and a skip past it
- * lasts no longer than RECONCILE_RECHECK_MS.
+ * version, then for every table but the run logs and heavy FTS5 shadows its
+ * row count and, where it has one, its highest rowid, and the small state
+ * tables whole. Every table is counted, so one this file has never heard of is
+ * covered too. Rows added or removed move a count, and a row added moves the
+ * highest rowid unless it takes the place of the newest row. That case, and a
+ * row changed in place in a table not read whole, move nothing here. A plan
+ * written past such a change is the one a pass just before it would have
+ * written, and a skip past it lasts no longer than RECONCILE_RECHECK_MS.
  */
-function reconcileLedgerStamp(db: Database): string {
+function reconcileLedgerStamp(db: Database, cacheable = true): string {
+  const fastKey = cacheable ? fastLedgerStateKey(db) : null;
+  if (fastKey !== null) {
+    const cached = ledgerStampMemo.get(db);
+    if (cached !== undefined && cached.key === fastKey) return cached.stamp;
+  }
   const parts: unknown[] = [db.query("PRAGMA schema_version").get()];
   const tables = db.query<{ name: string; wr: number }, []>(
     "SELECT name, wr FROM pragma_table_list WHERE schema='main' AND type IN ('table', 'shadow') ORDER BY name",
   ).all();
   for (const table of tables) {
-    if (RECONCILE_UNREAD_TABLES.has(table.name)) continue;
-    const head = table.wr === 1 ? "" : ", max(rowid) AS head";
-    parts.push([table.name, db.query(`SELECT count(*) AS n${head} FROM "${table.name.replaceAll('"', '""')}"`).get()]);
+    if (RECONCILE_UNREAD_TABLES.has(table.name) || RECONCILE_HEAVY_SHADOW_TABLES.has(table.name)) continue;
+    const quoted = table.name.replaceAll('"', '""');
+    // Split count(*) and max(rowid) into scalar subqueries so SQLite uses
+    // covering-index OP_Count and O(log N) right-edge OP_Last instead of full table scans.
+    const sql = table.wr === 1
+      ? `SELECT count(*) AS n FROM "${quoted}"`
+      : `SELECT (SELECT count(*) FROM "${quoted}") AS n, (SELECT max(rowid) FROM "${quoted}") AS head`;
+    parts.push([table.name, db.query(sql).get()]);
   }
   for (const table of RECONCILE_STATE_TABLES) {
     parts.push(tableExists(db, table) ? db.query(`SELECT * FROM ${table}`).all() : null);
   }
-  return JSON.stringify(parts);
+  const stamp = JSON.stringify(parts);
+  if (fastKey !== null) ledgerStampMemo.set(db, { key: fastKey, stamp });
+  return stamp;
 }
 
 /**

@@ -917,6 +917,344 @@ export interface SourceReadScope {
   /** Resolves a source grant; a bulk caller passes a memoized lookup so each source is inspected once. */
   grantOf?: SourceGrantLookup;
 }
+
+const OWNER_DENIED_EVENTS_CAP = 8_192;
+const OWNER_EVENT_META_CAP = 65_536;
+
+interface ValidatedGrantSummary {
+  readonly sourceKey: string;
+  readonly status: "active" | "denied" | "purged";
+  readonly purposes: ReadonlySet<SourcePurpose>;
+  readonly allowedFields: ReadonlySet<(typeof SOURCE_FIELDS)[number]>;
+  readonly missingFields: readonly (typeof SOURCE_FIELDS)[number][];
+  readonly sensitivityFloor: SensitivityHint;
+  readonly corrupt: boolean;
+}
+
+export interface OwnerSourcePolicySummary {
+  readonly policyEpoch: number;
+  readonly tooManyGrants: boolean;
+  readonly hasCorruptGrant: boolean;
+  readonly corruptGrantKeys: ReadonlySet<string>;
+  readonly fullAllowGrants: ReadonlySet<string>;
+  readonly restrictedFieldGrants: ReadonlyMap<string, readonly (typeof SOURCE_FIELDS)[number][]>;
+  readonly deniedGrantKeys: ReadonlySet<string>;
+  readonly deniedByGrantStatus: ReadonlySet<string> | null;
+  readonly missingTextKeys: readonly string[];
+  readonly missingSubjectsKeys: readonly string[];
+  readonly missingAttachmentsKeys: readonly string[];
+  readonly missingMetadataKeys: readonly string[];
+  readonly sensitivityFloors: ReadonlyMap<string, SensitivityHint>;
+}
+
+interface OwnerEventMetaEntry {
+  readonly exists: boolean;
+  readonly sourceKey: string | null;
+  readonly hasText: boolean;
+  readonly hasSubjects: boolean;
+  readonly hasAttachments: boolean;
+  readonly hasMetadata: boolean;
+}
+
+interface OwnerSourceSnapshotCache {
+  readonly changes: number;
+  readonly dataVersion: number;
+  readonly policyEpoch: number;
+  readonly tooManyGrants: boolean;
+  readonly grants: ReadonlyMap<string, ValidatedGrantSummary>;
+  readonly byPurpose: Map<SourcePurpose, OwnerSourcePolicySummary>;
+  readonly eventMeta: Map<string, OwnerEventMetaEntry>;
+}
+
+const ownerSourceCaches = new WeakMap<Database, OwnerSourceSnapshotCache>();
+
+function validateGrantRowSummary(row: GrantRow): ValidatedGrantSummary {
+  try {
+    if (
+      !isUlid(row.source_key) ||
+      !Number.isSafeInteger(row.revision) ||
+      row.revision < 1 ||
+      !isRfc3339(row.updated_at)
+    ) {
+      throw new Error("corrupt");
+    }
+    if (
+      (row.status === "active" &&
+        (row.revoke_operation !== null || row.purge_receipt_id !== null)) ||
+      (row.status !== "active" &&
+        (row.revoke_operation === null ||
+          row.purge_receipt_id === null ||
+          !isUlid(row.purge_receipt_id)))
+    ) {
+      throw new Error("corrupt");
+    }
+    const policy = policyOf(JSON.parse(row.policy));
+    if (
+      sha256Hex(JSON.stringify(policy)) !== row.policy_digest ||
+      (row.status !== "active" && row.status !== "denied" && row.status !== "purged")
+    ) {
+      throw new Error("corrupt");
+    }
+    const allowedFields = new Set(policy.allowed_fields);
+    const missingFields = SOURCE_FIELDS.filter((field) => !allowedFields.has(field));
+    return {
+      sourceKey: row.source_key,
+      status: row.status,
+      purposes: new Set(policy.purposes),
+      allowedFields,
+      missingFields,
+      sensitivityFloor: policy.sensitivity_floor,
+      corrupt: false,
+    };
+  } catch {
+    return {
+      sourceKey: row.source_key,
+      status: "denied",
+      purposes: new Set(),
+      allowedFields: new Set(),
+      missingFields: SOURCE_FIELDS,
+      sensitivityFloor: "private",
+      corrupt: true,
+    };
+  }
+}
+
+function getOwnerSourceSnapshot(db: Database): OwnerSourceSnapshotCache {
+  const snap = db
+    .query<{ changes: number; version: number }, []>(
+      "SELECT total_changes() AS changes, (SELECT data_version FROM pragma_data_version) AS version",
+    )
+    .get()!;
+  const existing = ownerSourceCaches.get(db);
+  if (
+    existing !== undefined &&
+    existing.changes === snap.changes &&
+    existing.dataVersion === snap.version
+  ) {
+    return existing;
+  }
+  const policyEpoch = sourcePolicyEpoch(db);
+  const grants = new Map<string, ValidatedGrantSummary>();
+  let tooManyGrants = false;
+  if (policyEpoch > 0 && tableExists(db, "source_grants")) {
+    const rows = db.query<GrantRow, []>("SELECT * FROM source_grants LIMIT 257").all();
+    if (rows.length > 256) {
+      tooManyGrants = true;
+    } else {
+      for (const row of rows) {
+        grants.set(row.source_key, validateGrantRowSummary(row));
+      }
+    }
+  }
+  const fresh: OwnerSourceSnapshotCache = {
+    changes: snap.changes,
+    dataVersion: snap.version,
+    policyEpoch,
+    tooManyGrants,
+    grants,
+    byPurpose: new Map(),
+    eventMeta: new Map(),
+  };
+  ownerSourceCaches.set(db, fresh);
+  return fresh;
+}
+
+/**
+ * Owner-only snapshot-cached summary of current source grants for one purpose.
+ * Invalidated on any SQLite write (local `total_changes()` or external `data_version`).
+ * Never call for scoped (non-owner) readers.
+ */
+export function getOwnerSourcePolicySummary(
+  db: Database,
+  purpose: SourcePurpose = "recall",
+): OwnerSourcePolicySummary {
+  const snapshot = getOwnerSourceSnapshot(db);
+  const cached = snapshot.byPurpose.get(purpose);
+  if (cached !== undefined) return cached;
+
+  const corruptGrantKeys = new Set<string>();
+  const fullAllowGrants = new Set<string>();
+  const restrictedFieldGrants = new Map<string, readonly (typeof SOURCE_FIELDS)[number][]>();
+  const deniedGrantKeys = new Set<string>();
+  const missingTextKeys: string[] = [];
+  const missingSubjectsKeys: string[] = [];
+  const missingAttachmentsKeys: string[] = [];
+  const missingMetadataKeys: string[] = [];
+  const sensitivityFloors = new Map<string, SensitivityHint>();
+
+  if (snapshot.policyEpoch > 0 && !snapshot.tooManyGrants) {
+    for (const [sourceKey, grant] of snapshot.grants) {
+      if (grant.corrupt) {
+        corruptGrantKeys.add(sourceKey);
+        deniedGrantKeys.add(sourceKey);
+        continue;
+      }
+      sensitivityFloors.set(sourceKey, grant.sensitivityFloor);
+      const allowsPurpose =
+        grant.status === "active" &&
+        grant.purposes.has(purpose) &&
+        (purpose !== "extract" || grant.allowedFields.has("text"));
+      if (!allowsPurpose) {
+        deniedGrantKeys.add(sourceKey);
+        continue;
+      }
+      if (grant.missingFields.length === 0) {
+        fullAllowGrants.add(sourceKey);
+      } else {
+        restrictedFieldGrants.set(sourceKey, grant.missingFields);
+        if (!grant.allowedFields.has("text")) missingTextKeys.push(sourceKey);
+        if (!grant.allowedFields.has("subjects")) missingSubjectsKeys.push(sourceKey);
+        if (!grant.allowedFields.has("attachments")) missingAttachmentsKeys.push(sourceKey);
+        if (!grant.allowedFields.has("metadata")) missingMetadataKeys.push(sourceKey);
+      }
+    }
+  }
+
+  let deniedByGrantStatus: Set<string> | null = null;
+  if (
+    snapshot.policyEpoch > 0 &&
+    !snapshot.tooManyGrants &&
+    corruptGrantKeys.size === 0 &&
+    tableExists(db, "source_event_bindings")
+  ) {
+    if (deniedGrantKeys.size === 0) {
+      deniedByGrantStatus = new Set();
+    } else {
+      const deniedKeys = [...deniedGrantKeys];
+      const rows = db
+        .query<{ event_id: string }, (string | number)[]>(
+          `SELECT event_id FROM source_event_bindings WHERE source_key IN (${placeholders(deniedKeys.length)}) LIMIT ?`,
+        )
+        .all(...deniedKeys, OWNER_DENIED_EVENTS_CAP + 1);
+      if (rows.length <= OWNER_DENIED_EVENTS_CAP) {
+        deniedByGrantStatus = new Set();
+        for (const row of rows) deniedByGrantStatus.add(row.event_id);
+      }
+    }
+  }
+
+  const summary: OwnerSourcePolicySummary = {
+    policyEpoch: snapshot.policyEpoch,
+    tooManyGrants: snapshot.tooManyGrants,
+    hasCorruptGrant: corruptGrantKeys.size > 0,
+    corruptGrantKeys,
+    fullAllowGrants,
+    restrictedFieldGrants,
+    deniedGrantKeys,
+    deniedByGrantStatus,
+    missingTextKeys,
+    missingSubjectsKeys,
+    missingAttachmentsKeys,
+    missingMetadataKeys,
+    sensitivityFloors,
+  };
+  snapshot.byPurpose.set(purpose, summary);
+  return summary;
+}
+
+function loadOwnerEventMetaBatch(
+  db: Database,
+  snapshot: OwnerSourceSnapshotCache,
+  missingIds: readonly string[],
+): void {
+  if (missingIds.length === 0) return;
+  const storeEntry = (id: string, entry: OwnerEventMetaEntry): void => {
+    if (snapshot.eventMeta.size >= OWNER_EVENT_META_CAP) {
+      const oldest = snapshot.eventMeta.keys().next().value;
+      if (oldest !== undefined) snapshot.eventMeta.delete(oldest);
+    }
+    snapshot.eventMeta.set(id, entry);
+  };
+  if (missingIds.length === 1) {
+    const id = missingIds[0]!;
+    const row = db
+      .query<
+        {
+          source_key: string | null;
+          has_text: number;
+          has_subjects: number;
+          has_attachments: number;
+          has_metadata: number;
+        },
+        [string]
+      >(
+        `SELECT b.source_key,
+                CASE WHEN length(e.text) > 0 THEN 1 ELSE 0 END AS has_text,
+                CASE WHEN e.subjects <> '[]' THEN 1 ELSE 0 END AS has_subjects,
+                CASE WHEN e.attachments <> '[]' THEN 1 ELSE 0 END AS has_attachments,
+                CASE WHEN e.metadata <> '{}' THEN 1 ELSE 0 END AS has_metadata
+           FROM events e
+           LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
+          WHERE e.event_id = ?`,
+      )
+      .get(id);
+    storeEntry(
+      id,
+      row === null
+        ? { exists: false, sourceKey: null, hasText: false, hasSubjects: false, hasAttachments: false, hasMetadata: false }
+        : {
+            exists: true,
+            sourceKey: row.source_key,
+            hasText: row.has_text !== 0,
+            hasSubjects: row.has_subjects !== 0,
+            hasAttachments: row.has_attachments !== 0,
+            hasMetadata: row.has_metadata !== 0,
+          },
+    );
+    return;
+  }
+  const found = new Map<string, OwnerEventMetaEntry>();
+  for (let offset = 0; offset < missingIds.length; offset += 500) {
+    const chunk = missingIds.slice(offset, offset + 500);
+    const rows = db
+      .query<
+        {
+          event_id: string;
+          source_key: string | null;
+          has_text: number;
+          has_subjects: number;
+          has_attachments: number;
+          has_metadata: number;
+        },
+        [string]
+      >(
+        `SELECT e.event_id,
+                b.source_key,
+                CASE WHEN length(e.text) > 0 THEN 1 ELSE 0 END AS has_text,
+                CASE WHEN e.subjects <> '[]' THEN 1 ELSE 0 END AS has_subjects,
+                CASE WHEN e.attachments <> '[]' THEN 1 ELSE 0 END AS has_attachments,
+                CASE WHEN e.metadata <> '{}' THEN 1 ELSE 0 END AS has_metadata
+           FROM events e
+           LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
+          WHERE e.event_id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(chunk));
+    for (const row of rows) {
+      found.set(row.event_id, {
+        exists: true,
+        sourceKey: row.source_key,
+        hasText: row.has_text !== 0,
+        hasSubjects: row.has_subjects !== 0,
+        hasAttachments: row.has_attachments !== 0,
+        hasMetadata: row.has_metadata !== 0,
+      });
+    }
+  }
+  for (const id of missingIds) {
+    storeEntry(
+      id,
+      found.get(id) ?? {
+        exists: false,
+        sourceKey: null,
+        hasText: false,
+        hasSubjects: false,
+        hasAttachments: false,
+        hasMetadata: false,
+      },
+    );
+  }
+}
+
 /** Necessary source-level permission; record fields are still checked separately. */
 function grantAllowsScope(grant: SourceGrant | null, scope: SourceReadScope, model: ModelDestination | undefined): boolean {
   const judge = scope.port === undefined ? undefined : judgePorts.get(scope.port);
@@ -943,6 +1281,78 @@ export function sourceEventsAllowed(
   if (denied.length > 0 && classesOfEvents(db, ids).some(
     (name) => denied.includes(name),
   )) return false;
+
+  // Owner-only snapshot-cached fast-path. Scoped (non-owner) readers never enter
+  // so hidden grant changes cannot alter their SQL statement or row footprint.
+  if (scope.owner && !scope.model && scope.port === undefined) {
+    const snapshot = getOwnerSourceSnapshot(db);
+    if (snapshot.policyEpoch === 0) return true;
+    if (ids.length === 0) return true;
+    const purpose = scope.purpose ?? "recall";
+    if (!snapshot.tooManyGrants && (SOURCE_PURPOSES as readonly string[]).includes(purpose)) {
+      const summary = getOwnerSourcePolicySummary(db, purpose);
+      if (summary.deniedByGrantStatus !== null) {
+        for (const id of ids) {
+          if (summary.deniedByGrantStatus.has(id)) return false;
+        }
+      }
+      const uncached: string[] = [];
+      for (const id of ids) {
+        if (!snapshot.eventMeta.has(id)) uncached.push(id);
+      }
+      if (uncached.length > 0) {
+        loadOwnerEventMetaBatch(db, snapshot, uncached);
+      }
+      let rawFieldsStmt: ReturnType<Database["query"]> | undefined;
+      for (const id of ids) {
+        const meta = snapshot.eventMeta.get(id);
+        if (meta === undefined || !meta.exists) return false;
+        if (meta.sourceKey === null) continue;
+        if (summary.fullAllowGrants.has(meta.sourceKey)) continue;
+        const missing = summary.restrictedFieldGrants.get(meta.sourceKey);
+        if (missing === undefined) {
+          if (summary.corruptGrantKeys.has(meta.sourceKey)) {
+            // Preserve exact SourceGrantError("source_policy_corrupt") throw.
+            if (scope.grantOf === undefined) inspectSourceGrant(db, meta.sourceKey);
+            else scope.grantOf(meta.sourceKey);
+          }
+          return false;
+        }
+        let checkSubjects = false;
+        let checkAttachments = false;
+        let checkMetadata = false;
+        for (const field of missing) {
+          if (field === "text") {
+            if (meta.hasText) return false;
+          } else if (field === "subjects") {
+            if (meta.hasSubjects) checkSubjects = true;
+          } else if (field === "attachments") {
+            if (meta.hasAttachments) checkAttachments = true;
+          } else if (field === "metadata") {
+            if (meta.hasMetadata) checkMetadata = true;
+          }
+        }
+        if (checkSubjects || checkAttachments || checkMetadata) {
+          rawFieldsStmt ??= db.query(
+            "SELECT subjects, attachments, metadata FROM events WHERE event_id = ?",
+          );
+          const raw = rawFieldsStmt.get(id) as
+            | { subjects: string; attachments: string; metadata: string }
+            | null;
+          if (raw === null) return false;
+          if (
+            (checkSubjects && Object.keys(JSON.parse(raw.subjects) as object).length > 0) ||
+            (checkAttachments && Object.keys(JSON.parse(raw.attachments) as object).length > 0) ||
+            (checkMetadata && Object.keys(JSON.parse(raw.metadata) as object).length > 0)
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+  }
+
   // Historical compatibility supplies no consent for a configured judge.
   if (sourcePolicyEpoch(db) === 0) return scope.port === undefined || !judgePorts.has(scope.port);
   const local = isLocalSourcePort(scope.port);
@@ -1089,8 +1499,8 @@ function sourcePolicyServingSql(
     return { sql: "0", bindings: [] };
   }
   // Owner fast-path: inspect the small source_grants table once per query and
-  // avoid 6 correlated json_each() scans per candidate row when every active
-  // eligible grant permits all four event fields. Scoped readers never enter
+  // avoid 6 correlated json_each() scans per candidate row even when active
+  // grants omit optional fields such as attachments. Scoped readers never enter
   // this branch so hidden grants cannot alter their statement/row footprint.
   if (scope.owner) {
     const grantRows = db
@@ -1100,6 +1510,7 @@ function sourcePolicyServingSql(
       .all();
     if (grantRows.length <= 256) {
       const fullyAllowedKeys: string[] = [];
+      const partialGroups = new Map<string, { missing: (typeof SOURCE_FIELDS)[number][]; keys: string[] }>();
       let fallbackToFullSql = false;
       for (const row of grantRows) {
         if (row.status !== "active") continue;
@@ -1125,26 +1536,58 @@ function sourcePolicyServingSql(
               : SENSITIVITY_ORDER.private;
         if (ceiling !== null && floorOrder > ceiling) continue;
         const allowedFields = parsed["allowed_fields"];
-        if (
-          Array.isArray(allowedFields) &&
-          SOURCE_FIELDS.every((field) => allowedFields.includes(field))
-        ) {
-          fullyAllowedKeys.push(row.source_key);
-        } else {
+        if (!Array.isArray(allowedFields)) {
           fallbackToFullSql = true;
           break;
         }
+        const missing = SOURCE_FIELDS.filter((field) => !allowedFields.includes(field));
+        if (missing.length === 0) {
+          fullyAllowedKeys.push(row.source_key);
+        } else {
+          const groupKey = missing.join(",");
+          let group = partialGroups.get(groupKey);
+          if (group === undefined) {
+            group = { missing, keys: [] };
+            partialGroups.set(groupKey, group);
+          }
+          group.keys.push(row.source_key);
+        }
       }
       if (!fallbackToFullSql) {
-        if (fullyAllowedKeys.length === 0) {
+        if (fullyAllowedKeys.length === 0 && partialGroups.size === 0) {
           return {
             sql: "NOT EXISTS (SELECT 1 FROM source_event_bindings AS b WHERE b.event_id = events.event_id)",
             bindings: [],
           };
         }
+        if (partialGroups.size === 0) {
+          return {
+            sql: `NOT EXISTS (SELECT 1 FROM source_event_bindings AS b WHERE b.event_id = events.event_id AND b.source_key NOT IN (${placeholders(fullyAllowedKeys.length)}))`,
+            bindings: fullyAllowedKeys,
+          };
+        }
+        const allowedBranches: string[] = [];
+        const branchBindings: (string | number)[] = [];
+        if (fullyAllowedKeys.length > 0) {
+          allowedBranches.push(`b.source_key IN (${placeholders(fullyAllowedKeys.length)})`);
+          branchBindings.push(...fullyAllowedKeys);
+        }
+        for (const group of partialGroups.values()) {
+          const emptyChecks = group.missing.map((field) =>
+            field === "text"
+              ? "length(events.text) = 0"
+              : field === "metadata"
+                ? "(SELECT count(*) FROM json_each(events.metadata)) = 0"
+                : `json_array_length(events.${field}) = 0`,
+          );
+          allowedBranches.push(
+            `(b.source_key IN (${placeholders(group.keys.length)}) AND ${emptyChecks.join(" AND ")})`,
+          );
+          branchBindings.push(...group.keys);
+        }
         return {
-          sql: `NOT EXISTS (SELECT 1 FROM source_event_bindings AS b WHERE b.event_id = events.event_id AND b.source_key NOT IN (${placeholders(fullyAllowedKeys.length)}))`,
-          bindings: fullyAllowedKeys,
+          sql: `NOT EXISTS (SELECT 1 FROM source_event_bindings AS b WHERE b.event_id = events.event_id AND NOT (${allowedBranches.join(" OR ")}))`,
+          bindings: branchBindings,
         };
       }
     }

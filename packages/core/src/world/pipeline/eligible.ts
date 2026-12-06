@@ -1,4 +1,5 @@
 import { groundingDigest, validateWorldAdmissionProofs, witnessEventIds, type GroundingReadCache } from "../../claims/world-grounding";
+import { mintOccurrenceId } from "../../claims/occurrences";
 import { authorize, OWNER } from "../../agents";
 import type { Database } from "bun:sqlite";
 import { compareRfc3339 } from "../../agents/time";
@@ -6,7 +7,7 @@ import { semanticKey, supportKey } from "../../claims/claim-v2-keys";
 import { fromClaimV2SemanticRow } from "../../claims/claim-v2-rows";
 import { ClaimError } from "../../claims/errors";
 import { isRegisteredPredicate } from "../../claims/predicates";
-import { rawSubjectNamespace, type ClaimMeaning, type ClaimV2Assertion, type ClaimV2Semantic } from "../../contracts/claim-v2";
+import { rawSubjectNamespace, type ClaimMeaning, type ClaimV2Assertion, type ClaimV2Semantic, type QualifiedSuppliedRef, type RawSubjectRef } from "../../contracts/claim-v2";
 import type { CaptureEvent } from "../../contracts/event";
 import type { ClaimKind } from "../../contracts/proposal";
 import { isUtf16TextBoundary } from "../../contracts/producer-v2";
@@ -24,14 +25,15 @@ import { eventDecision, readServableEvents, type ServableEvent } from "../../ser
 import type { ServeContext } from "../../serving/types";
 import type { WorldValidQuery } from "../../serving/world-view";
 import { canonicalJson } from "../../util/hash";
+import { isUlid } from "../../util/ulid";
 import { assertionEndpoints } from "../allocation";
 import { AUTHORITY_CLAIM_MIN_ROOTS, hasAuthorityTerm, heldUntilCorroborated, IDENTITY_PREDICATES } from "../corroboration";
 import { knownState, knownSupportSql, type KnownCutoff } from "../known/cutoff";
 import { charge, chargeBytes, WORLD_CLAIM_VERIFICATION_LIMIT, WorldClaimBudgetError, WorldProjectionBudgetError, type ReadBudget } from "./frame";
 
 const MAX_SUPPORTS = 32;
-const OWNER_CACHE_MAX = 512;
-const PURE_PARSE_CACHE_MAX = 512;
+const OWNER_CACHE_MAX = 8_192;
+const PURE_PARSE_CACHE_MAX = 8_192;
 type SqlPredicate = { sql: string; bindings: (string | number)[] };
 type CachedEventLookup = {
   readonly content_hash: string;
@@ -58,6 +60,9 @@ type ReadReuse = {
   readonly servableEvents: Map<string, ServableEvent | null>;
   readonly eventDecisions: Map<string, boolean>;
   readonly v1EndpointProofs: Map<string, boolean>;
+  readonly groundingReads: GroundingReadCache;
+  readonly supportCounts: Map<string, number>;
+  readonly heldClaims: Map<string, boolean>;
 };
 const groundingReads = new WeakMap<ReadBudget, GroundingReadCache>();
 const txReadReuse = new WeakMap<ReadBudget, WeakMap<Database, ReadReuse>>();
@@ -209,6 +214,9 @@ function createReadReuse(db: Database): ReadReuse {
     servableEvents: new Map(),
     eventDecisions: new Map(),
     v1EndpointProofs: new Map(),
+    groundingReads: new Map(),
+    supportCounts: new Map(),
+    heldClaims: new Map(),
   };
 }
 
@@ -582,7 +590,12 @@ export function eligibleWorldClaim(
     }
     const rawPurpose = ctx.sourcePurpose ?? "recall";
     const cachePurpose = ownerCache.deriveMatchesRecall && rawPurpose === "derive" ? "recall" : rawPurpose;
-    const ownerKey = canonicalJson([claimId, ctx.principal.grant, cachePurpose, valid, options]);
+    const ownerKey =
+      ctx.principal.grant === OWNER.grant &&
+      valid.kind === "all" &&
+      options.includeInactive === undefined
+        ? `owner|${cachePurpose}|${options.historical ? 1 : 0}|${claimId}|${options.supportKeys === undefined ? "*" : options.supportKeys.join(",")}`
+        : canonicalJson([claimId, ctx.principal.grant, cachePurpose, valid, options]);
     const hit = ownerCache.entries.get(ownerKey);
     if (hit !== undefined) {
       chargeBytes(budget, hit.bytes);
@@ -600,6 +613,86 @@ export function eligibleWorldClaim(
   // An exhausted budget never becomes a cached proof or a false absence.
   cache?.set(key, item);
   return item;
+}
+
+function isQualifiedSuppliedRef(ref: RawSubjectRef): ref is QualifiedSuppliedRef {
+  if (
+    typeof ref !== "object" ||
+    ref === null ||
+    Object.keys(ref).length !== 3 ||
+    ref.kind !== "supplied" ||
+    !Object.hasOwn(ref, "namespace") ||
+    typeof ref.id !== "string" ||
+    ref.id.length === 0
+  ) {
+    return false;
+  }
+  const namespace = (ref as QualifiedSuppliedRef).namespace;
+  return (
+    typeof namespace === "object" &&
+    namespace !== null &&
+    Object.keys(namespace).length === 2 &&
+    typeof namespace.connector_id === "string" &&
+    namespace.connector_id.length > 0 &&
+    typeof namespace.source_key === "string" &&
+    isUlid(namespace.source_key)
+  );
+}
+
+/**
+ * Exact reuse-backed equivalent of `validateWorldEndpointProofs` for v1 source
+ * admissions: avoids re-querying `events` and `source_event_bindings` or
+ * re-running `eventFromRow` when `reuse` already holds verified events.
+ */
+function validateV1SourceEndpointsWithReuse(
+  db: Database,
+  semantic: ClaimV2Assertion,
+  endpoints: readonly RawSubjectRef[],
+  sourceKey: string,
+  reuse: ReadReuse,
+): boolean {
+  const allAnchors = [...semantic.anchors, ...semantic.perspective.anchors];
+  const cited: { anchor: (typeof allAnchors)[number]; event: CaptureEvent; sourceKey: string | null }[] = [];
+  for (let i = 0; i < allAnchors.length; i += 1) {
+    const anchor = allAnchors[i]!;
+    const stored = lookupEventVerified(db, anchor.event_id, reuse);
+    if (stored === null || stored.identity === null) return false;
+    cited.push({ anchor, event: stored.identity, sourceKey: stored.source_key });
+  }
+  for (let i = 0; i < endpoints.length; i += 1) {
+    const ref = endpoints[i]!;
+    if (ref.kind === "supplied") {
+      if (!isQualifiedSuppliedRef(ref)) return false;
+      const found = cited.some(
+        ({ event, sourceKey: evSourceKey }) =>
+          ref.namespace.source_key === sourceKey &&
+          event.connector_id === ref.namespace.connector_id &&
+          evSourceKey === ref.namespace.source_key &&
+          event.subjects.some((subject) => subject.subject_id === ref.id),
+      );
+      if (!found) return false;
+      continue;
+    }
+    const matched = cited.some(
+      ({ anchor, event }) =>
+        mintOccurrenceId(
+          {
+            connector_id: event.connector_id,
+            source_record_id: event.source_record_id,
+            event_id: event.event_id,
+            content_hash_version: event.content_hash_version,
+            content_hash: event.content_hash,
+            text_hash: event.text_hash,
+            origin_binding: event.origin_binding,
+            accepted_at: "",
+          },
+          sourceKey,
+          anchor,
+        ) === ref.id,
+    );
+    if (!matched) return false;
+  }
+  return true;
 }
 
 function cachedKnownSupportSql(ctx: ServeContext, cutoff: KnownCutoff | undefined, reuse: ReadReuse | undefined): SqlPredicate {
@@ -728,7 +821,7 @@ function readEligibleWorldClaim(
     // Registration must not turn an older, unqualified admission into a fact
     // about a person. Native owner evidence is verified by the normal path below.
     if (semantic.predicate === "person.interest" && !qualifiedPersonInterest(admission.semantic, row.support_origin === "native_owner")) continue;
-    let cache = groundingReads.get(budget);
+    let cache = reuse !== undefined ? reuse.groundingReads : groundingReads.get(budget);
     if (cache === undefined) { cache = new Map(); groundingReads.set(budget, cache); }
     let grounding: readonly { event_id: string; event_content_hash: string }[];
     const sourceKeyForProof = row.support_origin === "native_owner" ? null : row.source_key;
@@ -745,6 +838,17 @@ function readEligibleWorldClaim(
         : null;
     if (v1ProofKey !== null && reuse!.v1EndpointProofs.has(v1ProofKey)) {
       if (!reuse!.v1EndpointProofs.get(v1ProofKey)) continue;
+      grounding = [];
+    } else if (v1ProofKey !== null && reuse !== undefined) {
+      const ok = validateV1SourceEndpointsWithReuse(
+        ctx.db,
+        admission.semantic,
+        endpoints,
+        sourceKeyForProof!,
+        reuse,
+      );
+      reuse.v1EndpointProofs.set(v1ProofKey, ok);
+      if (!ok) continue;
       grounding = [];
     } else {
       try {
@@ -882,8 +986,33 @@ function readEligibleWorldClaim(
       if (!rawHasNative && rawSourceKeys.size < AUTHORITY_CLAIM_MIN_ROOTS && (rawHasBodyTerm || isAuthoritySemantic)) return null;
     } else if (options.cutoff !== undefined) {
       if (heldUntilCorroborated(ctx.db, claimId, permitted) || heldUntilCorroborated(ctx.db, claimId, cachedKnownSupportSql(ctx, undefined, reuse))) return null;
-    } else if (!rawHasNative && rawSourceKeys.size < AUTHORITY_CLAIM_MIN_ROOTS && heldUntilCorroborated(ctx.db, claimId, permitted)) {
-      return null;
+    } else if (!rawHasNative && rawSourceKeys.size < AUTHORITY_CLAIM_MIN_ROOTS) {
+      if (ownerFastPath && reuse !== undefined) {
+        const heldKey = `${supportScopeKey(ctx, undefined)}\0${claimId}`;
+        const cachedHeld = reuse.heldClaims.get(heldKey);
+        if (cachedHeld !== undefined) {
+          if (cachedHeld) return null;
+        } else {
+          let totalSupports = reuse.supportCounts.get(claimId);
+          if (totalSupports === undefined) {
+            totalSupports =
+              ctx.db
+                .query<{ n: number }, [string]>(
+                  "SELECT count(*) AS n FROM claim_v2_support WHERE claim_id = ?",
+                )
+                .get(claimId)?.n ?? 0;
+            reuse.supportCounts.set(claimId, totalSupports);
+          }
+          const held =
+            !rawHasBodyTerm && !isAuthoritySemantic && totalSupports <= supportRows.length
+              ? false
+              : heldUntilCorroborated(ctx.db, claimId, permitted);
+          reuse.heldClaims.set(heldKey, held);
+          if (held) return null;
+        }
+      } else if (heldUntilCorroborated(ctx.db, claimId, permitted)) {
+        return null;
+      }
     }
   }
   return supports.length === 0

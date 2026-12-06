@@ -346,6 +346,12 @@ CREATE INDEX IF NOT EXISTS claims_world_pending_idx
   WHERE status = 'live' AND receipt_id IS NULL;
 `;
 
+const CLAIMS_OWNER_CORRECTION_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS claims_owner_correction_idx
+  ON claims(authority)
+  WHERE authority = 'owner_correction';
+`;
+
 const SEARCH_DOCUMENTS_INDEXES_SQL = `
 CREATE INDEX IF NOT EXISTS search_documents_scope_doc_idx
   ON search_documents(scope, doc_id);
@@ -371,8 +377,14 @@ function ensurePerformanceIndexes(db: Database): void {
   if (tableExists(db, "events")) {
     db.exec(EVENTS_OCCURRED_INSTANT_INDEX_SQL);
   }
-  if (tableExists(db, "claims") && tableColumns(db, "claims").includes("receipt_id")) {
-    db.exec(CLAIMS_WORLD_PENDING_INDEX_SQL);
+  if (tableExists(db, "claims")) {
+    const claimCols = tableColumns(db, "claims");
+    if (claimCols.includes("receipt_id")) {
+      db.exec(CLAIMS_WORLD_PENDING_INDEX_SQL);
+    }
+    if (claimCols.includes("authority")) {
+      db.exec(CLAIMS_OWNER_CORRECTION_INDEX_SQL);
+    }
   }
   if (tableExists(db, "search_documents")) {
     db.exec(SEARCH_DOCUMENTS_INDEXES_SQL);

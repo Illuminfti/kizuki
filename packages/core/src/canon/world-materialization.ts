@@ -5,22 +5,26 @@ import { parseFrontmatter } from "../vault/frontmatter";
 import { hashBytes, ABSENT_PAGE_HASH } from "../vault/write";
 import { isWorldCanonReceipt, type RetainedWorldCanonReceipt } from "./world-receipt";
 import type { Database } from "bun:sqlite";
-import { OWNER } from "../agents";
+import { denyClassesOf, OWNER } from "../agents";
 import { SENSITIVITY_ORDER, isSensitivity } from "../agents/types";
 import { getClaim } from "../claims/store";
 import type { ClaimVisibility } from "../claims/visibility";
 import { semanticKey } from "../claims/claim-v2-keys";
 import { readClaimV2Semantic } from "../claims/claim-v2-commit";
+import { isRegisteredPredicate } from "../claims/predicates";
 import { rawSubjectNamespace, type ClaimV2Assertion, type RawSubjectRef } from "../contracts/claim-v2";
 import { AUTHORITY_TIERS, type AuthorityTier, type Claim } from "../contracts/proposal";
-import { activeWorldRegistry } from "../contracts/world-vocabulary";
+import { activeWorldRegistry, getWorldVocabularySpec } from "../contracts/world-vocabulary";
 import type { PageType } from "../vault/schema";
 import type { WorldAdmission } from "../contracts/world-admission";
+import { getOwnerSourcePolicySummary, type OwnerSourcePolicySummary } from "../ledger/source-grants";
+import { tableExists } from "../ledger/schema";
 import { canonicalJson, sha256Hex } from "../util/hash";
+import { assertionEndpoints } from "../world/allocation";
 import { eligibleWorldClaim, type Eligible, type EligibleSupport, type ReadBudget } from "../world/projection";
 import { retainedWorldClaimForReceipt } from "../world/pipeline/eligible";
 import { authorizedSupportSql } from "../world/policy-sql";
-import { heldClaimSql } from "../world/corroboration";
+import { hasAuthorityTerm, heldClaimSql, IDENTITY_PREDICATES } from "../world/corroboration";
 import type { ServeContext } from "../serving/types";
 import type { WorldClaimBasis } from "./world-receipt";
 import { CanonWriteError } from "./errors";
@@ -255,6 +259,926 @@ export function worldBasisAllowed(ctx: ServeContext, basis: readonly WorldClaimB
       return basisItemMatches(eligible, item);
     });
   } catch { return false; }
+}
+
+const WALK_WORLD_BYTE_LIMIT = 2 * 1024 * 1024;
+const WALK_ADMISSION_MAX_BYTES = 524_288;
+const WALK_MAX_SUPPORTS = 32;
+const WALK_FLAT_SCAN_CLAIM_THRESHOLD = 1_000;
+let identityPredicateSet: Set<string> | undefined;
+function getIdentityPredicateSet(): Set<string> {
+  return (identityPredicateSet ??= new Set<string>(IDENTITY_PREDICATES));
+}
+const AUTHORITY_TERM_RE = /owner|agent|assistant|grant|permission|authoriz|authoris|access|polic|admin|credential|audit|revok/i;
+const ASCII_ONLY_RE = /^[\x00-\x7f]*$/;
+const RENDERING_BODY_PREFIX = '"rendering":{"body":"';
+const RENDERING_BODY_SUFFIX = '","frontmatter":';
+const WORLD_ADMISSION_HASH_PREFIX = "kizuki.world-canon-admission/v1\0";
+
+const sharedWalkSha256 =
+  typeof Bun !== "undefined" && typeof Bun.CryptoHasher === "function"
+    ? new Bun.CryptoHasher("sha256")
+    : null;
+
+function fastSha256(input: string): string {
+  if (sharedWalkSha256 !== null) {
+    sharedWalkSha256.update(input);
+    return sharedWalkSha256.digest("hex");
+  }
+  return sha256Hex(input);
+}
+
+function fastSha256Two(prefix: string, body: string): string {
+  if (sharedWalkSha256 !== null) {
+    sharedWalkSha256.update(prefix);
+    sharedWalkSha256.update(body);
+    return sharedWalkSha256.digest("hex");
+  }
+  return sha256Hex(prefix + body);
+}
+
+export interface WalkLiveEventFact {
+  readonly sourceKey: string | null;
+  readonly contentHash: string;
+  readonly sensitivityHint: string | null;
+  readonly origin: "external" | "self";
+  readonly badField: boolean;
+}
+
+export interface WorldWalkBasesInput {
+  readonly bases: readonly (readonly WorldClaimBasis[])[];
+  readonly liveEvents: ReadonlyMap<string, WalkLiveEventFact>;
+  readonly sourcePolicy?: OwnerSourcePolicySummary;
+  readonly triggersIntact?: boolean;
+  /** Pre-fetched support events keyed by support_key (optional; loaded if omitted). */
+  readonly supportEventsByKey?: ReadonlyMap<string, SupportEventTuple | SupportEventTuple[]>;
+}
+
+export type SupportEventTuple = readonly [eventId: string, contentHash: string];
+
+function isCanonicalUintString(s: string): boolean {
+  const len = s.length;
+  if (len === 0) return false;
+  const c0 = s.charCodeAt(0);
+  if (len === 1) return c0 >= 48 && c0 <= 57;
+  if (c0 < 49 || c0 > 57) return false;
+  for (let i = 1; i < len; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
+/**
+ * Zero-regex fast path for canonical sorted anchor JSON arrays (1..N anchors).
+ * Returns null if the JSON is non-canonical or unsorted so caller falls back to JSON.parse + sort.
+ */
+function encodeCanonicalAnchorsFast(anchorsJson: string): string | null {
+  const len = anchorsJson.length;
+  if (len < 30 || anchorsJson.charCodeAt(0) !== 91 || anchorsJson.charCodeAt(len - 1) !== 93) {
+    return null;
+  }
+  // Fast single-anchor path (no loop, no order tracking).
+  if (anchorsJson.charCodeAt(1) !== 123 || anchorsJson.indexOf('{"end_utf16":', 1) !== 1) {
+    return null;
+  }
+  const c1First = anchorsJson.indexOf(',"event_id":"', 14);
+  if (c1First <= 14) return null;
+  const endStrFirst = anchorsJson.slice(14, c1First);
+  if (!isCanonicalUintString(endStrFirst)) return null;
+  const idStartFirst = c1First + 13;
+  const c2First = anchorsJson.indexOf('","start_utf16":', idStartFirst);
+  if (c2First <= idStartFirst) return null;
+  const evIdFirst = anchorsJson.slice(idStartFirst, c2First);
+  if (evIdFirst.includes('"') || evIdFirst.includes("\\")) return null;
+  const stStartFirst = c2First + 16;
+  const c3First = anchorsJson.indexOf("}", stStartFirst);
+  if (c3First <= stStartFirst) return null;
+  const startStrFirst = anchorsJson.slice(stStartFirst, c3First);
+  if (!isCanonicalUintString(startStrFirst)) return null;
+  let pos = c3First + 1;
+  if (pos === len - 1) {
+    return `1:1${evIdFirst.length}:${evIdFirst}${startStrFirst.length}:${startStrFirst}${endStrFirst.length}:${endStrFirst}`;
+  }
+  if (anchorsJson.charCodeAt(pos) !== 44) return null;
+  pos += 1;
+  let count = 1;
+  let body = `${evIdFirst.length}:${evIdFirst}${startStrFirst.length}:${startStrFirst}${endStrFirst.length}:${endStrFirst}`;
+  let prevId = evIdFirst;
+  let prevStart = +startStrFirst;
+  let prevEnd = +endStrFirst;
+  while (pos < len - 1) {
+    if (
+      anchorsJson.charCodeAt(pos) !== 123 ||
+      anchorsJson.indexOf('{"end_utf16":', pos) !== pos
+    ) {
+      return null;
+    }
+    pos += 13;
+    const c1 = anchorsJson.indexOf(',"event_id":"', pos);
+    if (c1 <= pos) return null;
+    const endStr = anchorsJson.slice(pos, c1);
+    if (!isCanonicalUintString(endStr)) return null;
+    pos = c1 + 13;
+    const c2 = anchorsJson.indexOf('","start_utf16":', pos);
+    if (c2 <= pos) return null;
+    const evId = anchorsJson.slice(pos, c2);
+    if (evId.includes('"') || evId.includes("\\")) return null;
+    pos = c2 + 16;
+    const c3 = anchorsJson.indexOf("}", pos);
+    if (c3 <= pos) return null;
+    const startStr = anchorsJson.slice(pos, c3);
+    if (!isCanonicalUintString(startStr)) return null;
+    pos = c3 + 1;
+    const startNum = +startStr;
+    const endNum = +endStr;
+    if (
+      evId < prevId ||
+      (evId === prevId && (startNum < prevStart || (startNum === prevStart && endNum < prevEnd)))
+    ) {
+      return null;
+    }
+    prevId = evId;
+    prevStart = startNum;
+    prevEnd = endNum;
+    body += `${evId.length}:${evId}${startStr.length}:${startStr}${endStr.length}:${endStr}`;
+    count += 1;
+    if (pos < len - 1) {
+      if (anchorsJson.charCodeAt(pos) !== 44) return null;
+      pos += 1;
+    }
+  }
+  const countStr = String(count);
+  return `${countStr.length}:${countStr}${body}`;
+}
+
+function fastSupportKeyMatches(
+  expectedSupportKey: string,
+  semanticKeyVal: string,
+  sourceKey: string,
+  sourceKeyByteLen: number,
+  grantRevision: number,
+  se: SupportEventTuple | SupportEventTuple[],
+  anchorsJson: string,
+): boolean {
+  const isSingleEvent = typeof se[0] === "string";
+  const gr = String(grantRevision);
+  const srcLen = sourceKeyByteLen;
+  const fastAnchors = encodeCanonicalAnchorsFast(anchorsJson);
+  if (fastAnchors !== null) {
+    if (isSingleEvent) {
+      const evId = (se as SupportEventTuple)[0];
+      const evHash = (se as SupportEventTuple)[1];
+      const enc = `23:kizuki.claim/v2#support${semanticKeyVal.length}:${semanticKeyVal}${srcLen}:${sourceKey}${gr.length}:${gr}1:1${evId.length}:${evId}${evHash.length}:${evHash}${fastAnchors}`;
+      return fastSha256(enc) === expectedSupportKey;
+    }
+    const evs = se as SupportEventTuple[];
+    const sortedEvs =
+      evs.length <= 1
+        ? evs
+        : [...evs].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const evCountStr = String(sortedEvs.length);
+    let enc = `23:kizuki.claim/v2#support${semanticKeyVal.length}:${semanticKeyVal}${srcLen}:${sourceKey}${gr.length}:${gr}${evCountStr.length}:${evCountStr}`;
+    for (let i = 0; i < sortedEvs.length; i += 1) {
+      const ev = sortedEvs[i]!;
+      enc += `${ev[0].length}:${ev[0]}${ev[1].length}:${ev[1]}`;
+    }
+    enc += fastAnchors;
+    return fastSha256(enc) === expectedSupportKey;
+  }
+  let anchors: unknown;
+  try {
+    anchors = JSON.parse(anchorsJson);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(anchors) || anchors.length === 0) return false;
+  const evs: SupportEventTuple[] = isSingleEvent ? [se as SupportEventTuple] : (se as SupportEventTuple[]);
+  const sortedEvs =
+    evs.length <= 1
+      ? evs
+      : [...evs].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const sortedAnchors: { event_id: string; start_utf16: number; end_utf16: number }[] = [];
+  for (let i = 0; i < anchors.length; i += 1) {
+    const a = anchors[i] as { event_id?: unknown; start_utf16?: unknown; end_utf16?: unknown } | null;
+    if (
+      a === null ||
+      typeof a !== "object" ||
+      typeof a.event_id !== "string" ||
+      typeof a.start_utf16 !== "number" ||
+      typeof a.end_utf16 !== "number"
+    ) {
+      return false;
+    }
+    sortedAnchors.push({ event_id: a.event_id, start_utf16: a.start_utf16, end_utf16: a.end_utf16 });
+  }
+  if (sortedAnchors.length > 1) {
+    sortedAnchors.sort(
+      (a, b) =>
+        (a.event_id < b.event_id ? -1 : a.event_id > b.event_id ? 1 : 0) ||
+        a.start_utf16 - b.start_utf16 ||
+        a.end_utf16 - b.end_utf16,
+    );
+  }
+  const evCountStr = String(sortedEvs.length);
+  const ancCountStr = String(sortedAnchors.length);
+  let enc = `23:kizuki.claim/v2#support${semanticKeyVal.length}:${semanticKeyVal}${srcLen}:${sourceKey}${gr.length}:${gr}${evCountStr.length}:${evCountStr}`;
+  for (let i = 0; i < sortedEvs.length; i += 1) {
+    const ev = sortedEvs[i]!;
+    enc += `${ev[0].length}:${ev[0]}${ev[1].length}:${ev[1]}`;
+  }
+  enc += `${ancCountStr.length}:${ancCountStr}`;
+  for (let i = 0; i < sortedAnchors.length; i += 1) {
+    const a = sortedAnchors[i]!;
+    const st = String(a.start_utf16);
+    const en = String(a.end_utf16);
+    enc += `${a.event_id.length}:${a.event_id}${st.length}:${st}${en.length}:${en}`;
+  }
+  return fastSha256(enc) === expectedSupportKey;
+}
+
+function fastBodyHasAuthorityTerm(admissionStr: string): boolean {
+  const start = admissionStr.indexOf(RENDERING_BODY_PREFIX);
+  if (start >= 0) {
+    const bodyStart = start + RENDERING_BODY_PREFIX.length;
+    const end = admissionStr.indexOf(RENDERING_BODY_SUFFIX, bodyStart);
+    if (end >= bodyStart) {
+      const slice = admissionStr.slice(bodyStart, end);
+      // Unescaped body string: direct regex check without JSON.parse.
+      if (!slice.includes("\\")) return AUTHORITY_TERM_RE.test(slice);
+    }
+  }
+  if (!AUTHORITY_TERM_RE.test(admissionStr)) return false;
+  try {
+    const body = (JSON.parse(admissionStr) as { rendering?: { body?: unknown } })?.rendering?.body;
+    return typeof body === "string" && hasAuthorityTerm(body);
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Batched owner-only equivalent of calling `worldBasisAllowed(ctx, basis, false)`
+ * across every v2 world page in a walk. Keeps per-page ReadBudget byte caps,
+ * verifies admission hashes, support keys, live event identity, source policy,
+ * semantic allocations, and delegates any non-canonical, native, v2-grounded,
+ * person.interest, authority-hold, or suspect row to exact `worldBasisAllowed`.
+ */
+export function worldBasesAllowedForWalk(
+  ctx: ServeContext,
+  input: WorldWalkBasesInput,
+): boolean[] {
+  const { bases, liveEvents } = input;
+  if (bases.length === 0) return [];
+  const fallbackAll = (): boolean[] =>
+    bases.map((basis) => worldBasisAllowed(ctx, basis, false));
+
+  // Strict owner-only unconstrained guard: scoped readers never enter.
+  if (
+    ctx.principal.kind !== "owner" ||
+    ctx.selection !== undefined ||
+    ctx.principal.grant.ceiling !== "private" ||
+    ctx.principal.grant.types !== null ||
+    ctx.principal.grant.subjects !== null ||
+    ctx.principal.grant.since !== null ||
+    ctx.principal.grant.until !== null ||
+    denyClassesOf(ctx.principal.grant).length > 0 ||
+    input.triggersIntact === false
+  ) {
+    return fallbackAll();
+  }
+
+  const db = ctx.db;
+  if (
+    !tableExists(db, "claims") ||
+    !tableExists(db, "claim_v2_semantics") ||
+    !tableExists(db, "claim_v2_support") ||
+    !tableExists(db, "claim_v2_support_events") ||
+    !tableExists(db, "semantic_allocations") ||
+    !tableExists(db, "semantic_bindings")
+  ) {
+    return fallbackAll();
+  }
+
+  const purpose = ctx.sourcePurpose ?? "recall";
+  const sourcePolicy = input.sourcePolicy ?? getOwnerSourcePolicySummary(db, purpose);
+  if (sourcePolicy.tooManyGrants) return fallbackAll();
+
+  type ClaimSemRow = readonly [
+    claimId: string,
+    status: string,
+    isWorldTyped: number,
+    semanticKey: string | null,
+    discriminator: string | null,
+    predicate: string | null,
+    objectKind: string | null,
+    subjectKind: string | null,
+    subjectId: string | null,
+    payloadOk: number,
+  ];
+  type SupTuple = readonly [
+    claimId: string,
+    supportKey: string,
+    supportOrigin: string,
+    sourceKey: string,
+    grantRevision: number,
+    admission: string,
+    anchors: string,
+  ];
+  type BindingTuple = readonly [
+    handleId: string,
+    rawKind: string,
+    rawNamespace: string,
+    rawId: string,
+  ];
+  interface ClaimWalkSlot {
+    live: boolean;
+    semKey: string | null;
+    discriminator: string | null;
+    predicate: string | null;
+    objectKind: string | null;
+    subjectKind: string | null;
+    subjectId: string | null;
+    payloadOk: number;
+    supCount: number;
+    hasNative: boolean;
+    firstSrc: string | null;
+    hasTwoRoots: boolean;
+    hasBodyAuthority: boolean;
+    hasAnyAuthorityTerm: boolean;
+  }
+  interface SupportWalkSlot {
+    sup: SupTuple | undefined;
+    se: SupportEventTuple | SupportEventTuple[] | undefined;
+    allocs: string | string[] | undefined;
+  }
+
+  // Pre-allocate exactly two lookup tables (claims + supports) once from `bases`,
+  // avoiding repeated hash-table growth across SQL table scans.
+  const claimSlots = new Map<string, ClaimWalkSlot>();
+  const supportSlots = new Map<string, SupportWalkSlot>();
+  for (let i = 0; i < bases.length; i += 1) {
+    const basis = bases[i]!;
+    for (let j = 0; j < basis.length; j += 1) {
+      const item = basis[j]!;
+      if (!claimSlots.has(item.claim_id)) {
+        claimSlots.set(item.claim_id, {
+          live: false,
+          semKey: null,
+          discriminator: null,
+          predicate: null,
+          objectKind: null,
+          subjectKind: null,
+          subjectId: null,
+          payloadOk: 0,
+          supCount: 0,
+          hasNative: false,
+          firstSrc: null,
+          hasTwoRoots: false,
+          hasBodyAuthority: false,
+          hasAnyAuthorityTerm: false,
+        });
+      }
+      for (let k = 0; k < item.supports.length; k += 1) {
+        const sk = item.supports[k]!.support_key;
+        if (!supportSlots.has(sk)) {
+          supportSlots.set(sk, { sup: undefined, se: undefined, allocs: undefined });
+        }
+      }
+    }
+  }
+  if (claimSlots.size === 0) return bases.map(() => true);
+
+  const bindingByHandle = new Map<string, BindingTuple>();
+  const recordSupportOnClaim = (slot: ClaimWalkSlot, row: SupTuple): void => {
+    slot.supCount += 1;
+    if (row[2] === "native_owner") slot.hasNative = true;
+    const skey = row[3];
+    if (slot.firstSrc === null) slot.firstSrc = skey;
+    else if (slot.firstSrc !== skey) slot.hasTwoRoots = true;
+    if (!slot.hasBodyAuthority && fastBodyHasAuthorityTerm(row[5])) {
+      slot.hasBodyAuthority = true;
+      slot.hasAnyAuthorityTerm = true;
+    } else if (
+      !slot.hasAnyAuthorityTerm &&
+      slot.objectKind === "literal" &&
+      slot.predicate !== null &&
+      slot.predicate.startsWith("decision.") &&
+      AUTHORITY_TERM_RE.test(row[5])
+    ) {
+      slot.hasAnyAuthorityTerm = true;
+    }
+  };
+
+  const preloadedSupportEvents = input.supportEventsByKey;
+  const useFlatScan = claimSlots.size > WALK_FLAT_SCAN_CLAIM_THRESHOLD;
+  if (useFlatScan) {
+    const sortedClaimIds = [...claimSlots.keys()].sort();
+    const claimSemRows = db
+      .query(
+        `SELECT c.claim_id, c.status, c.is_world_typed,
+                m.semantic_key, m.discriminator, m.predicate, m.object_kind, m.subject_kind, m.subject_id,
+                CASE WHEN m.payload IS NOT NULL AND length(m.payload) >= 50 AND substr(m.payload, 1, 1) = '{' THEN 1 ELSE 0 END
+           FROM json_each(?) j
+           CROSS JOIN claims c ON c.claim_id = j.value
+           LEFT JOIN claim_v2_semantics m ON m.claim_id = c.claim_id`,
+      )
+      .values(JSON.stringify(sortedClaimIds)) as unknown as ClaimSemRow[];
+    for (let i = 0; i < claimSemRows.length; i += 1) {
+      const row = claimSemRows[i]!;
+      const slot = claimSlots.get(row[0]);
+      if (slot === undefined) continue;
+      if (row[1] === "live" && row[2] === 1) slot.live = true;
+      if (row[3] !== null && row[4] !== null) {
+        slot.semKey = row[3];
+        slot.discriminator = row[4];
+        slot.predicate = row[5];
+        slot.objectKind = row[6];
+        slot.subjectKind = row[7];
+        slot.subjectId = row[8];
+        slot.payloadOk = row[9];
+      }
+    }
+    const supRows = db
+      .query(
+        "SELECT claim_id, support_key, support_origin, source_key, grant_revision, admission, anchors FROM claim_v2_support",
+      )
+      .values() as unknown as SupTuple[];
+    for (let i = 0; i < supRows.length; i += 1) {
+      const row = supRows[i]!;
+      const cSlot = claimSlots.get(row[0]);
+      if (cSlot !== undefined) recordSupportOnClaim(cSlot, row);
+      const sSlot = supportSlots.get(row[1]);
+      if (sSlot !== undefined) sSlot.sup = row;
+    }
+    if (preloadedSupportEvents === undefined) {
+      const seRows = db
+        .query("SELECT support_key, event_id, event_content_hash FROM claim_v2_support_events")
+        .values() as [string, string, string][];
+      for (let i = 0; i < seRows.length; i += 1) {
+        const r = seRows[i]!;
+        const sSlot = supportSlots.get(r[0]);
+        if (sSlot === undefined) continue;
+        const pair: SupportEventTuple = [r[1], r[2]];
+        if (sSlot.se === undefined) sSlot.se = pair;
+        else if (typeof sSlot.se[0] === "string") sSlot.se = [sSlot.se as SupportEventTuple, pair];
+        else (sSlot.se as SupportEventTuple[]).push(pair);
+      }
+    }
+    const bindRows = db
+      .query("SELECT handle_id, raw_kind, raw_namespace, raw_id FROM semantic_bindings")
+      .values() as unknown as BindingTuple[];
+    for (let i = 0; i < bindRows.length; i += 1) {
+      bindingByHandle.set(bindRows[i]![0], bindRows[i]!);
+    }
+    const allocRows = db
+      .query("SELECT support_key, handle_id FROM semantic_allocations")
+      .values() as [string, string][];
+    for (let i = 0; i < allocRows.length; i += 1) {
+      const r = allocRows[i]!;
+      const sSlot = supportSlots.get(r[0]);
+      if (sSlot === undefined) continue;
+      if (sSlot.allocs === undefined) sSlot.allocs = r[1];
+      else if (typeof sSlot.allocs === "string") sSlot.allocs = [sSlot.allocs, r[1]];
+      else sSlot.allocs.push(r[1]);
+    }
+  } else {
+    type SmallSemTuple = readonly [
+      claimId: string,
+      semanticKey: string,
+      discriminator: string,
+      predicate: string | null,
+      objectKind: string | null,
+      subjectKind: string | null,
+      subjectId: string | null,
+      payloadOk: number,
+    ];
+    const claimIdList = [...claimSlots.keys()];
+    const claimStmt = db.query(
+      "SELECT claim_id FROM claims WHERE claim_id IN (SELECT value FROM json_each(?)) AND status = 'live' AND is_world_typed = 1",
+    );
+    const semStmt = db.query(
+      `SELECT claim_id, semantic_key, discriminator, predicate, object_kind, subject_kind, subject_id,
+              CASE WHEN length(payload) >= 50 AND substr(payload, 1, 1) = '{' THEN 1 ELSE 0 END
+         FROM claim_v2_semantics
+        WHERE claim_id IN (SELECT value FROM json_each(?))`,
+    );
+    const supStmt = db.query(
+      `SELECT claim_id, support_key, support_origin, source_key, grant_revision, admission, anchors
+         FROM claim_v2_support
+        WHERE claim_id IN (SELECT value FROM json_each(?))`,
+    );
+    for (let offset = 0; offset < claimIdList.length; offset += 500) {
+      const json = JSON.stringify(claimIdList.slice(offset, offset + 500));
+      const cRows = claimStmt.values(json) as [string][];
+      for (let i = 0; i < cRows.length; i += 1) {
+        const slot = claimSlots.get(cRows[i]![0]);
+        if (slot !== undefined) slot.live = true;
+      }
+      const sRows = semStmt.values(json) as unknown as SmallSemTuple[];
+      for (let i = 0; i < sRows.length; i += 1) {
+        const sr = sRows[i]!;
+        const slot = claimSlots.get(sr[0]);
+        if (slot !== undefined) {
+          slot.semKey = sr[1];
+          slot.discriminator = sr[2];
+          slot.predicate = sr[3];
+          slot.objectKind = sr[4];
+          slot.subjectKind = sr[5];
+          slot.subjectId = sr[6];
+          slot.payloadOk = sr[7];
+        }
+      }
+      const spRows = supStmt.values(json) as unknown as SupTuple[];
+      for (let i = 0; i < spRows.length; i += 1) {
+        const row = spRows[i]!;
+        const cSlot = claimSlots.get(row[0]);
+        if (cSlot !== undefined) recordSupportOnClaim(cSlot, row);
+        const sSlot = supportSlots.get(row[1]);
+        if (sSlot !== undefined) sSlot.sup = row;
+      }
+    }
+    const supportKeyList = [...supportSlots.keys()];
+    if (preloadedSupportEvents === undefined) {
+      const seStmt = db.query(
+        "SELECT support_key, event_id, event_content_hash FROM claim_v2_support_events WHERE support_key IN (SELECT value FROM json_each(?))",
+      );
+      for (let offset = 0; offset < supportKeyList.length; offset += 500) {
+        const rows = seStmt.values(JSON.stringify(supportKeyList.slice(offset, offset + 500))) as [string, string, string][];
+        for (let i = 0; i < rows.length; i += 1) {
+          const r = rows[i]!;
+          const sSlot = supportSlots.get(r[0]);
+          if (sSlot === undefined) continue;
+          const pair: SupportEventTuple = [r[1], r[2]];
+          if (sSlot.se === undefined) sSlot.se = pair;
+          else if (typeof sSlot.se[0] === "string") sSlot.se = [sSlot.se as SupportEventTuple, pair];
+          else (sSlot.se as SupportEventTuple[]).push(pair);
+        }
+      }
+    }
+    const allocStmt = db.query(
+      `SELECT a.support_key, b.handle_id, b.raw_kind, b.raw_namespace, b.raw_id
+         FROM semantic_allocations a
+         JOIN semantic_bindings b ON b.handle_id = a.handle_id
+        WHERE a.support_key IN (SELECT value FROM json_each(?))`,
+    );
+    for (let offset = 0; offset < supportKeyList.length; offset += 500) {
+      const rows = allocStmt.values(JSON.stringify(supportKeyList.slice(offset, offset + 500))) as [string, string, string, string, string][];
+      for (let i = 0; i < rows.length; i += 1) {
+        const r = rows[i]!;
+        bindingByHandle.set(r[1], [r[1], r[2], r[3], r[4]]);
+        const sSlot = supportSlots.get(r[0]);
+        if (sSlot === undefined) continue;
+        if (sSlot.allocs === undefined) sSlot.allocs = r[1];
+        else if (typeof sSlot.allocs === "string") sSlot.allocs = [sSlot.allocs, r[1]];
+        else sSlot.allocs.push(r[1]);
+      }
+    }
+  }
+
+  const predValidCache = new Map<string, boolean>();
+  const isPredicateValid = (predicate: string, objectKind: string | null): boolean => {
+    const key = `${predicate}\0${objectKind ?? ""}`;
+    const cached = predValidCache.get(key);
+    if (cached !== undefined) return cached;
+    const valid =
+      getWorldVocabularySpec(predicate) !== undefined ||
+      (isRegisteredPredicate(predicate) && objectKind === "literal");
+    predValidCache.set(key, valid);
+    return valid;
+  };
+
+  const hasAllocation = (
+    allocs: string | string[],
+    rawKind: string,
+    rawNamespace: string,
+    rawId: string,
+  ): boolean => {
+    if (typeof allocs === "string") {
+      const b = bindingByHandle.get(allocs);
+      return b !== undefined && b[1] === rawKind && b[2] === rawNamespace && b[3] === rawId;
+    }
+    for (let i = 0; i < allocs.length; i += 1) {
+      const b = bindingByHandle.get(allocs[i]!);
+      if (b !== undefined && b[1] === rawKind && b[2] === rawNamespace && b[3] === rawId) return true;
+    }
+    return false;
+  };
+
+  const sourceKeyByteLenCache = new Map<string, number>();
+  const sourceKeyByteLen = (skey: string): number => {
+    const cached = sourceKeyByteLenCache.get(skey);
+    if (cached !== undefined) return cached;
+    const len = ASCII_ONLY_RE.test(skey) ? skey.length : Buffer.byteLength(skey, "utf8");
+    sourceKeyByteLenCache.set(skey, len);
+    return len;
+  };
+
+  const results = new Array<boolean>(bases.length);
+  const fallbackIndices: number[] = [];
+
+  for (let idx = 0; idx < bases.length; idx += 1) {
+    const basis = bases[idx]!;
+    let pageBytes = 0;
+    let status: "ok" | "deny" | "fallback" = "ok";
+
+    for (let j = 0; j < basis.length && status === "ok"; j += 1) {
+      const item = basis[j]!;
+      if (item.supports.length === 0 || item.supports.length > WALK_MAX_SUPPORTS) {
+        status = "deny";
+        break;
+      }
+      const cSlot = claimSlots.get(item.claim_id);
+      if (cSlot === undefined || !cSlot.live) {
+        status = "deny";
+        break;
+      }
+      if (
+        cSlot.semKey === null ||
+        cSlot.discriminator !== "assertion" ||
+        cSlot.semKey !== item.semantic_key ||
+        cSlot.predicate === null ||
+        cSlot.subjectKind === null ||
+        cSlot.subjectId === null
+      ) {
+        status = "deny";
+        break;
+      }
+      if (cSlot.payloadOk !== 1) {
+        status = "fallback";
+        break;
+      }
+      const predicate = cSlot.predicate;
+      const objectKind = cSlot.objectKind;
+      const subjectKind = cSlot.subjectKind;
+      const subjectId = cSlot.subjectId;
+      if (!isPredicateValid(predicate, objectKind)) {
+        status = "deny";
+        break;
+      }
+      if (predicate === "person.interest") {
+        status = "fallback";
+        break;
+      }
+
+      for (let k = 0; k < item.supports.length && status === "ok"; k += 1) {
+        const expected = item.supports[k]!;
+        const sSlot = supportSlots.get(expected.support_key);
+        const sup = sSlot?.sup;
+        if (sup === undefined || sup[0] !== item.claim_id) {
+          status = "deny";
+          break;
+        }
+        if (sup[2] !== "source") {
+          status = "fallback";
+          break;
+        }
+        const admissionStr = sup[5];
+        const admBytesUpper = admissionStr.length * 3;
+        const admBytes =
+          admBytesUpper <= WALK_ADMISSION_MAX_BYTES && pageBytes + admBytesUpper <= WALK_WORLD_BYTE_LIMIT
+            ? admBytesUpper
+            : Buffer.byteLength(admissionStr, "utf8");
+        if (admBytes > WALK_ADMISSION_MAX_BYTES) {
+          status = "deny";
+          break;
+        }
+        pageBytes += admBytes;
+        if (pageBytes > WALK_WORLD_BYTE_LIMIT) {
+          // Recompute exact UTF-8 byte count for the page before rejecting.
+          let exactBytes = 0;
+          for (let bj = 0; bj <= j; bj += 1) {
+            const bItem = basis[bj]!;
+            const limitK = bj === j ? k + 1 : bItem.supports.length;
+            for (let bk = 0; bk < limitK; bk += 1) {
+              const sRow = supportSlots.get(bItem.supports[bk]!.support_key)?.sup;
+              if (sRow !== undefined) exactBytes += Buffer.byteLength(sRow[5], "utf8");
+            }
+          }
+          pageBytes = exactBytes;
+          if (pageBytes > WALK_WORLD_BYTE_LIMIT) {
+            status = "deny";
+            break;
+          }
+        }
+        if (!admissionStr.includes('"schema":"kizuki.world-admission/v1"')) {
+          status = "fallback";
+          break;
+        }
+        if (fastSha256Two(WORLD_ADMISSION_HASH_PREFIX, admissionStr) !== expected.admission_hash) {
+          status = "fallback";
+          break;
+        }
+
+        const se = preloadedSupportEvents !== undefined
+          ? preloadedSupportEvents.get(expected.support_key)
+          : sSlot!.se;
+        if (se === undefined) {
+          status = "deny";
+          break;
+        }
+        const isSingleEv = typeof se[0] === "string";
+        const evCount = isSingleEv ? 1 : (se as SupportEventTuple[]).length;
+        if (evCount === 0 || evCount > 64) {
+          status = "deny";
+          break;
+        }
+
+        if (
+          !fastSupportKeyMatches(
+            expected.support_key,
+            item.semantic_key,
+            sup[3],
+            sourceKeyByteLen(sup[3]),
+            sup[4],
+            se,
+            sup[6],
+          )
+        ) {
+          status = "fallback";
+          break;
+        }
+
+        const evList: SupportEventTuple[] = isSingleEv ? [se as SupportEventTuple] : (se as SupportEventTuple[]);
+        const supportSourceKey = sup[3];
+        if (sourcePolicy.policyEpoch > 0) {
+          if (sourcePolicy.corruptGrantKeys.has(supportSourceKey)) {
+            status = "fallback";
+            break;
+          }
+          if (
+            !sourcePolicy.fullAllowGrants.has(supportSourceKey) &&
+            !sourcePolicy.restrictedFieldGrants.has(supportSourceKey)
+          ) {
+            status = "deny";
+            break;
+          }
+        }
+        const isRestrictedGrant =
+          sourcePolicy.policyEpoch > 0 && sourcePolicy.restrictedFieldGrants.has(supportSourceKey);
+
+        for (let eIdx = 0; eIdx < evList.length; eIdx += 1) {
+          const [evId, evContentHash] = evList[eIdx]!;
+          const ev = liveEvents.get(evId);
+          if (ev === undefined) {
+            status = "deny";
+            break;
+          }
+          if (ev.origin !== "external") {
+            status = "fallback";
+            break;
+          }
+          if (ev.contentHash !== evContentHash || ev.sourceKey !== supportSourceKey) {
+            status = "deny";
+            break;
+          }
+          if (
+            ev.sensitivityHint !== "public" &&
+            ev.sensitivityHint !== "personal" &&
+            ev.sensitivityHint !== "private"
+          ) {
+            status = "deny";
+            break;
+          }
+          if (isRestrictedGrant && ev.badField) {
+            status = "fallback";
+            break;
+          }
+        }
+        if (status !== "ok") break;
+
+        const allocs = sSlot!.allocs;
+        if (allocs === undefined) {
+          status = "deny";
+          break;
+        }
+        // Fast canonical endpoint verification without full JSON.parse: handles
+        // occurrence or supplied subject, non-subject object, empty context,
+        // null addressee/speaker, and either null holder or occurrence holder.
+        let endpointsHandled = false;
+        if (objectKind !== "subject" && (subjectKind === "occurrence" || subjectKind === "supplied")) {
+          const semIdx = admissionStr.indexOf('"semantic":{"anchors":[');
+          const ctxIdx =
+            semIdx >= 0
+              ? admissionStr.indexOf(',"context":[],"discriminator":"assertion","object":', semIdx)
+              : -1;
+          const perspIdx =
+            ctxIdx >= 0 ? admissionStr.lastIndexOf(',"perspective":{"addressee":null,"anchors":[') : -1;
+          const polIdx = perspIdx > ctxIdx ? admissionStr.indexOf('},"polarity":"', perspIdx) : -1;
+          if (polIdx > perspIdx && admissionStr.indexOf('"speaker":null', polIdx - 14) === polIdx - 14) {
+            let subjectNamespace: string | null = null;
+            if (subjectKind === "occurrence") {
+              if (admissionStr.indexOf(`"subject":{"id":"${subjectId}","kind":"occurrence"}`, polIdx) > polIdx) {
+                subjectNamespace = "";
+              }
+            } else {
+              const subPrefix = `"subject":{"id":"${subjectId}","kind":"supplied","namespace":{`;
+              const subIdx = admissionStr.indexOf(subPrefix, polIdx);
+              if (subIdx > polIdx) {
+                const nsStart = subIdx + subPrefix.length - 1;
+                const tbIdx = admissionStr.indexOf('},"temporal_basis":', nsStart);
+                if (tbIdx > nsStart) {
+                  const nsSlice = admissionStr.slice(nsStart, tbIdx);
+                  if (!nsSlice.includes("\\") && nsSlice.indexOf("}") === nsSlice.length - 1) {
+                    subjectNamespace = nsSlice;
+                  }
+                }
+              }
+            }
+            if (subjectNamespace !== null) {
+              const holdNullIdx = admissionStr.indexOf('"holder":null,"interpretation":', perspIdx);
+              if (holdNullIdx > perspIdx && holdNullIdx < polIdx) {
+                if (hasAllocation(allocs, subjectKind, subjectNamespace, subjectId)) {
+                  endpointsHandled = true;
+                } else if (subjectKind === "occurrence") {
+                  endpointsHandled = true;
+                  status = "deny";
+                  break;
+                }
+              } else {
+                const holdObjIdx = admissionStr.indexOf('"holder":{"id":"', perspIdx);
+                if (holdObjIdx > perspIdx && holdObjIdx < polIdx) {
+                  const idStart = holdObjIdx + 16;
+                  const idEnd = admissionStr.indexOf('","kind":"occurrence"},"interpretation":', idStart);
+                  if (idEnd > idStart && idEnd < polIdx) {
+                    const holderId = admissionStr.slice(idStart, idEnd);
+                    if (!holderId.includes('"') && !holderId.includes("\\")) {
+                      const subOk = hasAllocation(allocs, subjectKind, subjectNamespace, subjectId);
+                      const holdOk =
+                        (subjectKind === "occurrence" && holderId === subjectId) ||
+                        hasAllocation(allocs, "occurrence", "", holderId);
+                      if (subOk && holdOk) {
+                        endpointsHandled = true;
+                      } else if (subjectKind === "occurrence") {
+                        endpointsHandled = true;
+                        status = "deny";
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (!endpointsHandled) {
+          let parsedAdm: { semantic?: ClaimV2Assertion } | null = null;
+          try {
+            parsedAdm = JSON.parse(admissionStr) as { semantic?: ClaimV2Assertion };
+          } catch {
+            status = "fallback";
+            break;
+          }
+          if (parsedAdm?.semantic === undefined) {
+            status = "fallback";
+            break;
+          }
+          const endpoints = assertionEndpoints(parsedAdm.semantic);
+          for (let ep = 0; ep < endpoints.length; ep += 1) {
+            const ref = endpoints[ep]!;
+            if (!hasAllocation(allocs, ref.kind, rawSubjectNamespace(ref), ref.id)) {
+              status = "deny";
+              break;
+            }
+          }
+        }
+      }
+      if (status !== "ok") break;
+
+      // Corroboration hold check: only identity predicates, decision.* literals
+      // whose value contains an authority term, or supports whose rendering.body
+      // contains an authority term can be held until corroborated.
+      if (!cSlot.hasNative) {
+        const mayHold =
+          getIdentityPredicateSet().has(predicate) ||
+          cSlot.hasBodyAuthority ||
+          (predicate.startsWith("decision.") && objectKind === "literal" && cSlot.hasAnyAuthorityTerm);
+        if (mayHold && (!cSlot.hasTwoRoots || cSlot.supCount > 1)) {
+          status = "fallback";
+          break;
+        }
+      }
+    }
+
+    if (status === "ok") {
+      results[idx] = true;
+    } else if (status === "deny") {
+      results[idx] = false;
+    } else {
+      fallbackIndices.push(idx);
+    }
+  }
+
+  if (fallbackIndices.length > 0) {
+    // Share transaction read-reuse across fallback pages while keeping bytes reset per page.
+    const sharedVerified = new WeakMap<Database, Map<string, Eligible | null>>();
+    for (let i = 0; i < fallbackIndices.length; i += 1) {
+      const idx = fallbackIndices[i]!;
+      const pageBudget: ReadBudget = { bytes: 0, verifiedClaims: sharedVerified };
+      results[idx] = worldBasisAllowed(ctx, bases[idx]!, false, pageBudget);
+    }
+  }
+  return results;
 }
 export function assertWorldBasis(db: Database, basis: readonly WorldClaimBasis[] | null, historical = false): void {
   assertBasisWithCaches(db, basis, historical ? "historical" : "current", createBasisCaches());

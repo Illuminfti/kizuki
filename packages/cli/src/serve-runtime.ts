@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
+  DEFAULT_REBUILD_BUDGET,
   MODEL_PRODUCER_ID,
   llmInputTokenOverhead,
   MODEL_PRODUCER_V2_ID,
@@ -13,6 +14,7 @@ import {
   bindSourceJudgePort,
   bindSourceModelPort,
   bindEpochZeroProducerPort,
+  loadConfiguredRetrieval,
   sourcePolicyEpoch,
   isLedgerBusy,
   isPlainObject,
@@ -32,11 +34,14 @@ import {
   type RailRuntimeV2,
   type RailSyncDrain,
   type RailSyncResult,
+  type RebuildBudget,
   type RetrievalPort,
   type SystemOnePort,
 } from "@kizuki/core";
 import { chatCompletionsUrl, parseOpenAiCompatibleConfig, parseSystemOneJevConfig, registerLlmPorts, registerSystemOnePorts, endpointHost, modelRef } from "@kizuki/llm";
 import type { ReasoningEffort } from "@kizuki/llm";
+import { tableExists } from "../../core/src/ledger/schema";
+import { canonFilesStamp } from "../../core/src/vault/pages";
 import type { listHostConnections } from "./connections";
 import { DERIVED_PASS_RECORDS, tryRefreshDerived } from "./derived";
 import { serveTomlModeHint } from "./config-custody";
@@ -48,6 +53,133 @@ const NONE_LLM_ID = "kizuki.llm.none";
 const MODEL_LLM_ID = "kizuki.llm.openai-compatible";
 const SYSTEMONE_JEV_ID = "kizuki.systemone.jev";
 const MAX_SYNC_ERRORS = 32;
+const RETRIEVAL_REFRESH_RECHECK_MS = 30 * 60_000;
+
+interface RetrievalRefreshStamp {
+  readonly stamp: string;
+  readonly at: number;
+}
+const retrievalRefreshStamps = new WeakMap<RetrievalPort, RetrievalRefreshStamp>();
+
+function configuredRetrievalBudget(vaultPath: string): Partial<RebuildBudget> {
+  let config: Record<string, unknown>;
+  try {
+    config = loadConfiguredRetrieval(vaultPath).config;
+  } catch {
+    return {};
+  }
+  const overrides: {
+    max_source_bytes?: number;
+    max_records?: number;
+    max_filesystem_entries?: number;
+  } = {};
+  const maxTextBytes = config["max_text_bytes"];
+  if (
+    typeof maxTextBytes === "number" &&
+    Number.isSafeInteger(maxTextBytes) &&
+    maxTextBytes > DEFAULT_REBUILD_BUDGET.max_source_bytes
+  ) {
+    overrides.max_source_bytes = maxTextBytes;
+    const scale = Math.ceil(maxTextBytes / DEFAULT_REBUILD_BUDGET.max_source_bytes);
+    overrides.max_records = Math.min(
+      Number.MAX_SAFE_INTEGER,
+      DEFAULT_REBUILD_BUDGET.max_records * scale,
+    );
+    overrides.max_filesystem_entries = Math.min(
+      Number.MAX_SAFE_INTEGER,
+      DEFAULT_REBUILD_BUDGET.max_filesystem_entries * scale,
+    );
+  }
+  const maxRecords = config["max_records"];
+  if (
+    typeof maxRecords === "number" &&
+    Number.isSafeInteger(maxRecords) &&
+    maxRecords > (overrides.max_records ?? DEFAULT_REBUILD_BUDGET.max_records)
+  ) {
+    overrides.max_records = maxRecords;
+  }
+  const maxEntries = config["max_filesystem_entries"];
+  if (
+    typeof maxEntries === "number" &&
+    Number.isSafeInteger(maxEntries) &&
+    maxEntries > (overrides.max_filesystem_entries ?? DEFAULT_REBUILD_BUDGET.max_filesystem_entries)
+  ) {
+    overrides.max_filesystem_entries = maxEntries;
+  }
+  return overrides;
+}
+
+const RETRIEVAL_ROWID_TABLES = [
+  "source_event_bindings",
+  "event_purges",
+  "canon_receipts",
+  "native_owner_evidence",
+  "claim_v2_semantics",
+  "claim_v2_support",
+  "semantic_allocations",
+  "semantic_bindings",
+] as const;
+
+const RETRIEVAL_STATE_TABLES = [
+  "claims_epoch",
+  "canon_read_generation",
+  "canon_holds",
+  "canon_write_intents",
+  "canon_projection_obligations",
+] as const;
+
+function retrievalCorpusStamp(
+  db: Database,
+  vaultPath: string,
+  budget: Partial<RebuildBudget>,
+  now: number,
+): string | null {
+  const files = canonFilesStamp(vaultPath, now);
+  if (files === null) return null;
+  const dbParts = db.transaction(() => {
+    const parts: unknown[] = [
+      db.query(
+        `SELECT (SELECT count(*) FROM events) AS n,
+                (SELECT max(rowid) FROM events) AS head,
+                (SELECT count(*) FROM events WHERE deleted = 1) AS del,
+                (SELECT count(*) FROM events WHERE sensitivity_hint IN ('public', 'personal', 'private')) AS labeled`,
+      ).get(),
+      db.query(
+        `SELECT (SELECT count(*) FROM claims) AS n,
+                (SELECT max(rowid) FROM claims) AS head,
+                (SELECT count(*) FROM claims WHERE status = 'live') AS live,
+                (SELECT count(*) FROM claims WHERE status = 'live' AND sensitivity IN ('public', 'personal', 'private')) AS labeled`,
+      ).get(),
+    ];
+    for (const table of RETRIEVAL_ROWID_TABLES) {
+      parts.push(
+        tableExists(db, table)
+          ? db.query(`SELECT (SELECT count(*) FROM ${table}) AS n, (SELECT max(rowid) FROM ${table}) AS head`).get()
+          : null,
+      );
+    }
+    parts.push(
+      tableExists(db, "event_classes")
+        ? db.query("SELECT count(*) AS n FROM event_classes").get()
+        : null,
+    );
+    parts.push(
+      tableExists(db, "source_grants")
+        ? db.query("SELECT source_key, revision, status, policy_digest FROM source_grants ORDER BY source_key").all()
+        : null,
+    );
+    parts.push(
+      tableExists(db, "source_grant_receipts")
+        ? db.query("SELECT coalesce(max(sequence), 0) AS seq FROM source_grant_receipts").get()
+        : null,
+    );
+    for (const table of RETRIEVAL_STATE_TABLES) {
+      parts.push(tableExists(db, table) ? db.query(`SELECT * FROM ${table}`).all() : null);
+    }
+    return parts;
+  }).deferred();
+  return JSON.stringify([resolve(vaultPath), budget, files, dbParts]);
+}
 
 export class ServeRuntimeError extends Error {
   override readonly name = "ServeRuntimeError";
@@ -392,11 +524,34 @@ export async function createServeRuntime(options: ServeRuntimeOptions): Promise<
         if (options.retrieval !== undefined) {
           try {
             if (options.retrieval.rebuildFromDocuments === undefined) throw new Error("rebuild unavailable");
-            // Reuse the public bounded, authority-preserving projection. The engine
-            // stages it before replacement, including edits, deletions and page writes.
-            await options.retrieval.rebuildFromDocuments(readRetrievalDocuments(options.db, options.vaultPath),
-              options.signal === undefined ? {} : { signal: options.signal });
+            const budget = configuredRetrievalBudget(options.vaultPath);
+            const now = Date.now();
+            const stampBefore = retrievalCorpusStamp(options.db, options.vaultPath, budget, now);
+            const prior = retrievalRefreshStamps.get(options.retrieval);
+            const unchanged =
+              stampBefore !== null &&
+              prior !== undefined &&
+              prior.stamp === stampBefore &&
+              now >= prior.at &&
+              now - prior.at < RETRIEVAL_REFRESH_RECHECK_MS;
+            if (!unchanged) {
+              // Reuse the public bounded, authority-preserving projection. The engine
+              // stages it before replacement, including edits, deletions and page writes.
+              await options.retrieval.rebuildFromDocuments(
+                readRetrievalDocuments(options.db, options.vaultPath, budget),
+                options.signal === undefined ? {} : { signal: options.signal },
+              );
+              if (stampBefore !== null) {
+                const stampAfter = retrievalCorpusStamp(options.db, options.vaultPath, budget, Date.now());
+                if (stampAfter === stampBefore) {
+                  retrievalRefreshStamps.set(options.retrieval, { stamp: stampBefore, at: now });
+                } else {
+                  retrievalRefreshStamps.delete(options.retrieval);
+                }
+              }
+            }
           } catch {
+            retrievalRefreshStamps.delete(options.retrieval);
             options.signal?.throwIfAborted();
             degraded.push("retrieval refresh unavailable");
           }

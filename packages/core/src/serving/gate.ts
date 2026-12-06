@@ -3,6 +3,7 @@ import { isLedgerBusy } from "../ledger/busy";
 import { purgeReadEpoch } from "../derived-holds";
 import { canonReadGeneration } from "../canon/write-intent";
 import { sourcePolicyEpoch } from "../ledger/source-grants";
+import { auditRowChanges } from "../agents/audit";
 import {
   resolvePrincipal,
   denyClassesOf,
@@ -313,6 +314,16 @@ interface GateEpochs {
   changeToken?: { dv: number; sv: number; tc: number };
 }
 
+interface GateEpochCache {
+  dv: number;
+  sv: number;
+  netTc: number;
+  sourceEpoch: number;
+  purgeEpoch: number;
+  canonGeneration: number | null;
+  claimsEpoch: number | null;
+}
+
 interface GateStatements {
   queryOnly: ReturnType<Database["query"]>;
   changeToken: ReturnType<Database["query"]>;
@@ -322,6 +333,7 @@ interface GateStatements {
   epochsCanonToken?: ReturnType<Database["query"]>;
   epochsBase?: ReturnType<Database["query"]>;
   epochsBaseToken?: ReturnType<Database["query"]>;
+  epochCache?: GateEpochCache;
 }
 
 const gateStatementsByDb = new WeakMap<Database, GateStatements>();
@@ -379,6 +391,52 @@ function readGateEpochs(
 ): GateEpochs {
   const stmts = gateStatements(db);
   const withToken = options.captureToken === true;
+  // Owner-only cache: scoped agents must never share or hit an epoch cache
+  // populated by owner reads (preserves strict cross-principal non-interference).
+  const canCache = withToken && !db.inTransaction;
+  let preToken: { dv: number; sv: number; tc: number; netTc: number } | null = null;
+  if (canCache) {
+    const token = stmts.changeToken.get() as { dv: number; sv: number; tc: number } | null;
+    if (token !== null) {
+      const netTc = token.tc - auditRowChanges(db);
+      preToken = { dv: token.dv, sv: token.sv, tc: token.tc, netTc };
+      const cached = stmts.epochCache;
+      if (
+        cached !== undefined &&
+        cached.dv === token.dv &&
+        cached.sv === token.sv &&
+        cached.netTc === netTc &&
+        (!options.includeCanon || cached.canonGeneration !== null) &&
+        (!options.includeClaims || cached.claimsEpoch !== null)
+      ) {
+        return {
+          sourceEpoch: cached.sourceEpoch,
+          purgeEpoch: cached.purgeEpoch,
+          canonGeneration: options.includeCanon ? cached.canonGeneration : null,
+          claimsEpoch: options.includeClaims ? cached.claimsEpoch : null,
+          ...(withToken ? { changeToken: { dv: token.dv, sv: token.sv, tc: token.tc } } : {}),
+        };
+      }
+    }
+  }
+  const storeCache = (epochs: GateEpochs): void => {
+    if (!canCache || preToken === null) return;
+    const prev = stmts.epochCache;
+    const sameSnapshot =
+      prev !== undefined &&
+      prev.dv === preToken.dv &&
+      prev.sv === preToken.sv &&
+      prev.netTc === preToken.netTc;
+    stmts.epochCache = {
+      dv: preToken.dv,
+      sv: preToken.sv,
+      netTc: preToken.netTc,
+      sourceEpoch: epochs.sourceEpoch,
+      purgeEpoch: epochs.purgeEpoch,
+      canonGeneration: epochs.canonGeneration ?? (sameSnapshot ? prev.canonGeneration : null),
+      claimsEpoch: epochs.claimsEpoch ?? (sameSnapshot ? prev.claimsEpoch : null),
+    };
+  };
   try {
     if (options.includeClaims && options.includeCanon) {
       const stmt = withToken
@@ -415,13 +473,15 @@ function readGateEpochs(
           row.canon_generation !== null && Number.isSafeInteger(row.canon_generation) && row.canon_generation >= 0
             ? row.canon_generation
             : canonReadGeneration(db);
-        return {
+        const result: GateEpochs = {
           sourceEpoch: row.source_epoch,
           purgeEpoch: row.purge_epoch,
           canonGeneration,
           claimsEpoch: row.source_epoch + row.claims_delta,
           ...(withToken && row.dv !== undefined ? { changeToken: { dv: row.dv, sv: row.sv!, tc: row.tc! } } : {}),
         };
+        storeCache(result);
+        return result;
       }
     } else if (!options.includeClaims && options.includeCanon) {
       const stmt = withToken
@@ -453,13 +513,15 @@ function readGateEpochs(
           row.canon_generation !== null && Number.isSafeInteger(row.canon_generation) && row.canon_generation >= 0
             ? row.canon_generation
             : canonReadGeneration(db);
-        return {
+        const result: GateEpochs = {
           sourceEpoch: row.source_epoch,
           purgeEpoch: row.purge_epoch,
           canonGeneration,
           claimsEpoch: null,
           ...(withToken && row.dv !== undefined ? { changeToken: { dv: row.dv, sv: row.sv!, tc: row.tc! } } : {}),
         };
+        storeCache(result);
+        return result;
       }
     } else if (!options.includeClaims && !options.includeCanon) {
       const stmt = withToken
@@ -484,25 +546,29 @@ function readGateEpochs(
         tc?: number;
       } | null;
       if (row !== null) {
-        return {
+        const result: GateEpochs = {
           sourceEpoch: row.source_epoch,
           purgeEpoch: row.purge_epoch,
           canonGeneration: null,
           claimsEpoch: null,
           ...(withToken && row.dv !== undefined ? { changeToken: { dv: row.dv, sv: row.sv!, tc: row.tc! } } : {}),
         };
+        storeCache(result);
+        return result;
       }
     }
   } catch (error) {
     // Minimal test ledgers without optional tables fall back to table-checked helpers.
     if (!(error instanceof Error) || !error.message.includes("no such table")) throw error;
   }
-  return {
+  const fallback: GateEpochs = {
     sourceEpoch: sourcePolicyEpoch(db),
     purgeEpoch: purgeReadEpoch(db),
     canonGeneration: options.includeCanon ? canonReadGeneration(db) : null,
     claimsEpoch: options.includeClaims ? claimsEpoch(db) : null,
   };
+  storeCache(fallback);
+  return fallback;
 }
 
 /**

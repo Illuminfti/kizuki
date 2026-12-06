@@ -1,8 +1,8 @@
 import { modelWireJson } from "../world-model-completion";
 import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, truncateSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { listCanonReceipts, listClaims, listRunReceipts, setSourceGrant, sourcePolicyEpoch, ConnectionStateStore, runServeDaemon, withAbortSignal } from "@kizuki/core";
+import { accept, listCanonReceipts, listClaims, listRunReceipts, setSourceGrant, sourcePolicyEpoch, ConnectionStateStore, runServeDaemon, withAbortSignal, type RetrievalDoc } from "@kizuki/core";
 import { openLedger } from "@kizuki/core/testing";
 import { createServeRuntime } from "../../src/serve-runtime";
 import { DIRECT_RETRIEVAL_DESCRIPTOR, ReferenceRetrievalPort } from "../../../core/test/contracts/reference-retrieval";
@@ -330,4 +330,164 @@ test("the daemon's rail hooks carry the same embedding-configured fact doctor an
     expect(unreadable.hooks.embedding_configured).toBe(false);
     await unreadable.close();
   } finally { db.close(); }
+});
+
+test("serve refresh propagates configured retrieval max_text_bytes to the rebuild source byte budget", async () => {
+  const setup = tempVault();
+  const db = openLedger(join(setup.vault, ".kizuki", "kizuki.db"));
+  const temporary = temporaryPortContext(DIRECT_RETRIEVAL_DESCRIPTOR);
+  let calls = 0;
+  const retrieval = Object.assign(new ReferenceRetrievalPort(temporary.ctx), {
+    rebuildFromDocuments: async (_docs: Iterable<RetrievalDoc>) => {
+      calls += 1;
+    },
+  });
+  try {
+    // Sparse file exceeding DEFAULT_REBUILD_BUDGET.max_source_bytes (64 MiB), skipped as oversize during canon parse.
+    const oversized = join(setup.vault, "oversized-budget-probe.md");
+    writeFileSync(oversized, "");
+    truncateSync(oversized, 64 * 1024 * 1024 + 1);
+
+    const runtime = await createServeRuntime({
+      db,
+      vaultPath: setup.vault,
+      store: new ConnectionStateStore(join(setup.vault, ".kizuki")),
+      env: setup.env,
+      err: () => {},
+      retrieval,
+    });
+    try {
+      const withoutOverride = await runtime.hooks.refresh!();
+      expect(withoutOverride.degraded).toContain("retrieval refresh unavailable");
+      expect(calls).toBe(0);
+
+      writeServeToml(
+        setup.vault,
+        '[ports.retrieval]\nid = "kizuki.retrieval.embedded-pg"\nmax_text_bytes = 134217728\n',
+      );
+      const withOverride = await runtime.hooks.refresh!();
+      expect(withOverride.degraded).not.toContain("retrieval refresh unavailable");
+      expect(calls).toBe(1);
+    } finally {
+      await runtime.close();
+    }
+  } finally {
+    await retrieval.close();
+    temporary.cleanup();
+    db.close();
+  }
+});
+
+test("serve refresh runs on cold port, skips unchanged back-to-back calls, invalidates on mutation, and never caches failures", async () => {
+  const setup = tempVault();
+  const db = openLedger(join(setup.vault, ".kizuki", "kizuki.db"));
+  const temporary = temporaryPortContext(DIRECT_RETRIEVAL_DESCRIPTOR);
+  let calls = 0;
+  let lastDocIds: string[] = [];
+  let shouldFail = false;
+  const retrieval = Object.assign(new ReferenceRetrievalPort(temporary.ctx), {
+    rebuildFromDocuments: async (docs: Iterable<RetrievalDoc>) => {
+      calls += 1;
+      if (shouldFail) throw new Error("synthetic retrieval failure");
+      lastDocIds = [...docs].map((doc) => doc.doc_id);
+    },
+  });
+  const openRuntime = () =>
+    createServeRuntime({
+      db,
+      vaultPath: setup.vault,
+      store: new ConnectionStateStore(join(setup.vault, ".kizuki")),
+      env: setup.env,
+      err: () => {},
+      retrieval,
+    });
+  try {
+    // Allow initial vault files to leave the 2-second racy window so canonFilesStamp settles.
+    await Bun.sleep(2_100);
+
+    const firstRuntime = await openRuntime();
+    try {
+      // First call on a port instance always executes rebuildFromDocuments.
+      const first = await firstRuntime.hooks.refresh!();
+      expect(first.degraded).not.toContain("retrieval refresh unavailable");
+      expect(calls).toBe(1);
+
+      // Immediate back-to-back call with unchanged DB and canon skips rebuildFromDocuments.
+      const second = await firstRuntime.hooks.refresh!();
+      expect(second.degraded).not.toContain("retrieval refresh unavailable");
+      expect(calls).toBe(1);
+    } finally {
+      await firstRuntime.close();
+    }
+
+    // A fresh runtime sharing the same retrieval port instance still sees the settled stamp.
+    const secondRuntime = await openRuntime();
+    try {
+      const third = await secondRuntime.hooks.refresh!();
+      expect(third.degraded).not.toContain("retrieval refresh unavailable");
+      expect(calls).toBe(1);
+
+      // Mutating the ledger invalidates the stamp and triggers a rebuild carrying the new event.
+      const captured = accept(db, {
+        schema: "kizuki.event/v1",
+        connector_id: "fixture",
+        source_record_id: "refresh-invalidation-1",
+        kind: "message",
+        occurred_at: "2026-09-04T10:00:00Z",
+        observed_at: "2026-09-04T10:00:01Z",
+        text: "Synthetic event invalidating retrieval refresh cache.",
+        subjects: [],
+        sensitivity_hint: "public",
+        deleted: false,
+        attachments: [],
+        metadata: {},
+      });
+      expect(captured.status).toBe("stored");
+      if (captured.status !== "stored") throw new Error("capture failed");
+
+      const afterCapture = await secondRuntime.hooks.refresh!();
+      expect(afterCapture.degraded).not.toContain("retrieval refresh unavailable");
+      expect(calls).toBe(2);
+      expect(lastDocIds).toContain(`event:${captured.event.event_id}`);
+
+      // Back-to-back after successful rebuild skips again.
+      await secondRuntime.hooks.refresh!();
+      expect(calls).toBe(2);
+
+      // A failed rebuild must never stamp the cache, so the next refresh retries without further mutation.
+      const secondCapture = accept(db, {
+        schema: "kizuki.event/v1",
+        connector_id: "fixture",
+        source_record_id: "refresh-invalidation-2",
+        kind: "message",
+        occurred_at: "2026-09-04T10:05:00Z",
+        observed_at: "2026-09-04T10:05:01Z",
+        text: "Synthetic event during transient retrieval failure.",
+        subjects: [],
+        sensitivity_hint: "public",
+        deleted: false,
+        attachments: [],
+        metadata: {},
+      });
+      expect(secondCapture.status).toBe("stored");
+      shouldFail = true;
+      const failed = await secondRuntime.hooks.refresh!();
+      expect(failed.degraded).toContain("retrieval refresh unavailable");
+      expect(calls).toBe(3);
+
+      shouldFail = false;
+      const recovered = await secondRuntime.hooks.refresh!();
+      expect(recovered.degraded).not.toContain("retrieval refresh unavailable");
+      expect(calls).toBe(4);
+      if (secondCapture.status === "stored") {
+        expect(lastDocIds).toContain(`event:${secondCapture.event.event_id}`);
+      }
+    } finally {
+      await secondRuntime.close();
+    }
+  } finally {
+    await retrieval.close();
+    temporary.cleanup();
+    db.close();
+  }
 });

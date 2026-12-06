@@ -28,7 +28,7 @@ import {
   text,
 } from "./arguments";
 import { registerServingCacheTrimmer } from "./cache-registry";
-import { canonChunk, createPageReadAccess, eligible, excerptOf, loadCanon, ownerDbStamp, pageDecision } from "./canon";
+import { canonChunk, createPageReadAccess, eligible, excerptOf, loadCanon, ownerDbStampState, pageDecision } from "./canon";
 import type { CanonIndex, CanonReadAccess } from "./canon";
 import { CanonAccessPhase } from "./canon-access";
 import { CanonicalQuoteCollector, eventsCitedByPages } from "./dedupe";
@@ -67,8 +67,10 @@ const SEARCH_WITHHELD_CAP = 200;
 const SUBJECT_LABEL_MAX_SUBJECTS = 50;
 
 let ownerIdentityLabelCache = new WeakMap<Database, { stamp: string; hasLabels: boolean }>();
+let ownerNonStandardSearchSensCache = new WeakMap<Database, { stamp: string; byScope: Map<string, boolean> }>();
 registerServingCacheTrimmer(() => {
   ownerIdentityLabelCache = new WeakMap();
+  ownerNonStandardSearchSensCache = new WeakMap();
 });
 
 /**
@@ -77,7 +79,8 @@ registerServingCacheTrimmer(() => {
  * Never used for scoped agents so hidden mutations cannot affect their work counters.
  */
 function ownerHasIdentityLabelClaims(db: Database): boolean {
-  const stamp = ownerDbStamp(db);
+  const state = ownerDbStampState(db, true);
+  const stamp = state.stamp;
   if (stamp !== null) {
     const cached = ownerIdentityLabelCache.get(db);
     if (cached !== undefined && cached.stamp === stamp) return cached.hasLabels;
@@ -95,8 +98,46 @@ function ownerHasIdentityLabelClaims(db: Database): boolean {
       hasLabels = true;
     }
   }
-  if (stamp !== null) ownerIdentityLabelCache.set(db, { stamp, hasLabels });
+  if (stamp !== null && state.cacheable) ownerIdentityLabelCache.set(db, { stamp, hasLabels });
   return hasLabels;
+}
+
+/**
+ * Owner-only fast check: true if `search_documents` may contain rows in `scope`
+ * excluded by a `"private"` ceiling (`sensitivity NOT IN ('public', 'personal', 'private')`).
+ * Never used for scoped agents.
+ */
+function ownerHasNonStandardSearchSensitivity(db: Database, scope: (typeof SEARCH_SCOPES)[number]): boolean {
+  const state = ownerDbStampState(db, true);
+  const stamp = state.stamp;
+  if (stamp !== null) {
+    const cached = ownerNonStandardSearchSensCache.get(db);
+    if (cached !== undefined && cached.stamp === stamp) {
+      const hit = cached.byScope.get(scope);
+      if (hit !== undefined) return hit;
+    }
+  }
+  let hasNonStandard = true;
+  if (tableExists(db, "search_documents")) {
+    try {
+      const sql =
+        scope === "all"
+          ? "SELECT 1 FROM search_documents WHERE sensitivity NOT IN ('public', 'personal', 'private') LIMIT 1"
+          : "SELECT 1 FROM search_documents WHERE scope = ? AND sensitivity NOT IN ('public', 'personal', 'private') LIMIT 1";
+      hasNonStandard = (scope === "all" ? db.query(sql).get() : db.query(sql).get(scope)) !== null;
+    } catch {
+      hasNonStandard = true;
+    }
+  }
+  if (stamp !== null && state.cacheable) {
+    let entry = ownerNonStandardSearchSensCache.get(db);
+    if (entry === undefined || entry.stamp !== stamp) {
+      entry = { stamp, byScope: new Map() };
+      ownerNonStandardSearchSensCache.set(db, entry);
+    }
+    entry.byScope.set(scope, hasNonStandard);
+  }
+  return hasNonStandard;
 }
 
 function batchedCanonSubjects(
@@ -180,12 +221,23 @@ function classify(
   const pageSeen = new Set<string>();
   const unseenHits: Pick<SearchHit, "doc_id" | "scope">[] = [];
   const ledgerBareIds: string[] = [];
+  const canonPathsToPrefetch: string[] = [];
 
   for (const hit of hits) {
     if (seen.has(hit.doc_id) || pageSeen.has(hit.doc_id)) continue;
     pageSeen.add(hit.doc_id);
     unseenHits.push(hit);
-    if (hit.scope !== "canon") ledgerBareIds.push(bareRetrievalId(hit.doc_id));
+    if (hit.scope === "canon") {
+      if (readAccess.prefetchPaths !== undefined) {
+        const page = index.byId.get(bareRetrievalId(hit.doc_id));
+        if (page !== undefined && eligible(page)) canonPathsToPrefetch.push(page.relPath);
+      }
+    } else {
+      ledgerBareIds.push(bareRetrievalId(hit.doc_id));
+    }
+  }
+  if (canonPathsToPrefetch.length > 0) {
+    readAccess.prefetchPaths!(canonPathsToPrefetch);
   }
 
   const versionScope = {
@@ -408,7 +460,8 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
     try {
       const nominated = await retrievalCandidates(ctx, query, { ...base, ceiling: grant.ceiling }, { canon: LEDGER_EXCERPT, ...(fullText ? {} : { event: LEDGER_EXCERPT }) });
       // Re-read current canon and evidence only after the engine finishes.
-      const index = loadCanon(ctx);
+      const deferOwnerScope = ctx.principal.kind === "owner" && ctx.selection === undefined;
+      const index = loadCanon(ctx, deferOwnerScope ? { read_only: true } : {});
       base.excludePaths = [...index.holds];
       const seen = new Set<string>();
       const narrowed = { ...grant, ...(types === undefined ? {} : { types }), ...(subjects === undefined ? {} : { subjects }), ...(window.since === undefined ? {} : { since: window.since }), ...(window.until === undefined ? {} : { until: window.until }) };
@@ -422,14 +475,13 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       // and question queries that hit only denied candidates fall back to the scoped pass
       // so query-relaxation semantics stay identical. Scoped agents always pre-filter canon
       // scope for non-interference.
-      const deferOwnerScope = ctx.principal.kind === "owner" && ctx.selection === undefined;
       let canonIds: string[] | undefined;
       let canonPaths: string[] | undefined;
       let canonStamp: string | null;
       if (deferOwnerScope) {
         canonIds = undefined;
         canonPaths = undefined;
-        canonStamp = visibleCanonStamp(ctx, narrowed, index);
+        canonStamp = visibleCanonStamp(ctx, narrowed, index, true);
       } else {
         const scopedCanon = cachedSearchCanonScope(index, narrowed, access);
         canonIds = scopedCanon.canonIds;
@@ -453,8 +505,10 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       const coverage = new Map<string, number>();
       let read: SearchReadSnapshot | null = null;
       const rankedSeen = new Set<string>();
+      let rankedExhausted = false;
       const runRankedLoop = (): void => {
         rankedSeen.clear();
+        rankedExhausted = false;
         let offset = 0;
         let previousPage = "";
         // Page the same rank order until MAX_RETRIEVAL_LIMIT authorized hits or the
@@ -467,7 +521,10 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
           });
           for (const reason of ranked.degraded) if (!reason.startsWith("index-")) degraded.add(reason);
           for (const candidate of ranked.candidates) if (candidate.coverage !== undefined) coverage.set(bareRetrievalId(candidate.doc_id), candidate.coverage);
-          if (ranked.candidates.length === 0) break;
+          if (ranked.candidates.length === 0) {
+            rankedExhausted = true;
+            break;
+          }
           const pageKey = ranked.candidates.map((hit) => hit.doc_id).join("\0");
           if (pageKey === previousPage) break;
           previousPage = pageKey;
@@ -477,10 +534,11 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
             classify(ctx.db, index, narrowed, ranked.candidates, seen, fullText, readAccess, grantOf, matcher?.matches),
             quoteCollector,
           );
-          if (
-            authorizedCount(classified) >= MAX_RETRIEVAL_LIMIT ||
-            ranked.candidates.length < MAX_RETRIEVAL_LIMIT
-          ) {
+          if (ranked.candidates.length < MAX_RETRIEVAL_LIMIT) {
+            rankedExhausted = true;
+            break;
+          }
+          if (authorizedCount(classified) >= MAX_RETRIEVAL_LIMIT) {
             break;
           }
           if (offset === 0 && contract !== ENVELOPE_V2_SCHEMA) {
@@ -530,22 +588,46 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       // Permission denials remain owner audit data, outside the visible rank window.
       if (ctx.principal.kind === "owner") {
         let skipWithheldScan = false;
-        if (classified.withheld.length === 0 && canonIds !== undefined) {
-          const allEligibleCanonAdmitted =
-            scope === "ledger" ||
-            (() => {
-              const canonIdSet = new Set(canonIds);
-              return index.pages.every((page) => !eligible(page) || canonIdSet.has(`page:${page.id}`));
-            })();
-          skipWithheldScan =
-            allEligibleCanonAdmitted &&
-            (scope === "canon" || ownerCannotHaveDeniedEvents(ctx, narrowed, grantOf));
+        if (classified.withheld.length === 0) {
+          if (canonIds !== undefined) {
+            const allEligibleCanonAdmitted =
+              scope === "ledger" ||
+              (() => {
+                const canonIdSet = new Set(canonIds);
+                return index.pages.every((page) => !eligible(page) || canonIdSet.has(`page:${page.id}`));
+              })();
+            skipWithheldScan =
+              allEligibleCanonAdmitted &&
+              (scope === "canon" || ownerCannotHaveDeniedEvents(ctx, narrowed, grantOf));
+          } else if (
+            deferOwnerScope &&
+            rankedExhausted &&
+            narrowed.ceiling === "private" &&
+            !ownerHasNonStandardSearchSensitivity(ctx.db, scope)
+          ) {
+            // `runRankedLoop` already exhausted the entire ranked result set under the same
+            // filters except `ceiling: "private"`, and no indexed row in `scope` can be excluded
+            // by that ceiling (plus no ledger event can be denied when ledger is in scope).
+            skipWithheldScan =
+              scope === "canon" || ownerCannotHaveDeniedEvents(ctx, narrowed, grantOf);
+          }
         }
         if (!skipWithheldScan) {
           // One statement ranks every window of the bounded scan. Exclude doc_ids
           // already classified by `runRankedLoop` so deferred owner scope never
           // double-counts denials while still catching unhinted rows excluded by ceiling.
           const scanned = searchAuditCandidates(ctx.db, query, { ...base, limit: MAX_RETRIEVAL_LIMIT, source: rankedOpts.source, windows: WITHHELD_SCAN_BOUND / MAX_RETRIEVAL_LIMIT }).candidates;
+          if (readAccess.prefetchPaths !== undefined) {
+            const unseenCanonPaths: string[] = [];
+            for (const hit of scanned) {
+              if (hit.scope !== "canon") continue;
+              if (deferOwnerScope && canonIds === undefined && rankedSeen.has(hit.doc_id)) continue;
+              if (seen.has(hit.doc_id)) continue;
+              const page = index.byId.get(bareRetrievalId(hit.doc_id));
+              if (page !== undefined && eligible(page)) unseenCanonPaths.push(page.relPath);
+            }
+            if (unseenCanonPaths.length > 0) readAccess.prefetchPaths(unseenCanonPaths);
+          }
           for (let skipped = 0; skipped < WITHHELD_SCAN_BOUND; skipped += MAX_RETRIEVAL_LIMIT) {
             const sample = scanned.slice(skipped, skipped + MAX_RETRIEVAL_LIMIT);
             const unseen = deferOwnerScope && canonIds === undefined
