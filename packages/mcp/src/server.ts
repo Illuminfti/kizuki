@@ -39,6 +39,7 @@ import {
 import type { MemtEngine } from "@kizuki/memt";
 import type { createMemtBridge } from "./memt";
 import type { createOntologyBridge } from "./ontology";
+import { isMemtExperienceWrite, registerResources } from "./resources";
 import {
   INSTRUCTIONS,
   emptyMemtHealthSnapshot,
@@ -148,11 +149,20 @@ function refused(error: unknown): ToolResult {
 async function respondWithMeta(
   includeMeta: boolean,
   run: () => Promise<Envelope<unknown, QuotedChunk | QuotedPageChunk> | EnvelopeV2 | WorldViewEnvelope | Record<string, unknown>>,
+  onSuccess?: () => void,
 ): Promise<ToolResult> {
   const started = performance.now();
   try {
     const value = await run();
-    return served(value, roundMs(performance.now() - started), includeMeta);
+    const result = served(value, roundMs(performance.now() - started), includeMeta);
+    if (onSuccess !== undefined) {
+      try {
+        onSuccess();
+      } catch {
+        // Best-effort post-write hook (e.g. resource list invalidation) never fails a committed write.
+      }
+    }
+    return result;
   } catch (error) {
     return refused(error);
   }
@@ -382,7 +392,8 @@ export function createServer(ctx: ServeContext, options: ServerOptions = {}): Mc
   const respond = (
     run: () => Promise<Envelope<unknown, QuotedChunk | QuotedPageChunk> | EnvelopeV2 | WorldViewEnvelope | Record<string, unknown>>,
     withMeta = includeMeta,
-  ): Promise<ToolResult> => respondWithMeta(withMeta, run);
+    onSuccess?: () => void,
+  ): Promise<ToolResult> => respondWithMeta(withMeta, run, onSuccess);
   type MemtBridge = ReturnType<typeof createMemtBridge>;
   type OntologyBridge = ReturnType<typeof createOntologyBridge>;
   let memtBridge: MemtBridge | null = null;
@@ -449,6 +460,15 @@ export function createServer(ctx: ServeContext, options: ServerOptions = {}): Mc
     { name: "kizuki", version: SERVER_VERSION },
     { instructions: INSTRUCTIONS },
   );
+  const resources = registerResources(server, {
+    ctx: memtCtx,
+    dispatch,
+    ensureMemt,
+    ensureOntology,
+    prepareHealth: async () => {
+      if (memtNeededForRead()) await ensureMemt();
+    },
+  });
 
   server.registerTool(
     "search",
@@ -596,7 +616,7 @@ export function createServer(ctx: ServeContext, options: ServerOptions = {}): Mc
       outputSchema: outputOf("propose"),
       annotations: WRITE,
     },
-    (args) => respond(() => dispatch("propose", args)),
+    (args) => respond(() => dispatch("propose", args), includeMeta, resources.notifyChanged),
   );
 
   server.registerTool(
@@ -608,7 +628,14 @@ export function createServer(ctx: ServeContext, options: ServerOptions = {}): Mc
       outputSchema: outputOf("correct"),
       annotations: WRITE,
     },
-    (args) => respond(() => dispatch("correct", args)),
+    (args) =>
+      respond(
+        () => dispatch("correct", args),
+        includeMeta,
+        () => {
+          if (args["dry_run"] !== true) resources.notifyChanged();
+        },
+      ),
   );
 
   server.registerTool(
@@ -644,7 +671,14 @@ export function createServer(ctx: ServeContext, options: ServerOptions = {}): Mc
       outputSchema: MEMT_GENERIC_OUTPUT,
       annotations: WRITE,
     },
-    (args) => respond(async () => (await ensureMemt()).handleExperience(args)),
+    (args) =>
+      respond(
+        async () => (await ensureMemt()).handleExperience(args),
+        includeMeta,
+        () => {
+          if (isMemtExperienceWrite(args)) resources.notifyChanged();
+        },
+      ),
   );
 
   server.registerTool(
@@ -704,7 +738,12 @@ export function createServer(ctx: ServeContext, options: ServerOptions = {}): Mc
       outputSchema: ONTOLOGY_GENERIC_OUTPUT,
       annotations: WRITE,
     },
-    (args) => respond(async () => (await ensureOntology()).handleCertify(args)),
+    (args) =>
+      respond(
+        async () => (await ensureOntology()).handleCertify(args),
+        includeMeta,
+        resources.notifyChanged,
+      ),
   );
 
   listOnlyGrantedTools(server, ctx, options.worldOps === undefined);

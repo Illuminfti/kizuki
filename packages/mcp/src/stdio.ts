@@ -596,7 +596,7 @@ export async function runStdio(ctx: ServeContext): Promise<void> {
         id: message["id"],
         result: {
           protocolVersion,
-          capabilities: { tools: { listChanged: true } },
+          capabilities: { tools: { listChanged: true }, resources: { listChanged: true } },
           serverInfo: { name: "kizuki", version: SERVER_VERSION },
           instructions: INSTRUCTIONS,
         },
