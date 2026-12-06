@@ -143,4 +143,72 @@ describe("CSR Personalized PageRank", () => {
     expect(scores.get("left")!).toBeGreaterThan(scores.get("right")!);
     expect(scores.get("left")!).toBeGreaterThan(scores.get("deep")!);
   });
+
+  test("NativeRetrievalDb handles 32KB trigram queries without SQLITE_MAX_VARIABLE_NUMBER and keeps warm edgeCount exact", () => {
+    const { mkdtempSync, rmSync } = require("node:fs") as typeof import("node:fs");
+    const { join } = require("node:path") as typeof import("node:path");
+    const { tmpdir } = require("node:os") as typeof import("node:os");
+    const { NativeRetrievalDb } = require("../../src/retrieval/native-store") as typeof import("../../src/retrieval/native-store");
+    const dir = mkdtempSync(join(tmpdir(), "kizuki-native-reg-"));
+    try {
+      const store = new NativeRetrievalDb(dir);
+      try {
+        store.initialize();
+        store.writeDoc(
+          {
+            doc_id: "page:alpha",
+            kind: "page",
+            title: "Quantum Navigation Manual",
+            text: "Reference handbook for navigation.",
+            sensitivity: "public",
+            taint: "clean",
+            authority: "owner_authored",
+            subjects: ["nav"],
+            occurred_at: "2026-04-01T00:00:00.000Z",
+            updated_at: "2026-04-01T00:00:00.000Z",
+            provenance: ["ev-1"],
+          },
+          { tokens: 256, overlap: 32 },
+        );
+        store.writeDoc(
+          {
+            doc_id: "page:beta",
+            kind: "page",
+            title: "Orbital Charts",
+            text: "Chart reference.",
+            sensitivity: "public",
+            taint: "clean",
+            authority: "owner_authored",
+            subjects: ["nav"],
+            occurred_at: "2026-04-01T00:00:00.000Z",
+            updated_at: "2026-04-01T00:00:00.000Z",
+            provenance: ["ev-2"],
+          },
+          { tokens: 256, overlap: 32 },
+        );
+        store.rebuildEntityEdges();
+
+        // Warm vs cold transitionMatrix must return identical edgeCount (not 2x colIdx.length).
+        const cold = store.transitionMatrix("public");
+        const warm = store.transitionMatrix("public");
+        expect(warm.edgeCount).toBe(cold.edgeCount);
+
+        // A 20KB query with thousands of unique trigrams must not hit SQLITE_MAX_VARIABLE_NUMBER.
+        const longText = Array.from({ length: 1500 }, (_, i) => `tok${i.toString(36)}xyz`).join(" ");
+        const hits = store.lexical({
+          text: longText,
+          mode: "lexical",
+          limit: 5,
+          ceiling: "public",
+          deadline_ms: 5_000,
+          scope: {},
+        });
+        expect(Array.isArray(hits)).toBe(true);
+      } finally {
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

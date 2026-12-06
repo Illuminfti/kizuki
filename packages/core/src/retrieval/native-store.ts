@@ -300,7 +300,7 @@ export class NativeRetrievalDb {
   private vectorGeneration = 1;
   private graphGeneration = 1;
   private vectorSlab: NormalizedVectorSlab | null = null;
-  private graphCache = new Map<string, { generation: number; matrix: SparseTransition }>();
+  private graphCache = new Map<string, { generation: number; matrix: SparseTransition; edgeCount: number }>();
   private quantizeThreshold: number;
 
   constructor(
@@ -1188,12 +1188,12 @@ export class NativeRetrievalDb {
           `SELECT d.doc_id, d.doc, count(*) AS shared
            FROM retrieval_title_trigrams t
            JOIN retrieval_docs d ON d.doc_id = t.doc_id
-           WHERE t.trigram IN (${placeholders(queryTrigrams.length)}) AND ${scope.sql}
+           WHERE t.trigram IN (SELECT value FROM json_each(?)) AND ${scope.sql}
            GROUP BY d.doc_id
            ORDER BY shared DESC, d.doc_id ASC
            LIMIT ?`,
         )
-        .all(...queryTrigrams, ...scope.bindings, windowLimit);
+        .all(JSON.stringify(queryTrigrams), ...scope.bindings, windowLimit);
 
       for (const row of triCandidates) {
         if (byDoc.has(row.doc_id)) continue;
@@ -1899,7 +1899,7 @@ export class NativeRetrievalDb {
     if (!hasCustomScope) {
       const cached = this.graphCache.get(ceiling);
       if (cached !== undefined && cached.generation === this.graphGeneration) {
-        return { matrix: cached.matrix, edgeCount: cached.matrix.colIdx.length };
+        return { matrix: cached.matrix, edgeCount: cached.edgeCount };
       }
     }
 
@@ -1911,7 +1911,7 @@ export class NativeRetrievalDb {
     }));
     const matrix = buildSparseTransition(pprEdges, { undirected: true });
     if (!hasCustomScope) {
-      this.graphCache.set(ceiling, { generation: this.graphGeneration, matrix });
+      this.graphCache.set(ceiling, { generation: this.graphGeneration, matrix, edgeCount: storedEdges.length });
     }
     return { matrix, edgeCount: storedEdges.length };
   }

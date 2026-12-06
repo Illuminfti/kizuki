@@ -1,5 +1,9 @@
 import { Database } from "bun:sqlite";
+import { initAgents } from "../agents/schema";
+import { initGraph } from "../graph/schema";
+import { initSearch } from "../search/schema";
 import { SOURCE_BACKFILL_SCHEMA_VERSION } from "../world/tables/versions";
+import { ensureLedgerSchema } from "./db";
 import { assertServableLedger } from "./integrity";
 import { manageDatabaseLifetime } from "./lifetime";
 import { LEDGER_BUSY_TIMEOUT_MAX_MS, LEDGER_BUSY_TIMEOUT_MS } from "./limits";
@@ -7,8 +11,8 @@ import { configureLedgerWalLifecycle } from "./wal-lifecycle";
 
 export const LEDGER_SCHEMA_VERSION = SOURCE_BACKFILL_SCHEMA_VERSION;
 
-const WRITER_CACHE_SIZE_KIB = -65_536;
-const SERVING_CACHE_SIZE_KIB = -32_768;
+const WRITER_CACHE_SIZE_KIB = -16_384;
+const SERVING_CACHE_SIZE_KIB = -8_192;
 
 export function validatedBusyTimeout(value: number | undefined): number {
   const timeout = value ?? LEDGER_BUSY_TIMEOUT_MS;
@@ -72,10 +76,6 @@ export function openLedgerForServing(
       db.exec("PRAGMA foreign_keys = ON");
       return db;
     }
-    const { ensureLedgerSchema } = require("./db") as typeof import("./db");
-    const { initSearch } = require("../search/schema") as typeof import("../search/schema");
-    const { initGraph } = require("../graph/schema") as typeof import("../graph/schema");
-    const { initAgents } = require("../agents/schema") as typeof import("../agents/schema");
     ensureLedgerSchema(db);
     initSearch(db);
     initGraph(db);

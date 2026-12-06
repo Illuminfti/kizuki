@@ -44,3 +44,27 @@ export { packetTokens } from "./serving/packet-tokenizer";
 export { createEngramEvidenceAuthorizer } from "./serving/engram-auth";
 export type { EngramAuthCandidate } from "./serving/engram-auth";
 export type { MemtHealthSnapshot } from "./serving/types";
+export {
+  MemoryHistoryError,
+  createMemorySnapshot,
+  diffMemoryState,
+  listMemoryHistory,
+  planMemoryRevert,
+  revertMemoryBatch,
+} from "./canon/history";
+export type {
+  CreateMemorySnapshotOptions,
+  ListMemoryHistoryOptions,
+  MemoryClaimDiff,
+  MemoryHistoryEntry,
+  MemoryHistoryErrorCode,
+  MemoryPageDiff,
+  MemoryRevertPlan,
+  MemorySnapshot,
+  MemoryStateDiff,
+  PlannedMemoryRevertItem,
+  ResolvedMemoryRef,
+  RevertMemoryBatchOptions,
+  RevertMemoryBatchResult,
+} from "./canon/history";
+export { DEFAULT_CONNECTION_RUNS_KEEP, pruneConnectionRuns } from "./ledger/connections";

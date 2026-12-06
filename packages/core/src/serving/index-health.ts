@@ -149,7 +149,7 @@ export function visibleCanonStamp(
       binds.push(docIdsJson);
     }
     if (hasGrants && sourceIdSet.size > 0) {
-      cols.push(`(SELECT coalesce(group_concat(g.source_key || ':' || g.revision || ':' || g.status || ':' || length(g.policy)), '')
+      cols.push(`(SELECT coalesce(group_concat(g.source_key || ':' || g.revision || ':' || g.status || ':' || g.policy_digest), '')
          FROM source_grants g
          WHERE EXISTS (
            SELECT 1 FROM source_event_bindings b

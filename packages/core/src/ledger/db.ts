@@ -1,4 +1,24 @@
 import { Database } from "bun:sqlite";
+import { applyAgentsV9 } from "../agents/schema";
+import { applyAgentEnrollmentV18 } from "../agents/enrollment-schema";
+import { applyCanonV4, initCanon } from "../canon/schema";
+import { applyWorldCanonV33 } from "../canon/world-schema";
+import { applyClaimsV3, repairClaimsCompatibility } from "../claims/schema";
+import { applyScopedClaimIdempotency } from "../claims/scoped-idempotency";
+import { applyDerivedV10 } from "../derived";
+import { instantNanoSql, instantSecondSql } from "../query/sql";
+import { applySensitivityV6 } from "../sensitivity/schema";
+import { applyExtractReplay } from "../serve/extract-replay-schema";
+import { applyServeV7, initServe } from "../serve/schema";
+import { applySourceBackfill } from "../serve/source-backfill-schema";
+import { applyWorldTables } from "../world/schema";
+import { applyAttention } from "../world/tables/attention";
+import { applyConsolidation } from "../world/tables/consolidation";
+import { applyForecasts } from "../world/tables/forecasts";
+import { applyClaimHistorySchema } from "../world/tables/known";
+import { applyKnownRefs } from "../world/tables/known-refs";
+import { applyObservationHistoryErasure } from "../world/tables/observations";
+import { applyTypedRefs } from "../world/tables/refs";
 import {
   CANON_CLAIM_RETRY_MIGRATION_VERSION,
   CURSOR_STORE_MIGRATION_VERSION,
@@ -10,9 +30,18 @@ import {
   SOURCE_BACKFILL_SCHEMA_VERSION,
   WORLD_MIGRATION_VERSIONS,
 } from "../world/tables/versions";
-import { instantNanoSql, instantSecondSql } from "../query/sql";
+import { applyWorldViewTables } from "../world/tables/views";
 import { retryWhileBusy } from "./busy";
+import { applyCanonClaimRetries } from "./canon-claim-retry-schema";
+import { applyCanonRecoveryV21 } from "./canon-recovery-schema";
+import { applySourceSurvivorLineageV20 } from "./canon-source-survivor-lineage";
+import {
+  applyCheckpointBackfillCompleteV23,
+  applyCheckpointModeCursorsV25,
+  applyConnectionsV8,
+} from "./connections-schema";
 import { LedgerStoreError } from "./errors";
+import { applyEventIdentityV16 } from "./event-identity-schema";
 import {
   assertLedgerSchema,
   inspectLedgerHealth,
@@ -20,7 +49,24 @@ import {
 } from "./integrity";
 import type { LedgerHealth } from "./integrity";
 import { manageDatabaseLifetime } from "./lifetime";
+import { applyMachineBodies } from "./machine-body-schema";
+import { applyClaimV2TablesV31 } from "./migrations/claim-v2-v31";
+import { applyCursorStoreV35 } from "./migrations/cursor-store-v35";
+import { applyEventClassesMigration } from "./migrations/event-classes";
+import { applyPurgeReingestV34 } from "./migrations/purge-reingest-v34";
+import { applyPurgeBatchesV19 } from "./purge-batch-schema";
+import {
+  applyEventPurgeIntegrityV22,
+  applyEventPurgeSelectorKindV24,
+  applyEventPurgeSelectorKindV26,
+  applyEventPurgeSelectorKindV27,
+  applyEventPurgeSelectorKindV28,
+  applyEventPurgeSelectorKindV29,
+  applyEventPurgeSelectorKindV30,
+  applyPurgeV5,
+} from "./purge-schema";
 import { oneShotAll, oneShotRun, tableColumns, tableExists } from "./schema";
+import { applyLedgerV16 } from "./schema-v16";
 import {
   configureLedgerBusyTimeout,
   configureLedgerPragmas,
@@ -28,6 +74,13 @@ import {
   openLedgerForServing,
   validatedBusyTimeout,
 } from "./serve-open";
+import {
+  applyNativeOwnerEvidenceV12,
+  applySourceErasureV14,
+  applySourceGrantsV11,
+  applySourceReceiptIntegrityV15,
+  applySourceStoresV13,
+} from "./source-grants-schema";
 import { configureLedgerWalLifecycle } from "./wal-lifecycle";
 
 export { LEDGER_SCHEMA_VERSION, openLedgerForServing };
@@ -90,67 +143,8 @@ function applyPromotionsV2(db: Database): void {
 
 let cachedMigrations: readonly Migration[] | null = null;
 
-/**
- * Load historical migration modules on demand so read paths and current-schema
- * opens do not pay cold-import overhead for 40+ migration files. Every require
- * uses a static literal so compiled binaries bundle all migration modules.
- */
 function loadMigrations(): readonly Migration[] {
   if (cachedMigrations !== null) return cachedMigrations;
-  const { applyExtractReplay } = require("../serve/extract-replay-schema") as typeof import("../serve/extract-replay-schema");
-  const { applySourceBackfill } = require("../serve/source-backfill-schema") as typeof import("../serve/source-backfill-schema");
-  const { applyTypedRefs } = require("../world/tables/refs") as typeof import("../world/tables/refs");
-  const { applyObservationHistoryErasure } = require("../world/tables/observations") as typeof import("../world/tables/observations");
-  const { applyForecasts } = require("../world/tables/forecasts") as typeof import("../world/tables/forecasts");
-  const { applyAttention } = require("../world/tables/attention") as typeof import("../world/tables/attention");
-  const { applyConsolidation } = require("../world/tables/consolidation") as typeof import("../world/tables/consolidation");
-  const { applyWorldCanonV33 } = require("../canon/world-schema") as typeof import("../canon/world-schema");
-  const {
-    applySourceGrantsV11,
-    applyNativeOwnerEvidenceV12,
-    applySourceStoresV13,
-    applySourceErasureV14,
-    applySourceReceiptIntegrityV15,
-  } = require("./source-grants-schema") as typeof import("./source-grants-schema");
-  const { applyAgentsV9 } = require("../agents/schema") as typeof import("../agents/schema");
-  const { applyCanonV4 } = require("../canon/schema") as typeof import("../canon/schema");
-  const { applyClaimsV3 } = require("../claims/schema") as typeof import("../claims/schema");
-  const { applyDerivedV10 } = require("../derived") as typeof import("../derived");
-  const { applyServeV7 } = require("../serve/schema") as typeof import("../serve/schema");
-  const { applySensitivityV6 } = require("../sensitivity/schema") as typeof import("../sensitivity/schema");
-  const {
-    applyCheckpointBackfillCompleteV23,
-    applyCheckpointModeCursorsV25,
-    applyConnectionsV8,
-  } = require("./connections-schema") as typeof import("./connections-schema");
-  const {
-    applyPurgeV5,
-    applyEventPurgeIntegrityV22,
-    applyEventPurgeSelectorKindV24,
-    applyEventPurgeSelectorKindV26,
-    applyEventPurgeSelectorKindV27,
-    applyEventPurgeSelectorKindV28,
-    applyEventPurgeSelectorKindV29,
-    applyEventPurgeSelectorKindV30,
-  } = require("./purge-schema") as typeof import("./purge-schema");
-  const { applyPurgeBatchesV19 } = require("./purge-batch-schema") as typeof import("./purge-batch-schema");
-  const { applyEventIdentityV16 } = require("./event-identity-schema") as typeof import("./event-identity-schema");
-  const { applyAgentEnrollmentV18 } = require("../agents/enrollment-schema") as typeof import("../agents/enrollment-schema");
-  const { applySourceSurvivorLineageV20 } = require("./canon-source-survivor-lineage") as typeof import("./canon-source-survivor-lineage");
-  const { applyCanonRecoveryV21 } = require("./canon-recovery-schema") as typeof import("./canon-recovery-schema");
-  const { applyLedgerV16 } = require("./schema-v16") as typeof import("./schema-v16");
-  const { applyWorldTables } = require("../world/schema") as typeof import("../world/schema");
-  const { applyClaimV2TablesV31 } = require("./migrations/claim-v2-v31") as typeof import("./migrations/claim-v2-v31");
-  const { applyPurgeReingestV34 } = require("./migrations/purge-reingest-v34") as typeof import("./migrations/purge-reingest-v34");
-  const { applyMachineBodies } = require("./machine-body-schema") as typeof import("./machine-body-schema");
-  const { applyCanonClaimRetries } = require("./canon-claim-retry-schema") as typeof import("./canon-claim-retry-schema");
-  const { applyCursorStoreV35 } = require("./migrations/cursor-store-v35") as typeof import("./migrations/cursor-store-v35");
-  const { applyKnownRefs } = require("../world/tables/known-refs") as typeof import("../world/tables/known-refs");
-  const { applyClaimHistorySchema } = require("../world/tables/known") as typeof import("../world/tables/known");
-  const { applyWorldViewTables } = require("../world/tables/views") as typeof import("../world/tables/views");
-  const { applyEventClassesMigration } = require("./migrations/event-classes") as typeof import("./migrations/event-classes");
-  const { applyScopedClaimIdempotency } = require("../claims/scoped-idempotency") as typeof import("../claims/scoped-idempotency");
-
   const migrations: readonly Migration[] = [
     {
       version: 1,
@@ -387,10 +381,7 @@ function migrate(db: Database, options: { includeStaging?: boolean } = {}): void
     );
   }
 
-  const { repairClaimsCompatibility } = require("../claims/schema") as typeof import("../claims/schema");
-  const { applyScopedClaimIdempotency } = require("../claims/scoped-idempotency") as typeof import("../claims/scoped-idempotency");
   if (current === latest) {
-    const { applyDerivedV10 } = require("../derived") as typeof import("../derived");
     db.transaction(() => {
       applyDerivedV10(db);
       repairClaimsCompatibility(db, options);
@@ -431,38 +422,8 @@ function migrate(db: Database, options: { includeStaging?: boolean } = {}): void
   assertLedgerSchema(db, latest);
 }
 
-const HOT_SCHEMA_TABLES = [
-  "schema_version",
-  "events",
-  "claims",
-  "proposals",
-  "claim_supersessions",
-  "claim_bindings",
-  "retrieval_ops",
-  "identity_links",
-  "canon_write_intents",
-  "source_event_bindings",
-  "source_grants",
-  "connector_sensitivity",
-  "native_owner_evidence",
-  "event_purges",
-  "canon_receipts",
-  "canon_machine_byte_intents",
-  "canon_machine_body_images",
-  "search_docs",
-  "search_documents",
-] as const;
-
-/**
- * Populate per-connection schema caches after schema commits so subsequent
- * write transactions (e.g. batched ingest) do not re-query pragma_table_list
- * on every event while db.inTransaction is true.
- */
 function warmLedgerSchemaCaches(db: Database): void {
   if (db.inTransaction) return;
-  for (const table of HOT_SCHEMA_TABLES) {
-    tableExists(db, table);
-  }
   tableColumns(db, "schema_version");
   tableColumns(db, "claims");
   tableColumns(db, "proposals");
@@ -477,8 +438,6 @@ export function ensureLedgerSchema(
   db: Database,
   options: { includeStaging?: boolean } = {},
 ): void {
-  const { initServe } = require("../serve/schema") as typeof import("../serve/schema");
-  const { initCanon } = require("../canon/schema") as typeof import("../canon/schema");
   retryWhileBusy(() => {
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA foreign_keys = ON");

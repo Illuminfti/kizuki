@@ -18,6 +18,7 @@ import {
   type PageAction,
   type ReceiptKind,
 } from "./receipts";
+import { UndoError } from "./errors";
 import { undoReceiptOwned, type UndoReceiptResult } from "./undo";
 
 const MEMORY_SNAPSHOTS_DDL = `
@@ -375,18 +376,23 @@ export function listMemoryHistory(
   }
 
   if (options.include_receipts !== false && tableExists(db, "canon_receipts")) {
-    const hasReceiptState = db
-      .query<{ name: string }, []>("PRAGMA table_info(canon_receipts)")
-      .all()
-      .some((col) => col.name === "receipt_state");
+    const receiptCols = new Set(
+      db
+        .query<{ name: string }, []>("PRAGMA table_info(canon_receipts)")
+        .all()
+        .map((col) => col.name),
+    );
+    const hasReceiptState = receiptCols.has("receipt_state");
+    const hasErasedAt = receiptCols.has("erased_at");
+    const atExpr = hasErasedAt ? "COALESCE(at, erased_at, '')" : "COALESCE(at, '')";
     const clauses: string[] = [];
     const bindings: (string | number)[] = [];
     if (options.since !== undefined) {
-      clauses.push("at >= ?");
+      clauses.push(`${atExpr} >= ?`);
       bindings.push(options.since);
     }
     if (options.until !== undefined) {
-      clauses.push("at <= ?");
+      clauses.push(`${atExpr} <= ?`);
       bindings.push(options.until);
     }
     const where = clauses.length === 0 ? "" : `WHERE ${clauses.join(" AND ")}`;
@@ -396,28 +402,28 @@ export function listMemoryHistory(
         {
           rowid: number;
           receipt_id: string;
-          receipt_kind: ReceiptKind;
-          page_path: string;
-          page_action: PageAction;
-          writer: string;
+          receipt_kind: ReceiptKind | null;
+          page_path: string | null;
+          page_action: PageAction | null;
+          writer: string | null;
           reverts: string | null;
           reverted_by: string | null;
-          claim_ids: string;
+          claim_ids: string | null;
           at: string;
           receipt_state: string | null;
         },
         (string | number)[]
       >(
-        `SELECT rowid, receipt_id, receipt_kind, page_path, page_action, writer, reverts, reverted_by, claim_ids, at, ${stateCol}
+        `SELECT rowid, receipt_id, receipt_kind, page_path, page_action, writer, reverts, reverted_by, claim_ids, ${atExpr} AS at, ${stateCol}
            FROM canon_receipts ${where}
-          ORDER BY at DESC, rowid DESC
+          ORDER BY ${atExpr} DESC, rowid DESC
           LIMIT ?`,
       )
       .all(...bindings, limit);
     for (const row of rows) {
       const erased = row.receipt_state === "erased";
       let claimCount = 0;
-      if (!erased) {
+      if (!erased && typeof row.claim_ids === "string") {
         try {
           const parsed = JSON.parse(row.claim_ids) as unknown;
           if (Array.isArray(parsed)) claimCount = parsed.length;
@@ -425,21 +431,22 @@ export function listMemoryHistory(
           claimCount = 0;
         }
       }
+      const effectiveAt = row.at ?? "";
       entries.push({
         entry: {
           kind: "receipt",
           id: row.receipt_id,
-          at: row.at,
-          receipt_kind: row.receipt_kind,
-          page_path: erased ? "" : row.page_path,
-          page_action: row.page_action,
-          writer: row.writer,
+          at: effectiveAt,
+          receipt_kind: row.receipt_kind ?? "write",
+          page_path: erased ? "" : (row.page_path ?? ""),
+          page_action: row.page_action ?? "edit",
+          writer: erased ? "erased" : (row.writer ?? "unknown"),
           reverts: row.reverts,
           reverted_by: row.reverted_by,
           claim_count: claimCount,
           erased,
         },
-        sortAt: row.at,
+        sortAt: effectiveAt,
         sortSeq: row.rowid,
         sortId: `0:${row.receipt_id}`,
       });
@@ -506,19 +513,26 @@ function resolveRef(db: Database, ref: string): ResolvedMemoryRef {
   }
 
   if (hasReceipts) {
+    const hasErasedAt = db
+      .query<{ name: string }, []>("PRAGMA table_info(canon_receipts)")
+      .all()
+      .some((col) => col.name === "erased_at");
+    const atExpr = hasErasedAt ? "COALESCE(at, erased_at, '')" : "COALESCE(at, '')";
     const receipt = db
       .query<{ rowid: number; receipt_id: string; at: string }, [string]>(
-        "SELECT rowid, receipt_id, at FROM canon_receipts WHERE receipt_id = ? LIMIT 1",
+        `SELECT rowid, receipt_id, ${atExpr} AS at FROM canon_receipts WHERE receipt_id = ? LIMIT 1`,
       )
       .get(ref);
     if (receipt !== null) {
-      const claimWatermark = hasClaims
-        ? (db
-            .query<{ rowid: number }, [string]>(
-              "SELECT max(rowid) AS rowid FROM claims WHERE created_at <= ?",
-            )
-            .get(receipt.at)?.rowid ?? 0)
-        : 0;
+      const effectiveAt = receipt.at ?? "";
+      const claimWatermark =
+        hasClaims && effectiveAt.length > 0
+          ? (db
+              .query<{ rowid: number }, [string]>(
+                "SELECT max(rowid) AS rowid FROM claims WHERE created_at <= ?",
+              )
+              .get(effectiveAt)?.rowid ?? 0)
+          : 0;
       return {
         ref,
         kind: "receipt",
@@ -526,7 +540,7 @@ function resolveRef(db: Database, ref: string): ResolvedMemoryRef {
         receipt_id: receipt.receipt_id,
         receipt_rowid: receipt.rowid,
         claim_rowid: claimWatermark,
-        at: receipt.at,
+        at: effectiveAt,
       };
     }
   }
@@ -761,6 +775,151 @@ function currentFileHash(io: { vault_path: string }, relPath: string): string {
   return hashFile(fullPath);
 }
 
+export interface PlannedMemoryRevertItem {
+  readonly receipt_id: string;
+  readonly page_path: string;
+  readonly page_action: PageAction;
+  readonly at: string;
+}
+
+export interface MemoryRevertPlan {
+  readonly target_ref: string | null;
+  readonly planned: readonly PlannedMemoryRevertItem[];
+}
+
+function validateAndPlanRevert(
+  owned: { db: Database; vault_path: string },
+  target: string | readonly string[],
+): { target_ref: string | null; loaded: { rowid: number; receipt: CanonReceipt }[] } {
+  let targetRef: string | null = null;
+  let rawReceiptIds: string[];
+
+  if (typeof target === "string") {
+    targetRef = target;
+    const resolved = resolveRef(owned.db, target);
+    if (resolved.kind === "receipt" && resolved.receipt_id !== null) {
+      rawReceiptIds = [resolved.receipt_id];
+    } else {
+      const rows = tableExists(owned.db, "canon_receipts")
+        ? owned.db
+            .query<{ receipt_id: string }, [number]>(
+              `SELECT receipt_id FROM canon_receipts
+                WHERE rowid > ?
+                  AND receipt_kind = 'write'
+                  AND reverted_by IS NULL
+                ORDER BY rowid DESC`,
+            )
+            .all(resolved.receipt_rowid)
+        : [];
+      rawReceiptIds = rows.map((row) => row.receipt_id);
+    }
+  } else {
+    rawReceiptIds = [...new Set(target)];
+  }
+
+  if (rawReceiptIds.length === 0) {
+    return { target_ref: targetRef, loaded: [] };
+  }
+
+  // Pre-validate EVERY receipt in the batch before mutating any file or DB row.
+  const loaded: { rowid: number; receipt: CanonReceipt }[] = [];
+  for (const receiptId of rawReceiptIds) {
+    const record = getCanonReceiptRecord(owned.db, receiptId);
+    if (record !== null && isErasedReceipt(record)) {
+      throw new MemoryHistoryError("erased", `cannot revert erased receipt ${receiptId}`);
+    }
+    const receipt = getCanonReceipt(owned.db, receiptId);
+    if (receipt === null) {
+      throw new MemoryHistoryError("receipt_unknown", `unknown receipt ${receiptId}`);
+    }
+    if (receipt.kind === "purge_rewrite") {
+      throw new MemoryHistoryError("purge_protected", `cannot revert purge rewrite receipt ${receiptId}`);
+    }
+    if (receipt.reverted_by !== null) {
+      throw new MemoryHistoryError("already_reverted", `receipt ${receiptId} was already reverted by ${receipt.reverted_by}`);
+    }
+    const rowid =
+      owned.db
+        .query<{ rowid: number }, [string]>("SELECT rowid FROM canon_receipts WHERE receipt_id = ?")
+        .get(receiptId)?.rowid ?? 0;
+    loaded.push({ rowid, receipt });
+  }
+
+  // Sort reverse chronologically by (at, receipt_id) matching laterReceiptsForPage / undoReceiptOwned.
+  loaded.sort(
+    (a, b) =>
+      b.receipt.at.localeCompare(a.receipt.at) ||
+      b.receipt.receipt_id.localeCompare(a.receipt.receipt_id) ||
+      b.rowid - a.rowid,
+  );
+  const batchSet = new Set(loaded.map((item) => item.receipt.receipt_id));
+  const newestByPath = new Map<string, CanonReceipt>();
+
+  for (const { receipt } of loaded) {
+    if (!newestByPath.has(receipt.page_path)) {
+      newestByPath.set(receipt.page_path, receipt);
+    }
+    const later = laterReceiptsForPage(owned.db, receipt.page_path, {
+      at: receipt.at,
+      receipt_id: receipt.receipt_id,
+    });
+    for (const after of later) {
+      if (after.reverted_by === null && after.kind !== "revert" && !batchSet.has(after.receipt_id)) {
+        throw new MemoryHistoryError(
+          "later_receipt_missing",
+          `receipt ${receipt.receipt_id} on ${receipt.page_path} has later unincluded receipt ${after.receipt_id}`,
+        );
+      }
+    }
+    if (receipt.archive_path !== null) {
+      const files = canonFilesFor(owned as never);
+      if (files !== undefined) {
+        const snap = files.read(receipt.archive_path);
+        if (snap === null) {
+          throw new MemoryHistoryError("archive_missing", `archive missing for receipt ${receipt.receipt_id}: ${receipt.archive_path}`);
+        }
+        snap.close();
+      } else if (!existsSync(containedVaultFile(owned.vault_path, receipt.archive_path))) {
+        throw new MemoryHistoryError("archive_missing", `archive missing for receipt ${receipt.receipt_id}: ${receipt.archive_path}`);
+      }
+    }
+  }
+
+  // Verify current on-disk bytes match the newest receipt for every touched path.
+  for (const [pagePath, newest] of newestByPath) {
+    const diskHash = currentFileHash(owned, pagePath);
+    if (diskHash !== newest.after_hash) {
+      throw new MemoryHistoryError(
+        "page_changed",
+        `page ${pagePath} on disk changed since receipt ${newest.receipt_id}`,
+      );
+    }
+  }
+
+  return { target_ref: targetRef, loaded };
+}
+
+/**
+ * Pure read-only pre-validation and unwind plan shared by CLI `--dry-run` and
+ * `revertMemoryBatch`, so dry-run never approves a batch that `--apply` rejects.
+ */
+export function planMemoryRevert(
+  db: Database,
+  vaultPath: string,
+  target: string | readonly string[],
+): MemoryRevertPlan {
+  const { target_ref, loaded } = validateAndPlanRevert({ db, vault_path: vaultPath }, target);
+  return {
+    target_ref,
+    planned: loaded.map(({ receipt }) => ({
+      receipt_id: receipt.receipt_id,
+      page_path: receipt.page_path,
+      page_action: receipt.page_action,
+      at: receipt.at,
+    })),
+  };
+}
+
 /**
  * Atomically pre-validates and reverts a batch of canon receipts (or every
  * active write receipt after a named/ID snapshot) in reverse chronological order
@@ -783,104 +942,9 @@ export async function revertMemoryBatch(
 
   try {
     return await withCanonMutationAsync(io, async (scope, owned) => {
-      let targetRef: string | null = null;
-      let rawReceiptIds: string[];
-
-      if (typeof target === "string") {
-        targetRef = target;
-        const resolved = resolveRef(owned.db, target);
-        if (resolved.kind === "receipt" && resolved.receipt_id !== null) {
-          rawReceiptIds = [resolved.receipt_id];
-        } else {
-          const rows = tableExists(owned.db, "canon_receipts")
-            ? owned.db
-                .query<{ receipt_id: string }, [number]>(
-                  `SELECT receipt_id FROM canon_receipts
-                    WHERE rowid > ?
-                      AND receipt_kind = 'write'
-                      AND reverted_by IS NULL
-                    ORDER BY rowid DESC`,
-                )
-                .all(resolved.receipt_rowid)
-            : [];
-          rawReceiptIds = rows.map((row) => row.receipt_id);
-        }
-      } else {
-        rawReceiptIds = [...new Set(target)];
-      }
-
-      if (rawReceiptIds.length === 0) {
-        return { target_ref: targetRef, count: 0, reverted: [] };
-      }
-
-      // Pre-validate EVERY receipt in the batch before mutating any file or DB row.
-      const loaded: { rowid: number; receipt: CanonReceipt }[] = [];
-      for (const receiptId of rawReceiptIds) {
-        const record = getCanonReceiptRecord(owned.db, receiptId);
-        if (record !== null && isErasedReceipt(record)) {
-          throw new MemoryHistoryError("erased", `cannot revert erased receipt ${receiptId}`);
-        }
-        const receipt = getCanonReceipt(owned.db, receiptId);
-        if (receipt === null) {
-          throw new MemoryHistoryError("receipt_unknown", `unknown receipt ${receiptId}`);
-        }
-        if (receipt.kind === "purge_rewrite") {
-          throw new MemoryHistoryError("purge_protected", `cannot revert purge rewrite receipt ${receiptId}`);
-        }
-        if (receipt.reverted_by !== null) {
-          throw new MemoryHistoryError("already_reverted", `receipt ${receiptId} was already reverted by ${receipt.reverted_by}`);
-        }
-        const rowid =
-          owned.db
-            .query<{ rowid: number }, [string]>("SELECT rowid FROM canon_receipts WHERE receipt_id = ?")
-            .get(receiptId)?.rowid ?? 0;
-        loaded.push({ rowid, receipt });
-      }
-
-      // Sort reverse chronologically (newest rowid first) so per-page chains unwind cleanly.
-      loaded.sort((a, b) => b.rowid - a.rowid || b.receipt.receipt_id.localeCompare(a.receipt.receipt_id));
-      const batchSet = new Set(loaded.map((item) => item.receipt.receipt_id));
-      const newestByPath = new Map<string, CanonReceipt>();
-
-      for (const { receipt } of loaded) {
-        if (!newestByPath.has(receipt.page_path)) {
-          newestByPath.set(receipt.page_path, receipt);
-        }
-        const later = laterReceiptsForPage(owned.db, receipt.page_path, {
-          at: receipt.at,
-          receipt_id: receipt.receipt_id,
-        });
-        for (const after of later) {
-          if (after.reverted_by === null && !batchSet.has(after.receipt_id)) {
-            throw new MemoryHistoryError(
-              "later_receipt_missing",
-              `receipt ${receipt.receipt_id} on ${receipt.page_path} has later unincluded receipt ${after.receipt_id}`,
-            );
-          }
-        }
-        if (receipt.archive_path !== null) {
-          const files = canonFilesFor(owned);
-          if (files !== undefined) {
-            const snap = files.read(receipt.archive_path);
-            if (snap === null) {
-              throw new MemoryHistoryError("archive_missing", `archive missing for receipt ${receipt.receipt_id}: ${receipt.archive_path}`);
-            }
-            snap.close();
-          } else if (!existsSync(containedVaultFile(owned.vault_path, receipt.archive_path))) {
-            throw new MemoryHistoryError("archive_missing", `archive missing for receipt ${receipt.receipt_id}: ${receipt.archive_path}`);
-          }
-        }
-      }
-
-      // Verify current on-disk bytes match the newest receipt for every touched path.
-      for (const [pagePath, newest] of newestByPath) {
-        const diskHash = currentFileHash(owned, pagePath);
-        if (diskHash !== newest.after_hash) {
-          throw new MemoryHistoryError(
-            "page_changed",
-            `page ${pagePath} on disk changed since receipt ${newest.receipt_id}`,
-          );
-        }
+      const { target_ref, loaded } = validateAndPlanRevert(owned, target);
+      if (loaded.length === 0) {
+        return { target_ref, count: 0, reverted: [] };
       }
 
       // All pre-checks passed: execute reverts in reverse chronological order inside the single lock.
@@ -892,10 +956,22 @@ export async function revertMemoryBatch(
         reverted.push(result);
       }
 
-      return { target_ref: targetRef, count: reverted.length, reverted };
+      return { target_ref, count: reverted.length, reverted };
     });
   } catch (error) {
     if (error instanceof MemoryHistoryError) throw error;
+    if (error instanceof UndoError) {
+      const codeMap: Partial<Record<string, MemoryHistoryErrorCode>> = {
+        unknown_receipt: "receipt_unknown",
+        already_reverted: "already_reverted",
+        later_receipt: "later_receipt_missing",
+        page_changed: "page_changed",
+        archive_missing: "archive_missing",
+        purge_protected: "purge_protected",
+        erased: "erased",
+      };
+      throw new MemoryHistoryError(codeMap[error.code] ?? "page_changed", error.message);
+    }
     if (error instanceof Error && "code" in error && (error as { code?: string }).code === "writer_busy") {
       throw new MemoryHistoryError("writer_busy", "canon writer is busy; retry batch revert");
     }

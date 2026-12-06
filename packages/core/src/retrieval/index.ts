@@ -110,20 +110,5 @@ export type {
   NativeStoredEdge,
   SqlQueryRows,
 } from "./native-store";
-export {
-  HYBRID_RETRIEVAL_DESCRIPTOR,
-  HYBRID_RETRIEVAL_ENGINE_REL,
-  HYBRID_RETRIEVAL_ID,
-  HybridRetrievalPort,
-  createHybridRetrievalPort,
-  eraseOwnedHybridGeneration,
-  registerHybridRetrievalPort,
-  validateHybridGeneration,
-} from "./hybrid";
-export type {
-  HybridFusionMode,
-  HybridLaneWeights,
-  HybridRetrievalOptions,
-} from "./hybrid";
 
 registerFts5RetrievalPort();

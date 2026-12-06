@@ -340,7 +340,7 @@ export function packagedQuickStart(input: { version: string; target: ReleaseTarg
     "writes nothing. restore --into requires an empty target.",
     "",
     "The executables do not automatically read .env or bunfig.toml. External network",
-    "access is limited to configured connectors and model endpoints. The PostgreSQL/pgvector",
+    "access is limited to configured connectors and model endpoints. The embedded hybrid",
     "retrieval engine and tokenizer are bundled for offline use. Local GGUF model",
     "weights are not bundled; search remains available without them.",
     "",

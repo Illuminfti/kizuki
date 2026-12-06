@@ -575,7 +575,10 @@ function searchPlan(
   }
 
   const need = limit * windows + skip;
-  if (need <= CANDIDATE_FAST_CAP) {
+  // Tiered rowid bounds consult global search_documents bounds, so only owner/unscoped
+  // queries may enter this fast path; scoped readers always use the single exact filtered
+  // FTS5 query below so hidden documents never alter their query shape or candidate window.
+  if (source?.owner !== false && need <= CANDIDATE_FAST_CAP) {
     const ftsParts = parsedTokens.map(formatFtsToken);
     const titleMatch =
       ftsParts.length === 1
@@ -640,6 +643,12 @@ function searchPlan(
           `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ? AND search_docs.rowid >= ? AND search_docs.rowid <= ? AND search_docs.scope = 'canon'${canonOnlyFilters} ORDER BY rowid DESC LIMIT ${CANDIDATE_CANON_CAP})`,
         );
         tierBindings.push(ftsQuery, canonBounds.lo, canonBounds.hi, ...canonOnlyBindings);
+      }
+      if (canonBounds !== null && canonBounds.max_all !== null) {
+        tiers.push(
+          `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ? AND search_docs.rowid > ? AND search_docs.scope = 'canon'${canonOnlyFilters} ORDER BY rowid DESC LIMIT ${CANDIDATE_CANON_CAP})`,
+        );
+        tierBindings.push(ftsQuery, canonBounds.max_all, ...canonOnlyBindings);
       }
       tiers.push(
         `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ?${filters} ORDER BY rowid DESC LIMIT ${CANDIDATE_GENERAL_CAP})`,

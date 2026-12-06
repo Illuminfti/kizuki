@@ -27,7 +27,8 @@ interface CachedVersionQuery {
   entries: Map<string, CachedVersionEntry>;
 }
 
-const versionQueryCache = new WeakMap<Database, CachedVersionQuery>();
+const ownerVersionQueryCache = new WeakMap<Database, CachedVersionQuery>();
+const scopedVersionQueryCache = new WeakMap<Database, CachedVersionQuery>();
 
 function versionScopeKey(scope: VersionScope): string {
   if (
@@ -62,7 +63,7 @@ function readSchemaAndEpoch(
     if (isOwner) {
       const row = db
         .query<{ sv: number; ep: number; gs: string | null }, []>(
-          "SELECT (SELECT schema_version FROM pragma_schema_version) AS sv, (coalesce((SELECT max(sequence) FROM source_grant_receipts), 0) > 0) AS ep, CASE WHEN EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_grants') THEN (SELECT group_concat(source_key || ':' || status || ':' || revision || ':' || length(policy), '|') FROM (SELECT source_key, status, revision, policy FROM source_grants ORDER BY source_key)) ELSE '' END AS gs",
+          "SELECT (SELECT schema_version FROM pragma_schema_version) AS sv, (coalesce((SELECT max(sequence) FROM source_grant_receipts), 0) > 0) AS ep, CASE WHEN EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_grants') THEN (SELECT group_concat(source_key || ':' || status || ':' || revision || ':' || policy_digest, '|') FROM (SELECT source_key, status, revision, policy_digest FROM source_grants ORDER BY source_key)) ELSE '' END AS gs",
         )
         .get()!;
       return { schemaVersion: row.sv, epochActive: row.ep === 1, ownerGrantsStamp: row.gs ?? "" };
@@ -138,9 +139,11 @@ export function currentVersionSql(db: Database, scope: VersionScope) {
 
 export function isCurrentVersion(db: Database, eventId: string, scope: VersionScope): boolean {
   const isOwner = scope.source?.owner === true;
-  let cached = versionQueryCache.get(db);
+  const cacheMap = isOwner ? ownerVersionQueryCache : scopedVersionQueryCache;
+  let cached = cacheMap.get(db);
+  let state: { schemaVersion: number; epochActive: boolean; ownerGrantsStamp: string } | undefined;
   if (cached !== undefined) {
-    const state = readSchemaAndEpoch(db, cached.hasReceipts, isOwner);
+    state = readSchemaAndEpoch(db, cached.hasReceipts, isOwner);
     if (
       state.schemaVersion !== cached.schemaVersion ||
       state.epochActive !== cached.epochActive ||
@@ -152,8 +155,8 @@ export function isCurrentVersion(db: Database, eventId: string, scope: VersionSc
   const key = versionScopeKey(scope);
   let entry = cached?.entries.get(key);
   if (entry === undefined) {
-    const hasReceipts = tableExists(db, "source_grant_receipts");
-    const state = readSchemaAndEpoch(db, hasReceipts, isOwner);
+    const hasReceipts = cached?.hasReceipts ?? tableExists(db, "source_grant_receipts");
+    const currentState = state ?? readSchemaAndEpoch(db, hasReceipts, isOwner);
     const current = currentVersionSql(db, scope);
     entry = {
       stmt: db.query(`SELECT 1 FROM events WHERE event_id = ? AND ${current.sql}`),
@@ -161,15 +164,13 @@ export function isCurrentVersion(db: Database, eventId: string, scope: VersionSc
     };
     if (cached === undefined) {
       cached = {
-        schemaVersion: state.schemaVersion,
+        schemaVersion: currentState.schemaVersion,
         hasReceipts,
-        epochActive: state.epochActive,
-        ownerGrantsStamp: isOwner ? state.ownerGrantsStamp : "",
+        epochActive: currentState.epochActive,
+        ownerGrantsStamp: isOwner ? currentState.ownerGrantsStamp : "",
         entries: new Map(),
       };
-      versionQueryCache.set(db, cached);
-    } else if (isOwner && cached.ownerGrantsStamp === "" && state.ownerGrantsStamp !== "") {
-      cached.ownerGrantsStamp = state.ownerGrantsStamp;
+      cacheMap.set(db, cached);
     }
     if (cached.entries.size >= 64) cached.entries.clear();
     cached.entries.set(key, entry);

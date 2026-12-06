@@ -70,7 +70,7 @@ export function openDirectBackend(directory: string): NativeBackend {
 /** Only the daemon uses a worker so disk IO never stalls its HTTP listener. */
 export function openWorkerBackend(directory: string): NativeBackend {
   const { port1: channel, port2 } = new MessageChannel();
-  const worker = new Worker(new URL("./worker-entry.ts", import.meta.url), {
+  const worker = new Worker(new URL(import.meta.url), {
     workerData: { kind: EMBEDDED_SQL_WORKER, directory, channel: port2 },
     transferList: [port2],
   });

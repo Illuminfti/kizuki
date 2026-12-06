@@ -644,6 +644,7 @@ function mkdirPrivate(path: string, syncBatch?: StagingSyncBatch): void {
   if (parent !== path && !existsSync(parent)) mkdirPrivate(parent, syncBatch);
   mkdirSync(path, { mode: DIR_MODE });
   chmodSync(path, DIR_MODE);
+  if (parent !== path) syncBatch?.trackDir(parent);
   syncBatch?.trackDir(path);
 }
 
@@ -2942,7 +2943,7 @@ export function restoreVault(
     }
     // Pre-seed layout directories and static ignore files so canonical initVault
     // avoids extra ext4 fsync cycles while still enforcing git/doctrine/journal rules.
-    for (const rel of RESTORE_STAGE_DIRS) mkdirPrivate(join(staging, rel));
+    for (const rel of RESTORE_STAGE_DIRS) mkdirPrivate(join(staging, rel), syncBatch);
     const rootGitIgnore = join(staging, ".gitignore");
     if (!existsSync(rootGitIgnore)) writePrivateFile(rootGitIgnore, Buffer.from("/.kizuki/\n"), syncBatch);
     const controlGitIgnore = join(staging, CONTROL_DIR, ".gitignore");
@@ -3026,7 +3027,7 @@ export function restoreVault(
         }
         const claimInsert = db.prepare(INSERT_CLAIM_SQL);
         let needsFullCompatSync =
-          manifest.schema !== BACKUP_SCHEMA || manifest.schema_versions.ledger < 38;
+          manifest.schema !== BACKUP_SCHEMA || manifest.schema_versions.ledger < LEDGER_SCHEMA_VERSION;
         const activeClaimSignatures = new Set<string>();
         forEachBackupRow(source, manifest, "claims/claims.jsonl", false, (row) => {
           insertClaimRow(claimInsert, row);

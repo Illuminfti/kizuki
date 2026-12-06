@@ -7,6 +7,7 @@ import {
   createMemorySnapshot,
   diffMemoryState,
   listMemoryHistory,
+  planMemoryRevert,
   revertMemoryBatch,
 } from "../../src/canon/history";
 import { resolveTarget } from "../../src/canon/arbiter";
@@ -295,6 +296,43 @@ describe("native versioned memory (canon/history)", () => {
       });
       expect(existsSync(join(f.vault, r1.page_path))).toBe(true);
       expect(getCanonReceipt(f.db, r1.receipt_id)?.reverted_by).toBeNull();
+
+      // 3. Shared planMemoryRevert agrees with revertMemoryBatch on page_changed & missing archives.
+      expect(() => planMemoryRevert(f.db, f.vault, [r1.receipt_id, r2.receipt_id])).toThrow(MemoryHistoryError);
+    } finally {
+      f.dispose();
+    }
+  });
+
+  test("listMemoryHistory and diffMemoryState handle erased v2 receipts with NULL fields without crashing", async () => {
+    const f = canonFixture();
+    try {
+      f.db.query(
+        `INSERT INTO canon_receipts (
+           receipt_id, receipt_kind, claim_ids, page_path, page_action, before_hash, after_hash,
+           archive_path, writer, producer, model_ref, authority, confidence, sensitivity, taint,
+           provenance, superseded, candidates, retrieval_ops, reverts, reverted_by, at, kind,
+           record_codec, receipt_state, own_id_origin, purge_receipt_id, erased_at, erasure_integrity
+         ) VALUES (
+           'erased-rec-1', NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, NULL, NULL, NULL, 'private', NULL,
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+           'kizuki.canon-receipt/v2', 'erased', 'core', 'purge-1', '2026-04-02T00:00:00.000Z', 'integrity-1'
+         )`,
+      ).run();
+      const entries = listMemoryHistory(f.db, { limit: 10 });
+      const erased = entries.find((e) => e.id === "erased-rec-1");
+      expect(erased).toBeDefined();
+      expect(erased?.kind).toBe("receipt");
+      if (erased?.kind === "receipt") {
+        expect(erased.erased).toBe(true);
+        expect(erased.at).toBe("2026-04-02T00:00:00.000Z");
+        expect(erased.writer).toBe("erased");
+        expect(erased.page_path).toBe("");
+      }
+      const diff = diffMemoryState(f.db, "erased-rec-1", "HEAD");
+      expect(diff.from.receipt_id).toBe("erased-rec-1");
+      expect(diff.from.at).toBe("2026-04-02T00:00:00.000Z");
     } finally {
       f.dispose();
     }

@@ -1,4 +1,5 @@
-import type { Tiktoken, TiktokenBPE } from "js-tiktoken/lite";
+import { Tiktoken, type TiktokenBPE } from "js-tiktoken/lite";
+import cl100kBase from "js-tiktoken/ranks/cl100k_base";
 
 /** This packet's encoding, not a promise about the downstream model's tokenizer. */
 export const PACKET_TOKENIZER_ID = "js-tiktoken@1.0.21/cl100k_base";
@@ -8,7 +9,6 @@ const SEGMENT_CACHE_MAX = 4_096;
 const EXACT_CACHE_MAX = 256;
 const EXACT_CACHE_MAX_CHARS = 16_384;
 
-let loadedRanks: TiktokenBPE | undefined;
 let patRegexCached: RegExp | undefined;
 let encoding: Tiktoken | undefined;
 let binRanks: Map<string, number> | undefined;
@@ -18,14 +18,7 @@ const segmentCountCache = new Map<string, number>();
 const exactCountCache = new Map<string, number>();
 
 function loadRanks(): TiktokenBPE {
-  if (loadedRanks === undefined) {
-    // Static require inside a function is bundled by `bun build --compile` while
-    // staying lazily evaluated until the first tokenization call.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const mod = require("js-tiktoken/ranks/cl100k_base") as { default?: TiktokenBPE } & TiktokenBPE;
-    loadedRanks = mod.default ?? mod;
-  }
-  return loadedRanks;
+  return cl100kBase;
 }
 
 function patRegex(): RegExp {
@@ -36,9 +29,7 @@ function patRegex(): RegExp {
 function vocabulary(): Tiktoken {
   // Most hosts never need token decoding. Build Tiktoken only on prefix truncation.
   if (encoding === undefined) {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { Tiktoken: TiktokenCtor } = require("js-tiktoken/lite") as { Tiktoken: typeof Tiktoken };
-    encoding = new TiktokenCtor(loadRanks());
+    encoding = new Tiktoken(loadRanks());
   }
   return encoding;
 }

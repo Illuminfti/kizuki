@@ -575,6 +575,18 @@ export function applyCanonWriteOwned(
   const expectedAfter = hashBytes(serializedAfter);
   let afterFirstAdmit: { dv: number; sv: number; tc: number; resCount: number | null } | null = null;
   const admit = (): void => {
+    // Source-tombstone proposals validate on-disk page bytes and identity, which can
+    // change outside SQLite (e.g. concurrent replacement during budget charging).
+    const sourceDeletion = claims.some((item) => requiresSourceTombstoneBinding(io.db, item));
+    if (sourceDeletion) {
+      for (const item of claims) requireSourceTombstoneProposal(io.db, item, io);
+      if (existing === null || prepared.action !== "archive" ||
+          primary.target !== target.rel_path.replace(/\.md$/, "") ||
+          prepared.page.body !== existing.page.body ||
+          primary.frontmatter["x-page-id"] !== pageId || primary.frontmatter["x-page-hash"] !== existing.hash) {
+        throw new SourceTombstoneError("source_tombstone_stale");
+      }
+    }
     const nowToken = readApplyChangeToken(io.db);
     // `commitCanonWrite` invokes `admit()` immediately before and after `charge()`
     // inside one IMMEDIATE transaction. If zero external commits/DDL occurred and the
@@ -619,16 +631,6 @@ export function applyCanonWriteOwned(
       requireSourceEvents(io.db, existingSources(prepared.page), { owner: true, purpose: "derive" });
       if (sourceSensitivity(io.db, provenance, prepared.sensitivity) !== prepared.page.data["sensitivity"]) {
         throw new CanonWriteError("decision_stale", "source sensitivity changed before byte admission");
-      }
-    }
-    const sourceDeletion = claims.some((item) => requiresSourceTombstoneBinding(io.db, item));
-    if (sourceDeletion) {
-      for (const item of claims) requireSourceTombstoneProposal(io.db, item, io);
-      if (existing === null || prepared.action !== "archive" ||
-          primary.target !== target.rel_path.replace(/\.md$/, "") ||
-          prepared.page.body !== existing.page.body ||
-          primary.frontmatter["x-page-id"] !== pageId || primary.frontmatter["x-page-hash"] !== existing.hash) {
-        throw new SourceTombstoneError("source_tombstone_stale");
       }
     }
     if (!sourceDeletion && !typed) requireExternalEvents(io.db, union([provenance, existingSources(prepared.page)]));

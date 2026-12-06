@@ -3,12 +3,11 @@ import {
   createMemorySnapshot,
   diffMemoryState,
   listMemoryHistory,
+  planMemoryRevert,
   revertMemoryBatch,
   type MemoryHistoryEntry,
   type MemoryStateDiff,
 } from "../../../core/src/canon/history";
-import { getCanonReceipt, getCanonReceiptRecord, isErasedReceipt } from "../../../core/src/canon/receipts";
-import { tableExists } from "../../../core/src/ledger/schema";
 import { isRfc3339 } from "../../../core/src/util/time";
 import { UsageError, parseArguments } from "../args";
 import { withReadVault, withVault } from "../context";
@@ -81,81 +80,6 @@ function printDiffText(io: CliIo, diff: MemoryStateDiff): void {
   for (const claim of diff.superseded_claims) {
     io.out(`- claim ${claim.claim_id} kind=${clean(claim.kind)} status=${clean(claim.status)}`);
   }
-}
-
-interface PlannedRevertItem {
-  readonly receipt_id: string;
-  readonly page_path: string;
-  readonly page_action: string;
-  readonly at: string;
-}
-
-function planRevertDryRun(
-  db: Parameters<typeof listMemoryHistory>[0],
-  targets: readonly string[],
-): { target_ref: string | null; planned: PlannedRevertItem[] } {
-  let targetRef: string | null = null;
-  let receiptIds: string[];
-
-  if (targets.length === 1) {
-    const ref = targets[0]!;
-    targetRef = ref;
-    const direct = getCanonReceipt(db, ref);
-    if (direct !== null) {
-      receiptIds = [direct.receipt_id];
-    } else {
-      const directRec = getCanonReceiptRecord(db, ref);
-      if (directRec !== null && isErasedReceipt(directRec)) {
-        throw new MemoryHistoryError("erased", `cannot revert erased receipt ${ref}`);
-      }
-      const diff = diffMemoryState(db, ref, "HEAD");
-      const rows = tableExists(db, "canon_receipts")
-        ? db
-            .query<{ receipt_id: string }, [number]>(
-              `SELECT receipt_id FROM canon_receipts
-                WHERE rowid > ?
-                  AND receipt_kind = 'write'
-                  AND reverted_by IS NULL
-                ORDER BY rowid DESC`,
-            )
-            .all(diff.from.receipt_rowid)
-        : [];
-      receiptIds = rows.map((row) => row.receipt_id);
-    }
-  } else {
-    receiptIds = [...new Set(targets)];
-  }
-
-  const loaded: { rowid: number; item: PlannedRevertItem }[] = [];
-  for (const receiptId of receiptIds) {
-    const rec = getCanonReceiptRecord(db, receiptId);
-    if (rec !== null && isErasedReceipt(rec)) {
-      throw new MemoryHistoryError("erased", `cannot revert erased receipt ${receiptId}`);
-    }
-    const receipt = getCanonReceipt(db, receiptId);
-    if (receipt === null) {
-      throw new MemoryHistoryError("receipt_unknown", `unknown receipt ${receiptId}`);
-    }
-    if (receipt.kind === "purge_rewrite") {
-      throw new MemoryHistoryError("purge_protected", `cannot revert purge rewrite receipt ${receiptId}`);
-    }
-    if (receipt.reverted_by !== null) {
-      throw new MemoryHistoryError("already_reverted", `receipt ${receiptId} was already reverted by ${receipt.reverted_by}`);
-    }
-    const rowid =
-      db.query<{ rowid: number }, [string]>("SELECT rowid FROM canon_receipts WHERE receipt_id = ?").get(receiptId)?.rowid ?? 0;
-    loaded.push({
-      rowid,
-      item: {
-        receipt_id: receipt.receipt_id,
-        page_path: receipt.page_path,
-        page_action: receipt.page_action,
-        at: receipt.at,
-      },
-    });
-  }
-  loaded.sort((a, b) => b.rowid - a.rowid || b.item.receipt_id.localeCompare(a.item.receipt_id));
-  return { target_ref: targetRef, planned: loaded.map((entry) => entry.item) };
 }
 
 export const HISTORY_USAGE =
@@ -267,7 +191,8 @@ export const historyCommand: Command = {
 
       if (!apply) {
         return await withReadVault(io, async (ctx) => {
-          const plan = planRevertDryRun(ctx.db, rest);
+          const target = rest.length === 1 ? rest[0]! : rest;
+          const plan = planMemoryRevert(ctx.db, ctx.vaultPath, target);
           ctx.assertCurrent();
           if (asJson) {
             io.out(jsonEnvelope("history", "ok", {
