@@ -8,7 +8,7 @@ import { initVault } from "../../src/vault/init";
 import { loadServeConfig } from "../../src/serve/config";
 import { runServeDaemon } from "../../src/serve/daemon";
 import { dueRails } from "../../src/serve/rails";
-import { listRunReceipts, nextScheduleSlot, persistRunReceipt } from "../../src/serve/receipts";
+import { listRunReceipts, nextScheduleSlot, persistRunReceipt, recoverRunJournal } from "../../src/serve/receipts";
 import { catchUpSchedule, pickDueRail } from "../../src/serve/schedule-policy";
 import { listSchedules } from "../../src/serve/schema";
 import { emptyRunTotals } from "../../src/serve/types";
@@ -116,4 +116,46 @@ test("a sync that stored nothing leaves the sweep to its own slot", () => withVa
   let ticks = 0;
   await runServeDaemon(db, root, { http: false, hooks: { sync: idleSync }, shouldContinue: () => ticks++ === 0 });
   expect(listRunReceipts(db).map(item => item.rail)).toEqual(["sync"]);
+}));
+
+test("mid-pass schedule advance by recovery receipt does not poison scheduled receipt or restart recovery", () => withVault(async (db, root) => {
+  const initialDue = "2026-12-06T00:34:10.834Z";
+  db.query("UPDATE schedules SET next_run_at=? WHERE rail='sync'").run(initialDue);
+  // Simulate an in-pass recovery receipt advancing the schedule while a scheduled sync is running.
+  persistRunReceipt(db, root, {
+    ...emptyRunTotals(),
+    run_id: "01M94CF6SMBH06FTYBFB89YKFD",
+    rail: "sync",
+    started_at: "2026-12-06T00:42:33.259Z",
+    finished_at: "2026-12-06T00:42:33.259Z",
+    status: "failed",
+    stopped: null,
+    errors: ["model attempt interrupted; token usage unknown"],
+  });
+  const advancedSlot = row(db, "sync").next_run_at;
+  expect(advancedSlot).toBe(nextScheduleSlot("2026-12-06T00:42:33.259Z", row(db, "sync").period_s, null));
+
+  // The in-flight scheduled sync finishes with its original due_at and must not
+  // append a conflicting schedule_transition or crash recoverRunJournal.
+  persistRunReceipt(db, root, {
+    ...emptyRunTotals(),
+    run_id: "01M94D0M6CFJQMFEBXHS9KG644",
+    rail: "sync",
+    started_at: "2026-12-06T00:45:41.452Z",
+    finished_at: "2026-12-06T00:56:23.191Z",
+    status: "stopped",
+    stopped: "serve:stop_requested",
+    execution: {
+      instance_id: "inst-1",
+      pid: 1234,
+      boot_id: "boot-1",
+      trigger: "scheduled",
+      due_at: initialDue,
+    },
+  });
+  expect(row(db, "sync").next_run_at).toBe(advancedSlot);
+  expect(() => recoverRunJournal(db, root)).not.toThrow();
+  const saved = listRunReceipts(db).find((item) => item.run_id === "01M94D0M6CFJQMFEBXHS9KG644");
+  expect(saved).toBeDefined();
+  expect(saved?.schedule_transition).toBeUndefined();
 }));

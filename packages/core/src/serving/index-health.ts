@@ -218,9 +218,11 @@ export function cachedSearchCanonScope(
       return { canonIds: [...cached.canonIds], canonPaths: [...cached.canonPaths], stamp };
     }
   }
-  const canonIds = index.pages
-    .filter((page) => eligible(page) && access.decision(page).allow)
-    .map((page) => `page:${page.id}`);
+  const canonIds = access.runBatch(() =>
+    index.pages
+      .filter((page) => eligible(page) && access.decision(page).allow)
+      .map((page) => `page:${page.id}`),
+  );
   const canonPaths = index.pages
     .filter((page) => authorize(grant, pageScope(ctx, page, grant)).allow)
     .map((page) => page.relPath);
@@ -269,44 +271,78 @@ export function visibleIndexDegraded(
       && sourceEventsAllowed(ctx.db, sources, { owner: ctx.principal.kind === "owner", purpose: ctx.sourcePurpose ?? "recall", deny_classes: denyClassesOf(grant), grantOf })
       && authorize(grant, { ...pageScope(ctx, page, grant), sensitivity: sourceSensitivity(ctx.db, sources, original, grantOf) }).allow;
   });
-  const projectable = access === undefined ? projectablePageEvidence(ctx.db, permitted)
-    : new Set(permitted.filter(page => access.projectable(page)).map(page => page.relPath));
   const exists = layer === "search"
     ? tableExists(ctx.db, "search_documents") && tableExists(ctx.db, "search_docs")
     : tableExists(ctx.db, "graph_edges");
 
   // Chunked IN-list lookup scoped strictly to permitted pages (noninterference-safe + avoids N per-page SELECTs).
+  // Owner reads all canon rows in one query without 28 json_each round-trips.
   let indexedCanon: Set<string> | null = null;
   if (layer === "search" && exists && permitted.length > 0) {
     indexedCanon = new Set<string>();
-    const stmt = ctx.db.query<{ path: string; doc_id: string }, [string]>(
-      "SELECT sd.path, sd.doc_id FROM search_documents sd WHERE sd.scope='canon' AND sd.doc_id IN (SELECT value FROM json_each(?)) AND EXISTS (SELECT 1 FROM search_docs f WHERE f.rowid=sd.rowid AND f.doc_id=sd.doc_id)",
-    );
-    const docIds = permitted.map((page) => `page:${page.id}`);
-    for (let offset = 0; offset < docIds.length; offset += 500) {
-      const rows = stmt.all(JSON.stringify(docIds.slice(offset, offset + 500)));
+    if (ctx.principal.kind === "owner" && pages === index.pages) {
+      const rows = ctx.db.query<{ path: string; doc_id: string }, []>(
+        "SELECT sd.path, sd.doc_id FROM search_documents sd WHERE sd.scope='canon' AND EXISTS (SELECT 1 FROM search_docs f WHERE f.rowid=sd.rowid AND f.doc_id=sd.doc_id)",
+      ).all();
       for (const row of rows) indexedCanon.add(`${row.path}\0${row.doc_id}`);
+    } else {
+      const stmt = ctx.db.query<{ path: string; doc_id: string }, [string]>(
+        "SELECT sd.path, sd.doc_id FROM search_documents sd WHERE sd.scope='canon' AND sd.doc_id IN (SELECT value FROM json_each(?)) AND EXISTS (SELECT 1 FROM search_docs f WHERE f.rowid=sd.rowid AND f.doc_id=sd.doc_id)",
+      );
+      const docIds = permitted.map((page) => `page:${page.id}`);
+      for (let offset = 0; offset < docIds.length; offset += 500) {
+        const rows = stmt.all(JSON.stringify(docIds.slice(offset, offset + 500)));
+        for (const row of rows) indexedCanon.add(`${row.path}\0${row.doc_id}`);
+      }
     }
   }
 
   const pageContext = { ...ctx, principal: { ...ctx.principal, grant } };
   let degraded = false;
-  for (const page of permitted) {
-    const evidence = access === undefined ? readAccess!.evidence(page, pageContext, false) : access.evidence(page);
-    if (!evidence.admitted && evidence.reason === "sources_unavailable" && ctx.principal.kind !== "owner") continue;
-    if (!(access === undefined ? pageDecision(index, grant, page, readAccess) : access.decision(page)).allow || !projectable.has(page.relPath) || !exists) {
-      degraded = true;
-      break;
+  const checkPages = (): void => {
+    // Owner short-circuit: for an owner reader, every permitted page is either
+    // admitted+projectable (in which case missing index/table => degraded) or
+    // not admitted/projectable (which also => degraded). So missing index or
+    // missing table unconditionally implies degraded before any per-page proof.
+    if (ctx.principal.kind === "owner" && permitted.length > 0) {
+      if (!exists) {
+        degraded = true;
+        return;
+      }
+      if (layer === "search") {
+        for (const page of permitted) {
+          if (!indexedCanon!.has(`${page.relPath}\0page:${page.id}`)) {
+            degraded = true;
+            return;
+          }
+        }
+      }
     }
-    if (layer === "search" && !indexedCanon!.has(`${page.relPath}\0page:${page.id}`)) {
-      degraded = true;
-      break;
+    const projectable = access === undefined ? projectablePageEvidence(ctx.db, permitted) : null;
+    for (const page of permitted) {
+      const evidence = access === undefined ? readAccess!.evidence(page, pageContext, false) : access.evidence(page);
+      if (!evidence.admitted && evidence.reason === "sources_unavailable" && ctx.principal.kind !== "owner") continue;
+      if (!(access === undefined ? pageDecision(index, grant, page, readAccess) : access.decision(page)).allow) {
+        degraded = true;
+        break;
+      }
+      const isProjectable = access === undefined ? projectable!.has(page.relPath) : access.projectable(page);
+      if (!isProjectable || !exists) {
+        degraded = true;
+        break;
+      }
+      if (layer === "search" && !indexedCanon!.has(`${page.relPath}\0page:${page.id}`)) {
+        degraded = true;
+        break;
+      }
     }
-  }
-  if (!degraded && layer === "graph") {
-    // Graph has no row for an isolated page. A missing generation indicates it was never projected.
-    degraded = !readDerivedMeta(ctx.db, "graph") && permitted.some(page => (access === undefined ? pageDecision(index, grant, page, readAccess) : access.decision(page)).allow);
-  }
+    if (!degraded && layer === "graph") {
+      // Graph has no row for an isolated page. A missing generation indicates it was never projected.
+      degraded = !readDerivedMeta(ctx.db, "graph") && permitted.some(page => (access === undefined ? pageDecision(index, grant, page, readAccess) : access.decision(page)).allow);
+    }
+  };
+  if (access !== undefined) access.runBatch(checkPages);
+  else checkPages();
 
   if (cacheKey !== null && degradedCache !== null) {
     lruSet(degradedCache, cacheKey, degraded, MAX_INDEX_HEALTH_CACHE);

@@ -3,7 +3,7 @@ import { normalizeReadArgs, type SearchArgsV2 } from "./v2/read-input";
 import { searchableText, servedTextMatcher } from "./search-match";
 import type { Database } from "bun:sqlite";
 import { denyClassesOf } from "../agents";
-import { cachedSearchCanonScope, visibleIndexDegraded, visibleLedgerIndexMissing } from "./index-health";
+import { cachedSearchCanonScope, visibleCanonStamp, visibleIndexDegraded, visibleLedgerIndexMissing } from "./index-health";
 import type { AuditDenial, AuditItem, Grant, Sensitivity } from "../agents";
 import { canonReadGeneration } from "../canon/write-intent";
 import { MAX_RETRIEVAL_LIMIT } from "../contracts/retrieval";
@@ -417,10 +417,28 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       const readAccess = createPageReadAccess(index, narrowed, grantOf);
       const classified: Classification = { canon: [], quoted: [], withheld: [] };
       const quoteCollector = new CanonicalQuoteCollector<AdmittedQuote>();
-      const { canonIds, canonPaths, stamp: canonStamp } = cachedSearchCanonScope(index, narrowed, access);
-      const rankedOpts = {
-        canonIds,
-        canonPaths,
+      // Owner fast-path: skip pre-validating every canon page in the vault before FTS5
+      // ranking. Every returned hit still runs full cryptographic `classify`/`pageDecision`,
+      // and question queries that hit only denied candidates fall back to the scoped pass
+      // so query-relaxation semantics stay identical. Scoped agents always pre-filter canon
+      // scope for non-interference.
+      const deferOwnerScope = ctx.principal.kind === "owner" && ctx.selection === undefined;
+      let canonIds: string[] | undefined;
+      let canonPaths: string[] | undefined;
+      let canonStamp: string | null;
+      if (deferOwnerScope) {
+        canonIds = undefined;
+        canonPaths = undefined;
+        canonStamp = visibleCanonStamp(ctx, narrowed, index);
+      } else {
+        const scopedCanon = cachedSearchCanonScope(index, narrowed, access);
+        canonIds = scopedCanon.canonIds;
+        canonPaths = scopedCanon.canonPaths;
+        canonStamp = scopedCanon.stamp;
+      }
+      const makeRankedOpts = (ids?: string[], paths?: string[]) => ({
+        ...(ids === undefined ? {} : { canonIds: ids }),
+        ...(paths === undefined ? {} : { canonPaths: paths }),
         ...base,
         limit: MAX_RETRIEVAL_LIMIT,
         ceiling: grant.ceiling,
@@ -429,43 +447,61 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
           purpose: ctx.sourcePurpose ?? "recall",
           deny_classes: denyClassesOf(grant),
         },
-      };
+      });
+      let rankedOpts = makeRankedOpts(canonIds, canonPaths);
       const degraded = new Set<string>();
       const coverage = new Map<string, number>();
       let read: SearchReadSnapshot | null = null;
-      let offset = 0;
-      let previousPage = "";
-      // Page the same rank order until MAX_RETRIEVAL_LIMIT authorized hits or the
-      // real end. FTS provenance is not an authorization predicate.
-      while (true) {
-        if (read !== null && offset > 0) assertSearchRead(ctx, read);
-        const ranked = searchAuditCandidates(ctx.db, query, {
-          ...rankedOpts,
-          ...(offset === 0 ? {} : { offset }),
-        });
-        for (const reason of ranked.degraded) if (!reason.startsWith("index-")) degraded.add(reason);
-        for (const candidate of ranked.candidates) if (candidate.coverage !== undefined) coverage.set(bareRetrievalId(candidate.doc_id), candidate.coverage);
-        if (ranked.candidates.length === 0) break;
-        const pageKey = ranked.candidates.map((hit) => hit.doc_id).join("\0");
-        if (pageKey === previousPage) break;
-        previousPage = pageKey;
-        absorbClassification(
-          classified,
-          classify(ctx.db, index, narrowed, ranked.candidates, seen, fullText, readAccess, grantOf, matcher?.matches),
-          quoteCollector,
-        );
-        if (
-          authorizedCount(classified) >= MAX_RETRIEVAL_LIMIT ||
-          ranked.candidates.length < MAX_RETRIEVAL_LIMIT
-        ) {
-          break;
+      const rankedSeen = new Set<string>();
+      const runRankedLoop = (): void => {
+        rankedSeen.clear();
+        let offset = 0;
+        let previousPage = "";
+        // Page the same rank order until MAX_RETRIEVAL_LIMIT authorized hits or the
+        // real end. FTS provenance is not an authorization predicate.
+        while (true) {
+          if (read !== null && offset > 0) assertSearchRead(ctx, read);
+          const ranked = searchAuditCandidates(ctx.db, query, {
+            ...rankedOpts,
+            ...(offset === 0 ? {} : { offset }),
+          });
+          for (const reason of ranked.degraded) if (!reason.startsWith("index-")) degraded.add(reason);
+          for (const candidate of ranked.candidates) if (candidate.coverage !== undefined) coverage.set(bareRetrievalId(candidate.doc_id), candidate.coverage);
+          if (ranked.candidates.length === 0) break;
+          const pageKey = ranked.candidates.map((hit) => hit.doc_id).join("\0");
+          if (pageKey === previousPage) break;
+          previousPage = pageKey;
+          for (const candidate of ranked.candidates) rankedSeen.add(candidate.doc_id);
+          absorbClassification(
+            classified,
+            classify(ctx.db, index, narrowed, ranked.candidates, seen, fullText, readAccess, grantOf, matcher?.matches),
+            quoteCollector,
+          );
+          if (
+            authorizedCount(classified) >= MAX_RETRIEVAL_LIMIT ||
+            ranked.candidates.length < MAX_RETRIEVAL_LIMIT
+          ) {
+            break;
+          }
+          if (offset === 0 && contract !== ENVELOPE_V2_SCHEMA) {
+            read = snapshotSearchRead(ctx, index.generation);
+          }
+          offset += ranked.candidates.length;
         }
-        if (offset === 0 && contract !== ENVELOPE_V2_SCHEMA) {
-          read = snapshotSearchRead(ctx, index.generation);
-        }
-        offset += ranked.candidates.length;
-      }
+      };
+      runRankedLoop();
       const question = isQuestionQuery(query);
+      if (deferOwnerScope && question && authorizedCount(classified) === 0 && classified.withheld.length > 0) {
+        const scopedCanon = cachedSearchCanonScope(index, narrowed, access);
+        canonIds = scopedCanon.canonIds;
+        canonPaths = scopedCanon.canonPaths;
+        canonStamp = scopedCanon.stamp;
+        rankedOpts = makeRankedOpts(canonIds, canonPaths);
+        seen.clear();
+        degraded.clear();
+        coverage.clear();
+        runRankedLoop();
+      }
       if (!question) {
       absorbClassification(
         classified,
@@ -494,7 +530,7 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       // Permission denials remain owner audit data, outside the visible rank window.
       if (ctx.principal.kind === "owner") {
         let skipWithheldScan = false;
-        if (classified.withheld.length === 0) {
+        if (classified.withheld.length === 0 && canonIds !== undefined) {
           const allEligibleCanonAdmitted =
             scope === "ledger" ||
             (() => {
@@ -506,11 +542,18 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
             (scope === "canon" || ownerCannotHaveDeniedEvents(ctx, narrowed, grantOf));
         }
         if (!skipWithheldScan) {
-          // One statement ranks every window of the bounded scan.
+          // One statement ranks every window of the bounded scan. Exclude doc_ids
+          // already classified by `runRankedLoop` so deferred owner scope never
+          // double-counts denials while still catching unhinted rows excluded by ceiling.
           const scanned = searchAuditCandidates(ctx.db, query, { ...base, limit: MAX_RETRIEVAL_LIMIT, source: rankedOpts.source, windows: WITHHELD_SCAN_BOUND / MAX_RETRIEVAL_LIMIT }).candidates;
           for (let skipped = 0; skipped < WITHHELD_SCAN_BOUND; skipped += MAX_RETRIEVAL_LIMIT) {
             const sample = scanned.slice(skipped, skipped + MAX_RETRIEVAL_LIMIT);
-            const denied = classify(ctx.db, index, narrowed, sample, seen, fullText, readAccess, grantOf, matcher?.matches, undefined, true).withheld;
+            const unseen = deferOwnerScope && canonIds === undefined
+              ? sample.filter((hit) => !rankedSeen.has(hit.doc_id))
+              : sample;
+            const denied = unseen.length === 0
+              ? []
+              : classify(ctx.db, index, narrowed, unseen, seen, fullText, readAccess, grantOf, matcher?.matches, undefined, true).withheld;
             const room = SEARCH_WITHHELD_CAP - classified.withheld.length;
             if (room > 0) classified.withheld.push(...denied.slice(0, room));
             if (sample.length < MAX_RETRIEVAL_LIMIT) break;

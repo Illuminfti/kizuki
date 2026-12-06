@@ -950,28 +950,37 @@ export function sourceEventsAllowed(
   if (scope.port !== undefined && !local && model === undefined) return false;
   if (model !== undefined && (!scope.model || scope.purpose !== "extract")) return false;
   if (scope.model && scope.purpose === "extract" && !local && model === undefined) return false;
+  const metaStmt = db.query<
+    {
+      source_key: string | null;
+      has_text: number;
+      has_subjects: number;
+      has_attachments: number;
+      has_metadata: number;
+    },
+    [string]
+  >(
+    `SELECT b.source_key,
+            CASE WHEN length(e.text) > 0 THEN 1 ELSE 0 END AS has_text,
+            CASE WHEN e.subjects <> '[]' THEN 1 ELSE 0 END AS has_subjects,
+            CASE WHEN e.attachments <> '[]' THEN 1 ELSE 0 END AS has_attachments,
+            CASE WHEN e.metadata <> '{}' THEN 1 ELSE 0 END AS has_metadata
+       FROM events e
+       LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
+      WHERE e.event_id = ?`,
+  );
+  const rawFieldsStmt = db.query<
+    { subjects: string; attachments: string; metadata: string },
+    [string]
+  >("SELECT subjects, attachments, metadata FROM events WHERE event_id = ?");
+  const nativeStmt = db.query<{ ok: number }, [string]>(
+    "SELECT 1 AS ok FROM native_owner_evidence WHERE event_id=? AND origin='correction'",
+  );
   for (const id of ids) {
-    const row = db
-      .query<
-        {
-          source_key: string | null;
-          text: string;
-          subjects: string;
-          attachments: string;
-          metadata: string;
-        },
-        [string]
-      >(
-        "SELECT e.text,e.subjects,e.attachments,e.metadata,b.source_key FROM events e LEFT JOIN source_event_bindings b ON b.event_id=e.event_id WHERE e.event_id=?",
-      )
-      .get(id);
+    const row = metaStmt.get(id);
     if (row === null) return false;
     if (row.source_key === null) {
-      const native = db
-        .query(
-          "SELECT 1 FROM native_owner_evidence WHERE event_id=? AND origin='correction'",
-        )
-        .get(id);
+      const native = nativeStmt.get(id);
       if (
         native !== null &&
         !scope.model &&
@@ -983,15 +992,22 @@ export function sourceEventsAllowed(
     const grant = scope.grantOf === undefined ? inspectSourceGrant(db, row.source_key) : scope.grantOf(row.source_key);
     if (!grantAllowsScope(grant, scope, model)) return false;
     if (grant === null) return false;
-    if (
-      (row.text.length > 0 && !grant.policy.allowed_fields.includes("text")) ||
-      (["subjects", "attachments", "metadata"] as const).some(
-        (field) =>
-          Object.keys(JSON.parse(row[field]) as object).length > 0 &&
-          !grant.policy.allowed_fields.includes(field),
-      )
-    )
-      return false;
+    const allowed = grant.policy.allowed_fields;
+    if (row.has_text !== 0 && !allowed.includes("text")) return false;
+    const checkSubjects = row.has_subjects !== 0 && !allowed.includes("subjects");
+    const checkAttachments = row.has_attachments !== 0 && !allowed.includes("attachments");
+    const checkMetadata = row.has_metadata !== 0 && !allowed.includes("metadata");
+    if (checkSubjects || checkAttachments || checkMetadata) {
+      const raw = rawFieldsStmt.get(id);
+      if (raw === null) return false;
+      if (
+        (checkSubjects && Object.keys(JSON.parse(raw.subjects) as object).length > 0) ||
+        (checkAttachments && Object.keys(JSON.parse(raw.attachments) as object).length > 0) ||
+        (checkMetadata && Object.keys(JSON.parse(raw.metadata) as object).length > 0)
+      ) {
+        return false;
+      }
+    }
   }
   return true;
 }

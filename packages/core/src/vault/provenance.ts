@@ -6,7 +6,8 @@ import type { Database } from "bun:sqlite";
 import { CanonAuthorityResolver, type CanonRevisionBasis } from "../canon/authority";
 import { canonPageRecoveryPending } from "../canon/write-intent";
 import { readLiveEvent } from "../ledger/ledger";
-import { sourceEventsAllowed } from "../ledger/source-grants";
+import { inspectSourceGrant, sourceEventsAllowed, type SourceGrant } from "../ledger/source-grants";
+import { tableExists } from "../ledger/schema";
 import { eventIdFromReference } from "../retrieval/ids";
 import { isLiveCanonPage, type CanonPage } from "./pages";
 import { parsePageSources } from "./schema";
@@ -27,6 +28,15 @@ export type LivePageEvidence =
 /** Internal read-phase seam; publication and writer checks use the live reader. */
 export type PageEvidenceReader = (page: CanonPage, context: ServeContext, historical: boolean) => LivePageEvidence;
 
+/** True when any write-intent or projection-obligation recovery row exists in the ledger. */
+export function hasAnyCanonRecoveryPending(db: Database): boolean {
+  const hasIntents = tableExists(db, "canon_write_intents");
+  const hasObligations = tableExists(db, "canon_projection_obligations");
+  if (hasIntents && db.query("SELECT 1 FROM canon_write_intents LIMIT 1").get() !== null) return true;
+  if (hasObligations && db.query("SELECT 1 FROM canon_projection_obligations LIMIT 1").get() !== null) return true;
+  return false;
+}
+
 /** Existing evidence only. The caller owns the bounded page and database snapshot. */
 export function assessLivePageEvidence(
   db: Database,
@@ -35,9 +45,10 @@ export function assessLivePageEvidence(
   context?: ServeContext,
   historicalSnapshot = false,
   liveExternalEvent?: (id: string) => boolean,
+  skipRecoveryCheck = false,
 ): LivePageEvidence {
   if (!isLiveCanonPage(page) && !(historicalSnapshot && page.data["status"] === "archived")) return { admitted: false, reason: "inactive" };
-  if (canonPageRecoveryPending(db, page.relPath)) return { admitted: false, reason: "recovery_pending" };
+  if (!skipRecoveryCheck && canonPageRecoveryPending(db, page.relPath)) return { admitted: false, reason: "recovery_pending" };
   const sources = parsePageSources(page.data);
   if (!sources.ok) return { admitted: false, reason: "sources_unavailable" };
   // Shape-valid but sourceless pages (the deterministic brief rollup) are not
@@ -90,9 +101,26 @@ export type WalkEvidence = ReadonlyMap<string, PageAssessment>;
 export function assessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<string, PageAssessment> {
   const resolver = new CanonAuthorityResolver(db, pages.map(page => page.relPath));
   const assessed = new Map<string, PageAssessment>();
+  if (pages.length === 0) return assessed;
+  const skipRecovery = !hasAnyCanonRecoveryPending(db);
+  const eventCache = new Map<string, boolean>();
+  const liveExternalEvent = (id: string): boolean => {
+    const known = eventCache.get(id);
+    if (known !== undefined) return known;
+    const valid = readLiveEvent(db, id)?.origin === "external";
+    if (eventCache.size < 32_768) eventCache.set(id, valid);
+    return valid;
+  };
+  const grantCache = new Map<string, SourceGrant | null>();
+  const grantOf = (sourceKey: string): SourceGrant | null => {
+    if (grantCache.has(sourceKey)) return grantCache.get(sourceKey)!;
+    const grant = inspectSourceGrant(db, sourceKey);
+    if (grantCache.size < 256) grantCache.set(sourceKey, grant);
+    return grant;
+  };
   for (const page of pages) {
-    const evidence = assessLivePageEvidence(db, page, resolver);
-    const derivable = evidence.admitted && sourceEventsAllowed(db, evidence.sourceIds, { owner: true, purpose: "derive" });
+    const evidence = assessLivePageEvidence(db, page, resolver, undefined, false, liveExternalEvent, skipRecovery);
+    const derivable = evidence.admitted && sourceEventsAllowed(db, evidence.sourceIds, { owner: true, purpose: "derive", grantOf });
     assessed.set(page.relPath, { evidence, derivable });
   }
   return assessed;
