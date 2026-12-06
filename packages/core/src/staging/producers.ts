@@ -211,29 +211,63 @@ export function produceForEvent(
   return { status: "ok", proposals: proposalsForEvent(event, grants) };
 }
 
-/**
- * A source tombstone cascades to staging: every open proposal citing the event
- * is withdrawn. Claims already written into canon are untouched here —
- * retraction goes through `cascadeTombstone` and the receipted writer.
- */
-export function withdrawForTombstone(db: Database, eventId: string): string[] {
+function matchingProposalIdsForEvents(
+  db: Database,
+  eventIds: readonly string[],
+  status: "pending" | "promoted",
+): string[] {
+  if (eventIds.length === 0) return [];
+  const kindFilter =
+    status === "pending"
+      ? "p.kind != 'deletion'"
+      : "p.kind NOT IN ('deletion', 'purge_review')";
+  const idsJson = JSON.stringify(eventIds);
+  // Split single-element and multi-element provenance arrays so SQLite hits
+  // `proposals_single_provenance_idx` for the >90% single-event case and only
+  // scans multi-element rows via `proposals_multi_provenance_idx`.
+  const rows = db
+    .query<{ proposal_id: string }, [string, string, string, string]>(
+      `SELECT p.proposal_id AS proposal_id
+         FROM proposals p
+        WHERE p.status = ?
+          AND ${kindFilter}
+          AND json_array_length(p.provenance) = 1
+          AND json_extract(p.provenance, '$[0]') IN (SELECT value FROM json_each(?))
+       UNION
+       SELECT p.proposal_id AS proposal_id
+         FROM proposals p
+        WHERE p.status = ?
+          AND ${kindFilter}
+          AND json_array_length(p.provenance) > 1
+          AND EXISTS (
+            SELECT 1 FROM json_each(p.provenance) j
+             WHERE j.value IN (SELECT value FROM json_each(?))
+          )`,
+    )
+    .all(status, idsJson, status, idsJson);
+  return rows.map((r) => r.proposal_id);
+}
+
+function withdrawForTombstones(db: Database, eventIds: readonly string[]): string[] {
+  if (eventIds.length === 0) return [];
   const withdraw = db.transaction((): string[] => {
     // Deletion proposals are exempt: they are retraction decisions provoked BY
     // a tombstone, so a tombstone must never withdraw them.
-    const rows = db
-      .query(
-        `SELECT DISTINCT p.proposal_id AS proposal_id
-           FROM proposals p, json_each(p.provenance) j
-          WHERE p.status = 'pending' AND p.kind != 'deletion' AND j.value = ?`,
-      )
-      .all(eventId) as { proposal_id: string }[];
-
-    const ids = rows.map((r) => r.proposal_id);
+    const ids = matchingProposalIdsForEvents(db, eventIds, "pending");
     for (const id of ids) setProposalStatus(db, id, "withdrawn");
     return ids;
   });
 
   return withdraw();
+}
+
+/**
+ * A source tombstone cascades to staging: every open proposal citing the event
+ * is withdrawn. Claims already written into canon are untouched here:
+ * retraction goes through `cascadeTombstone` and the receipted writer.
+ */
+export function withdrawForTombstone(db: Database, eventId: string): string[] {
+  return withdrawForTombstones(db, [eventId]);
 }
 
 export interface TombstoneCascade {
@@ -276,26 +310,26 @@ export function cascadeTombstone(
     eventIds.add(tombstone.event_id);
     const ids = [...eventIds];
 
-    const withdrawn: string[] = [];
-    for (const id of ids) withdrawn.push(...withdrawForTombstone(db, id));
+    const withdrawn = withdrawForTombstones(db, ids);
 
     if (!tableExists(db, "canon_receipts")) {
       return { withdrawn, retractions_filed: [] };
     }
-    const placeholders = ids.map(() => "?").join(", ");
+    // Two-step lookup avoids a Cartesian join between canon_receipts and
+    // proposals when resolving promoted pages citing deleted events.
     // Receipts name their claims in `claim_ids`; a promoted proposal shares its
     // id with the claim the receipted writer materialized (RFC 0002 §18.1 v4).
-    const promotedPages = db
-      .query(
-        `SELECT DISTINCT r.page_path AS page_path
-           FROM canon_receipts r, json_each(r.claim_ids) c,
-                proposals p, json_each(p.provenance) j
-          WHERE p.proposal_id = c.value
-            AND p.status = 'promoted'
-            AND p.kind NOT IN ('deletion', 'purge_review')
-            AND j.value IN (${placeholders})`,
-      )
-      .all(...ids) as { page_path: string }[];
+    const promotedProposalIds = matchingProposalIdsForEvents(db, ids, "promoted");
+    const promotedPages =
+      promotedProposalIds.length === 0
+        ? []
+        : (db
+            .query<{ page_path: string }, [string]>(
+              `SELECT DISTINCT r.page_path AS page_path
+                 FROM canon_receipts r, json_each(r.claim_ids) c
+                WHERE c.value IN (SELECT value FROM json_each(?))`,
+            )
+            .all(JSON.stringify(promotedProposalIds)) as { page_path: string }[]);
 
     const retractions: string[] = [];
     for (const page of promotedPages) {

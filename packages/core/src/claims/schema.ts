@@ -116,6 +116,12 @@ CREATE TABLE IF NOT EXISTS proposals (
 DROP INDEX IF EXISTS proposals_idempotency;
 CREATE INDEX IF NOT EXISTS proposals_by_status
   ON proposals (status, created_at);
+CREATE INDEX IF NOT EXISTS proposals_single_provenance_idx
+  ON proposals (status, json_extract(provenance, '$[0]'))
+  WHERE json_array_length(provenance) = 1;
+CREATE INDEX IF NOT EXISTS proposals_multi_provenance_idx
+  ON proposals (status)
+  WHERE json_array_length(provenance) > 1;
 `;
 
 function columnNames(db: Database, table: string): Set<string> {

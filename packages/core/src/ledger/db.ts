@@ -354,6 +354,15 @@ CREATE INDEX IF NOT EXISTS search_documents_canon_path_idx
   WHERE scope = 'canon';
 `;
 
+const PROPOSALS_PROVENANCE_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS proposals_single_provenance_idx
+  ON proposals (status, json_extract(provenance, '$[0]'))
+  WHERE json_array_length(provenance) = 1;
+CREATE INDEX IF NOT EXISTS proposals_multi_provenance_idx
+  ON proposals (status)
+  WHERE json_array_length(provenance) > 1;
+`;
+
 /**
  * Idempotent composite and expression indexes that accelerate serving, timeline
  * ordering, world materialization, and search counts without changing schema_version.
@@ -367,6 +376,9 @@ function ensurePerformanceIndexes(db: Database): void {
   }
   if (tableExists(db, "search_documents")) {
     db.exec(SEARCH_DOCUMENTS_INDEXES_SQL);
+  }
+  if (tableExists(db, "proposals") && tableColumns(db, "proposals").includes("provenance")) {
+    db.exec(PROPOSALS_PROVENANCE_INDEXES_SQL);
   }
 }
 
