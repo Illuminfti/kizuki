@@ -12,7 +12,7 @@ import { readSqliteRuntime } from "../ledger/runtime";
 import type { SqliteRuntime } from "../ledger/runtime";
 import { tableExists } from "../ledger/schema";
 import { inspectSourceGrant, type SourceGrant } from "../ledger/source-grants";
-import { assessLivePageEvidence } from "../vault/provenance";
+import { assessLivePageEvidence, hasAnyCanonRecoveryPending } from "../vault/provenance";
 import { claimReader } from "./claims";
 import { asSensitivity, asTaint, eligible, loadCanon, pageDecision, pageScope, registerServingCacheTrimmer } from "./canon";
 import { auditArguments, gate, principalName } from "./gate";
@@ -238,6 +238,7 @@ export function serveHealth<C extends ResponseContract = typeof ENVELOPE_SCHEMA>
           sourceGrants.set(sourceKey, loaded);
           return loaded;
         };
+        const skipRecovery = !hasAnyCanonRecoveryPending(ctx.db);
         const readAccess = {
           evidence: (page: (typeof index.pages)[number], context: ServeContext, historical = false) =>
             assessLivePageEvidence(
@@ -247,6 +248,7 @@ export function serveHealth<C extends ResponseContract = typeof ENVELOPE_SCHEMA>
               context,
               historical,
               liveExternalEvent,
+              skipRecovery,
             ),
           grantOf,
         };

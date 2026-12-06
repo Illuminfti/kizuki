@@ -2,28 +2,20 @@ import { HttpBodyError, MAX_APP_HTTP_BODY_BYTES, parseRequestObject, readRequest
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { countAgents, OWNER, TOOLS, authenticate } from "../agents";
+import { OWNER, TOOLS, authenticate } from "../agents";
 import type { Principal, Tool } from "../agents";
 import { initAgents } from "../agents/schema";
 import { canonReadGeneration } from "../canon/write-intent";
-import { countClaims, countPendingRetrievalOps } from "../claims/store";
 import { purgeReadEpoch } from "../derived-holds";
-import { readDerivedMeta } from "../derived-meta";
 import { isLedgerBusy } from "../ledger/busy";
-import { getCheckpoint, listConnections } from "../ledger/connections";
 import { openLedgerForServing } from "../ledger/db";
-import { count } from "../ledger/ledger";
 import { LEDGER_CONTROL_BUSY_TIMEOUT_MS } from "../ledger/limits";
-import { readSqliteRuntime } from "../ledger/runtime";
 import { sourcePolicyEpoch } from "../ledger/source-grants";
 import { ServeError, scopedWriterRefusal, dispatchServeTool } from "../serving";
 import type { ServeContext } from "../serving";
-import { asSensitivity, asTaint, eligible, loadCanon } from "../serving/canon";
-import { CanonAccessPhase } from "../serving/canon-access";
 import { chooseContract, RESPONSE_CONTRACT_KEY, unsupportedContract } from "../serving/contract";
-import { auditArguments, gate, ledgerBusyServeError, principalName, refuseCall } from "../serving/gate";
-import type { Served } from "../serving/gate";
-import type { HealthData } from "../serving/health";
+import { auditArguments, gate, ledgerBusyServeError, refuseCall } from "../serving/gate";
+import { serveHealth, type HealthData } from "../serving/health";
 import { ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA } from "../serving/types";
 import { isPlainObject } from "../util/validate";
 import { SERVE_TOKEN_PATH, ServeDaemonError } from "./types";
@@ -205,85 +197,6 @@ function healthStateStamp(db: ServeContext["db"], vaultPath: string, trackedAudi
 }
 
 /**
- * Computes owner `HealthData` with a shared `CanonAccessPhase` so large vaults
- * (10k+ pages) avoid redundant per-page SQLite receipt/source lookups on cold misses.
- */
-function buildOwnerHealthServed(ctx: ServeContext): Served<HealthData> {
-  const grant = ctx.principal.grant;
-  const index = loadCanon(ctx, { include_archived: true });
-  const access = new CanonAccessPhase(index, grant);
-
-  let active = 0;
-  let labeled = 0;
-  let stamped = 0;
-  let servable = 0;
-  let held = 0;
-  for (const page of index.pages) {
-    if (index.holds.has(page.relPath)) held += 1;
-    if (asSensitivity(page.data["sensitivity"]) !== null) labeled += 1;
-    if (asTaint(page.data["taint"]) !== null) stamped += 1;
-    if (!eligible(page)) continue;
-    active += 1;
-    if (access.decision(page).allow) servable += 1;
-  }
-
-  const connections = listConnections(ctx.db).map((connection) => {
-    const checkpoint = getCheckpoint(ctx.db, connection.connector_id, connection.source_key);
-    return {
-      connector_id: connection.connector_id,
-      source_key: connection.source_key,
-      connected_at: connection.connected_at,
-      last_run_at: checkpoint?.last_run_at ?? null,
-      last_result:
-        checkpoint === null
-          ? null
-          : {
-              stored: checkpoint.last_result.stored,
-              duplicates: checkpoint.last_result.duplicates,
-              errors: checkpoint.last_result.errors.length,
-              proposals_created: checkpoint.last_result.proposals_created,
-              withdrawn: checkpoint.last_result.withdrawn,
-              retractions_filed: checkpoint.last_result.retractions_filed,
-            },
-    };
-  });
-
-  return {
-    canon: [],
-    quoted: [],
-    withheld: [],
-    data: {
-      runtime: readSqliteRuntime(ctx.db),
-      principal: {
-        kind: ctx.principal.kind,
-        name: principalName(ctx.principal),
-        ceiling: grant.ceiling,
-        tools: [...grant.tools],
-      },
-      pages: {
-        total: index.pages.length,
-        active,
-        labeled,
-        stamped,
-        servable,
-        held,
-        withheld: index.withheld.length,
-      },
-      withheld_pages: index.withheld.map((entry) => ({ path: entry.relPath, problem: entry.reason })),
-      events: count(ctx.db),
-      live_claims: countClaims(ctx.db, { status: "live" }),
-      pending_retrieval_ops: countPendingRetrievalOps(ctx.db),
-      derived: {
-        search: readDerivedMeta(ctx.db, "search")?.rebuilt_at ?? null,
-        graph: readDerivedMeta(ctx.db, "graph")?.rebuilt_at ?? null,
-      },
-      connections,
-      agents: countAgents(ctx.db),
-    },
-  };
-}
-
-/**
  * Standing loopback MCP endpoint under `kizuki serve` (RFC 0002 §3.6 / §11).
  * Binds 127.0.0.1 or ::1 only. The token is minted at start and rotated on
  * restart; it is written to a 0600 file and never logged.
@@ -406,27 +319,16 @@ export function startServeHttp(options: ServeHttpOptions | AppHttpOptions): Serv
       }
 
       if (principal.kind === "owner") {
-        let computedData: HealthData | undefined;
         const before = totalChanges(ctx.db);
         let envelope;
         try {
-          envelope = gate(
-            ctx,
-            "system_health",
-            auditArguments(args),
-            ({ ctx: liveCtx }) => {
-              const served = buildOwnerHealthServed(liveCtx);
-              computedData = structuredClone(served.data);
-              return served;
-            },
-            ENVELOPE_SCHEMA,
-          );
+          envelope = serveHealth(ctx, ENVELOPE_SCHEMA);
         } finally {
           trackedAuditChanges += Math.max(0, totalChanges(ctx.db) - before);
         }
-        if (computedData !== undefined) {
+        if (envelope.data !== undefined) {
           const postStamp = healthStateStamp(ctx.db, ctx.vaultPath, trackedAuditChanges);
-          setHealthCache(cacheKey, { stamp: postStamp, atMs: Date.now(), data: computedData });
+          setHealthCache(cacheKey, { stamp: postStamp, atMs: Date.now(), data: structuredClone(envelope.data) });
         }
         return envelope;
       }
