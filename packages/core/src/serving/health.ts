@@ -12,7 +12,7 @@ import { readSqliteRuntime } from "../ledger/runtime";
 import type { SqliteRuntime } from "../ledger/runtime";
 import { tableExists } from "../ledger/schema";
 import { inspectSourceGrant, type SourceGrant } from "../ledger/source-grants";
-import { assessLivePageEvidence, hasAnyCanonRecoveryPending } from "../vault/provenance";
+import { assessLivePageEvidence, assessWalkEvidence, hasAnyCanonRecoveryPending } from "../vault/provenance";
 import { claimReader } from "./claims";
 import { asSensitivity, asTaint, eligible, loadCanon, pageDecision, pageScope, registerServingCacheTrimmer } from "./canon";
 import { auditArguments, gate, principalName } from "./gate";
@@ -211,26 +211,11 @@ export function serveHealth<C extends ResponseContract = typeof ENVELOPE_SCHEMA>
     ({ ctx }): Served<HealthData> => {
       const grant = ctx.principal.grant;
       const includeArchived = ctx.principal.kind === "owner";
-      const index = loadCanon(ctx, { include_archived: includeArchived });
+      const index = loadCanon(ctx, { include_archived: includeArchived, read_only: true });
       const cacheKey = visibleHealthStamp(ctx, index, includeArchived);
 
       let scan = cacheKey === null ? undefined : healthScanCache.get(cacheKey);
       if (scan === undefined) {
-        // Build one shared authority resolver + source grant / live event caches
-        // instead of CanonAccessPhase (which self-invalidates inside transactions).
-        const eligiblePaths = index.pages
-          .filter((page) => !index.deniedPaths.has(page.relPath) && eligible(page) && authorize(grant, pageScope(ctx, page, grant)).allow)
-          .map((page) => page.relPath);
-        const resolver = new CanonAuthorityResolver(ctx.db, eligiblePaths);
-        const resolverPaths = new Set(eligiblePaths);
-        const liveEvents = new Map<string, boolean>();
-        const liveExternalEvent = (id: string): boolean => {
-          const cached = liveEvents.get(id);
-          if (cached !== undefined) return cached;
-          const ok = readLiveEvent(ctx.db, id)?.origin === "external";
-          if (liveEvents.size < 65_536) liveEvents.set(id, ok);
-          return ok;
-        };
         const sourceGrants = new Map<string, SourceGrant | null>();
         const grantOf = (sourceKey: string): SourceGrant | null => {
           if (sourceGrants.has(sourceKey)) return sourceGrants.get(sourceKey)!;
@@ -239,19 +224,55 @@ export function serveHealth<C extends ResponseContract = typeof ENVELOPE_SCHEMA>
           return loaded;
         };
         const skipRecovery = !hasAnyCanonRecoveryPending(ctx.db);
-        const readAccess = {
-          evidence: (page: (typeof index.pages)[number], context: ServeContext, historical = false) =>
-            assessLivePageEvidence(
-              ctx.db,
-              page,
-              resolverPaths.has(page.relPath) ? resolver : undefined,
-              context,
-              historical,
-              liveExternalEvent,
-              skipRecovery,
-            ),
-          grantOf,
+        let readAccess: {
+          evidence: (page: (typeof index.pages)[number], context: ServeContext, historical?: boolean) => ReturnType<typeof assessLivePageEvidence>;
+          grantOf: typeof grantOf;
         };
+        if (ctx.principal.kind === "owner" && ctx.selection === undefined) {
+          const eligibleLivePages = index.pages.filter((page) => !index.deniedPaths.has(page.relPath) && eligible(page));
+          const walkEvidence = eligibleLivePages.length > 0
+            ? assessWalkEvidence(ctx.db, eligibleLivePages, ctx.sourcePurpose ?? "recall")
+            : null;
+          readAccess = {
+            evidence: (page, context, historical = false) => {
+              if (!historical && walkEvidence !== null) {
+                const entry = walkEvidence.get(page.relPath);
+                if (entry !== undefined) return entry.evidence;
+              }
+              return assessLivePageEvidence(ctx.db, page, undefined, context, historical, undefined, skipRecovery);
+            },
+            grantOf,
+          };
+        } else {
+          // Build one shared authority resolver + source grant / live event caches
+          // instead of CanonAccessPhase (which self-invalidates inside transactions).
+          const eligiblePaths = index.pages
+            .filter((page) => !index.deniedPaths.has(page.relPath) && eligible(page) && authorize(grant, pageScope(ctx, page, grant)).allow)
+            .map((page) => page.relPath);
+          const resolver = new CanonAuthorityResolver(ctx.db, eligiblePaths);
+          const resolverPaths = new Set(eligiblePaths);
+          const liveEvents = new Map<string, boolean>();
+          const liveExternalEvent = (id: string): boolean => {
+            const cached = liveEvents.get(id);
+            if (cached !== undefined) return cached;
+            const ok = readLiveEvent(ctx.db, id)?.origin === "external";
+            if (liveEvents.size < 65_536) liveEvents.set(id, ok);
+            return ok;
+          };
+          readAccess = {
+            evidence: (page, context, historical = false) =>
+              assessLivePageEvidence(
+                ctx.db,
+                page,
+                resolverPaths.has(page.relPath) ? resolver : undefined,
+                context,
+                historical,
+                liveExternalEvent,
+                skipRecovery,
+              ),
+            grantOf,
+          };
+        }
 
         let active = 0;
         let labeled = 0;

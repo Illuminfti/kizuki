@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { denyClassesOf, type Grant } from "../agents";
 import { MAX_RETRIEVAL_DOCUMENT_SCOPE, retrievalDocumentScope, type RetrievalDoc, type RetrievalDocumentScope } from "../contracts/retrieval";
 import { timelineSelection } from "../query/timeline";
@@ -5,8 +6,10 @@ import { requireCeiling } from "../query/sql";
 import { isCurrentVersion } from "../search/versions";
 import type { SearchOptions } from "../search/query";
 import { isRfc3339 } from "../util/time";
-import { stringArray } from "../vault/pages";
-import { eligible, loadCanon, pageDecision, type CanonIndex } from "./canon";
+import { stringArray, type CanonPage } from "../vault/pages";
+import { assessWalkEvidence } from "../vault/provenance";
+import { createPageReadAccess, eligible, loadCanon, ownerDbStampState, pageDecision, registerServingCacheTrimmer, type CanonIndex, type CanonReadAccess } from "./canon";
+import { grantCacheKey, visibleCanonStamp } from "./index-health";
 import { currentQuotedSource, eventDecision } from "./ledger";
 import { searchableText } from "./search-match";
 import type { ServeContext } from "./types";
@@ -14,6 +17,13 @@ import type { ServeContext } from "./types";
 /** Bounded serialized policy domain; it carries hashes and provenance, never text. */
 const DOMAIN_BYTES = 4 * 1024 * 1024;
 const CONTENT_BYTES = 4 * 1024 * 1024;
+const MAX_OWNER_DOMAIN_CACHE = 16;
+const OWNER_WALK_BATCH_THRESHOLD = 64;
+
+const ownerDomainCache = new Map<string, RetrievalDomain>();
+registerServingCacheTrimmer(() => {
+  ownerDomainCache.clear();
+});
 export interface RetrievalReleaseBounds { readonly canon: number; readonly event?: number; }
 export interface RetrievalDomain {
   readonly documents: readonly RetrievalDocumentScope[];
@@ -27,11 +37,11 @@ export interface RetrievalDomain {
 function sourceScope(ctx: ServeContext, grant: Grant) {
   return { owner: ctx.principal.kind === "owner", purpose: ctx.sourcePurpose ?? "recall", deny_classes: denyClassesOf(grant) };
 }
-function currentDocument(ctx: ServeContext, index: CanonIndex, grant: Grant, id: string): RetrievalDoc | null {
+function currentDocument(ctx: ServeContext, index: CanonIndex, grant: Grant, id: string, readAccess?: CanonReadAccess): RetrievalDoc | null {
   if (id.startsWith("page:")) {
     const page = index.byId.get(id.slice(5));
     if (!page || !eligible(page)) return null;
-    const decision = pageDecision(index, grant, page);
+    const decision = pageDecision(index, grant, page, readAccess);
     if (!decision.allow) return null;
     return { doc_id: id, kind: "page", title: typeof page.data["title"] === "string" ? page.data["title"] : page.id,
       text: page.body, sensitivity: decision.sensitivity, taint: decision.taint, authority: decision.evidence.revision.authority,
@@ -63,10 +73,72 @@ export function collectRetrievalDomain(ctx: ServeContext, options: SearchOptions
     ...(options.types === undefined ? {} : { types: options.types }), ...(options.subjects === undefined ? {} : { subjects: options.subjects }),
     ...(options.since === undefined ? {} : { since: options.since }), ...(options.until === undefined ? {} : { until: options.until }) };
   const scoped = { ...ctx, principal: { ...ctx.principal, grant } };
-  const index = loadCanon(scoped);
+  const index = loadCanon(scoped, { read_only: true });
+  const isOwnerFast = ctx.principal.kind === "owner" && ctx.selection === undefined;
+  let ownerCacheKey: string | null = null;
+  let ownerCacheable = false;
+  if (isOwnerFast) {
+    const dbState = ownerDbStampState(ctx.db, true);
+    const canonStamp = dbState.stamp === null ? null : visibleCanonStamp(scoped, grant, index, true);
+    if (dbState.stamp !== null && canonStamp !== null) {
+      ownerCacheKey = `${resolve(ctx.vaultPath)}|${options.scope ?? "both"}|${ctx.sourcePurpose ?? "recall"}|${bounds.canon}|${bounds.event ?? ""}|${grantCacheKey(scoped, grant)}|${canonStamp}`;
+      ownerCacheable = dbState.cacheable;
+      const hit = ownerDomainCache.get(ownerCacheKey);
+      if (hit !== undefined) {
+        return { ...hit, options: { ...options }, grant, bounds };
+      }
+    }
+  }
+  const finish = (result: RetrievalDomain): RetrievalDomain => {
+    if (ownerCacheable && ownerCacheKey !== null) {
+      if (ownerDomainCache.size >= MAX_OWNER_DOMAIN_CACHE) {
+        ownerDomainCache.delete(ownerDomainCache.keys().next().value!);
+      }
+      ownerDomainCache.set(ownerCacheKey, result);
+    }
+    return result;
+  };
+  const unavailable = (): RetrievalDomain => finish({ documents: [], options: { ...options }, grant, bounds, partial: true, unavailable: true });
+  const baseReadAccess = createPageReadAccess(index, grant);
+  let readAccess: CanonReadAccess = baseReadAccess;
   const ids: string[] = [];
   if (options.scope !== "ledger") {
-    for (const page of index.pages) if (eligible(page) && pageDecision(index, grant, page).allow) ids.push(`page:${page.id}`);
+    if (isOwnerFast && index.pages.length > OWNER_WALK_BATCH_THRESHOLD) {
+      const eligiblePages: CanonPage[] = [];
+      for (let i = 0; i < index.pages.length; i += 1) {
+        const page = index.pages[i]!;
+        if (!index.deniedPaths.has(page.relPath) && eligible(page)) eligiblePages.push(page);
+      }
+      const purpose = ctx.sourcePurpose ?? "recall";
+      const walkEvidence = eligiblePages.length > 0 ? assessWalkEvidence(ctx.db, eligiblePages, purpose) : null;
+      if (walkEvidence !== null) {
+        readAccess = {
+          ...baseReadAccess,
+          evidence: (page, context, historical = false) => {
+            if (!historical) {
+              const assessed = walkEvidence.get(page.relPath);
+              if (assessed !== undefined) return assessed.evidence;
+            }
+            return baseReadAccess.evidence(page, context, historical);
+          },
+        };
+      }
+      for (let i = 0; i < eligiblePages.length; i += 1) {
+        const page = eligiblePages[i]!;
+        if (pageDecision(index, grant, page, readAccess).allow) {
+          ids.push(`page:${page.id}`);
+          if (ids.length > MAX_RETRIEVAL_DOCUMENT_SCOPE) return unavailable();
+        }
+      }
+    } else {
+      for (let i = 0; i < index.pages.length; i += 1) {
+        const page = index.pages[i]!;
+        if (eligible(page) && pageDecision(index, grant, page, readAccess).allow) {
+          ids.push(`page:${page.id}`);
+          if (ids.length > MAX_RETRIEVAL_DOCUMENT_SCOPE) return unavailable();
+        }
+      }
+    }
   }
   if (options.scope !== "canon" && ids.length <= MAX_RETRIEVAL_DOCUMENT_SCOPE) {
     const selected = timelineSelection(ctx.db, { ceiling: grant.ceiling, limit: MAX_RETRIEVAL_DOCUMENT_SCOPE + 1 - ids.length,
@@ -75,12 +147,11 @@ export function collectRetrievalDomain(ctx: ServeContext, options: SearchOptions
       ...(grant.since === null ? {} : { since: grant.since }), ...(grant.until === null ? {} : { until: grant.until }) });
     ids.push(...selected.map(row => `event:${row.event_id}`));
   }
-  const unavailable = (): RetrievalDomain => ({ documents: [], options: { ...options }, grant, bounds, partial: true, unavailable: true });
   if (ids.length > MAX_RETRIEVAL_DOCUMENT_SCOPE) return unavailable();
   const documents: RetrievalDocumentScope[] = [];
   let bytes = 0, content = 0, partial = false;
   for (const id of ids) {
-    const doc = currentDocument(scoped, index, grant, id);
+    const doc = currentDocument(scoped, index, grant, id, readAccess);
     if (!doc) continue;
     if (!releasable(ctx, doc, bounds)) { partial = true; continue; }
     content += Buffer.byteLength(doc.title) + Buffer.byteLength(doc.text);
@@ -90,7 +161,7 @@ export function collectRetrievalDomain(ctx: ServeContext, options: SearchOptions
     if (bytes > DOMAIN_BYTES) return unavailable();
     documents.push(entry);
   }
-  return { documents, options: { ...options }, grant, bounds, partial, unavailable: false };
+  return finish({ documents, options: { ...options }, grant, bounds, partial, unavailable: false });
 }
 
 /** The pre-await semantic permission never transfers to changed current bytes. */

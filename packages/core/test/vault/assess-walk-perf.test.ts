@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { initAgents } from "../../src/agents";
+import { initAgents, OWNER } from "../../src/agents";
+import { serveEntities } from "../../src/serving/entities";
+import { serveHealth } from "../../src/serving/health";
+import { collectRetrievalDomain } from "../../src/serving/retrieval-domain";
 import { applyCanonWrite } from "../../src/canon/apply";
 import { CanonAuthorityResolver } from "../../src/canon/authority";
 import { getWorldCanonReceipt, getWorldCanonReceipts } from "../../src/canon/receipts";
@@ -652,5 +655,115 @@ describe("assessWalkEvidence bulk parity and fast-path invalidation", () => {
     const pages = listCanonPages(f.vault);
     const bulk = assertExactWalkParity(f, pages);
     expect(bulk.get(rec.page_path)).toMatchObject({ evidence: { admitted: true }, derivable: true });
+  });
+
+  test("purpose-aware assessWalkEvidence distinguishes recall-only grants from derive and keeps owner caches fresh", async () => {
+    const f = createFixture();
+    const sourceKey = ulid();
+    registerConnection(f.db, "fixture", sourceKey);
+    setSourceGrant(f.db, {
+      source_key: sourceKey,
+      expected_revision: 0,
+      operation_id: "recall-only-setup",
+      policy: FULL_POLICY,
+    });
+    const cap = accept(
+      f.db,
+      { ...validEvent(), connector_id: "fixture", source_record_id: "ro-1", text: "Recall-only evidence." },
+      { source: { source_key: sourceKey, expected_revision: 1 } },
+    );
+    expect(cap.status).toBe("stored");
+    if (cap.status !== "stored") throw new Error("expected stored");
+    const rec = write(
+      f.io,
+      await storeClaim(f.db, cap.event.event_id, {
+        target: "facts/recall-only",
+        subject: "topic:recall-only",
+        predicate: null,
+        object: null,
+        body: "Recall-only evidence.",
+        frontmatter: { type: "fact", title: "Recall Only" },
+        producer: "model",
+        model_ref: "fixture:synthetic",
+      }),
+    );
+    // Narrow grant to recall-only (drop derive).
+    setSourceGrant(f.db, {
+      source_key: sourceKey,
+      expected_revision: 1,
+      operation_id: "recall-only-narrow",
+      policy: { ...FULL_POLICY, purposes: ["capture", "recall"] },
+    });
+
+    const pages = listCanonPages(f.vault);
+    const deriveWalk = assessWalkEvidence(f.db, pages, "derive");
+    const recallWalk = assessWalkEvidence(f.db, pages, "recall");
+    expect(deriveWalk.get(rec.page_path)).toMatchObject({ evidence: { admitted: true }, derivable: false });
+    expect(recallWalk.get(rec.page_path)).toMatchObject({ evidence: { admitted: true }, derivable: true });
+
+    const ctx = { db: f.db, vaultPath: f.vault, principal: OWNER };
+    const h1 = serveHealth(ctx);
+    expect(h1.data?.pages.servable).toBe(1);
+    const dom1 = collectRetrievalDomain(ctx, { scope: "canon", ceiling: "private" }, { canon: 4096 });
+    expect(dom1.unavailable).toBe(false);
+    expect(dom1.documents.map((d) => d.doc_id)).toEqual([`page:${pages[0]!.id}`]);
+
+    // Revoke the source grant and verify both owner health and owner retrieval-domain caches invalidate immediately.
+    revokeSourceGrant(f.db, {
+      source_key: sourceKey,
+      expected_revision: 2,
+      operation_id: "recall-only-revoke",
+    });
+    const h2 = serveHealth(ctx);
+    expect(h2.data?.pages.servable).toBe(0);
+    const dom2 = collectRetrievalDomain(ctx, { scope: "canon", ceiling: "private" }, { canon: 4096 });
+    expect(dom2.documents).toEqual([]);
+  });
+
+  test("serveEntities owner batch path (>64 entity pages) preserves limit, order, and withheld counts", async () => {
+    const f = createFixture();
+    const evId = putEvent(f.db, { text: "Entity roster source." });
+    for (let i = 0; i < 68; i += 1) {
+      const tag = String(i).padStart(3, "0");
+      write(
+        f.io,
+        await storeClaim(f.db, evId, {
+          target: `people/member-${tag}`,
+          subject: `person:member-${tag}`,
+          predicate: null,
+          object: null,
+          body: `Member ${tag} profile.`,
+          frontmatter: { type: "person", title: `Member ${tag}` },
+          producer: "model",
+          model_ref: "fixture:synthetic",
+        }),
+      );
+    }
+    // Add one unrecorded person page on disk to verify withheld accounting in owner batch mode.
+    const unrecordedPath = join(f.vault, "people/unrecorded-member.md");
+    writeFileSync(
+      unrecordedPath,
+      serializePage({
+        data: {
+          id: "person:unrecorded",
+          title: "Member 999 Unrecorded",
+          type: "person",
+          status: "active",
+          sensitivity: "private",
+          taint: "quoted",
+          sources: [evId],
+        },
+        body: "Unrecorded body.\n",
+      }),
+    );
+
+    const ctx = { db: f.db, vaultPath: f.vault, principal: OWNER };
+    const result = serveEntities(ctx, { type: "person", limit: 50 });
+    expect(result.canon).toHaveLength(50);
+    expect(result.canon[0]?.title).toBe("Member 000");
+    expect(result.canon[49]?.title).toBe("Member 049");
+    expect(result.denied).toEqual([{ reason: "held", count: 1 }]);
+    const health = serveHealth(ctx);
+    expect(health.data?.pages.servable).toBe(68);
   });
 });

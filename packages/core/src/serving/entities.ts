@@ -2,8 +2,10 @@ import { normalizeReadArgs } from "./v2/read-input";
 import { createRedactor } from "./redact";
 import type { Redactor } from "./redact";
 import type { AuditDenial, AuditItem } from "../agents";
+import { tableExists } from "../ledger/schema";
 import { compareText } from "../util/order";
-import type { CanonPage } from "../vault/pages";
+import { stringArray, type CanonPage } from "../vault/pages";
+import { assessWalkEvidence } from "../vault/provenance";
 import { enumOf, limit, text } from "./arguments";
 import {
   canonChunk,
@@ -66,7 +68,7 @@ export function serveEntities<C extends ResponseContract = typeof ENVELOPE_SCHEM
           : text("name", args.name, MAX_NAME_CHARS).toLowerCase();
       const rows = limit("limit", args.limit, MAX_LIMIT, DEFAULT_LIMIT);
 
-      const index = loadCanon(ctx);
+      const index = loadCanon(ctx, { read_only: true });
       // Matching and ordering use served labels without tallying discarded candidates.
       const preview = createRedactor(ctx.principal);
       const candidates = index.pages
@@ -89,14 +91,53 @@ export function serveEntities<C extends ResponseContract = typeof ENVELOPE_SCHEM
 
       const canon: CanonChunk[] = [];
       const withheld: AuditDenial[] = [];
-      const readAccess = createPageReadAccess(index, ctx.principal.grant);
+      const baseReadAccess = createPageReadAccess(index, ctx.principal.grant);
+      const isOwnerBatch = ctx.principal.kind === "owner" && ctx.selection === undefined && candidates.length > 64;
+      const walkEvidence = isOwnerBatch
+        ? assessWalkEvidence(ctx.db, candidates, ctx.sourcePurpose ?? "recall")
+        : null;
+      const readAccess = walkEvidence === null
+        ? baseReadAccess
+        : {
+            ...baseReadAccess,
+            evidence: (page: CanonPage, context: ServeContext, historical = false) => {
+              if (!historical) {
+                const entry = walkEvidence.get(page.relPath);
+                if (entry !== undefined) return entry.evidence;
+              }
+              return baseReadAccess.evidence(page, context, historical);
+            },
+          };
+      let bulkSubjectKeys: Map<string, string> | null = null;
+      if (isOwnerBatch && tableExists(ctx.db, "page_index")) {
+        bulkSubjectKeys = new Map<string, string>();
+        const subjectRows = ctx.db
+          .query<{ page_id: string; rel_path: string; last_hash: string; subject_key: string }, []>(
+            "SELECT page_id, rel_path, last_hash, subject_key FROM page_index WHERE subject_key IS NOT NULL",
+          )
+          .all();
+        for (let i = 0; i < subjectRows.length; i += 1) {
+          const row = subjectRows[i]!;
+          bulkSubjectKeys.set(`${row.page_id}\0${row.rel_path}\0${row.last_hash}`, row.subject_key);
+        }
+      }
       const admitted = candidates.flatMap(page => {
         const decision = pageDecision(index, ctx.principal.grant, page, readAccess);
         if (!decision.allow) {
           if (name === undefined || matchesName(page, name, preview)) withheld.push({ id: page.id, reason: decision.reason });
           return [];
         }
-        return [{ page, decision, subjects: canonSubjects(index, page) }];
+        let subjects: string[];
+        if (bulkSubjectKeys !== null) {
+          const base = stringArray(page.data["subjects"]);
+          const key = bulkSubjectKeys.get(`${page.id}\0${page.relPath}\0${page.contentHash}`);
+          subjects = key === undefined
+            ? (base.length <= 1 ? base : [...new Set(base)])
+            : [...new Set([...base, key])];
+        } else {
+          subjects = canonSubjects(index, page);
+        }
+        return [{ page, decision, subjects }];
       });
       const projection = projectSubjectLabels(index, ctx.principal.grant, at, admitted.flatMap(item => item.subjects), Math.min(rows, admitted.length));
       const audit = new Map<string, AuditItem>();

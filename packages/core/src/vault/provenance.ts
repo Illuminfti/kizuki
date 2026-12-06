@@ -1,4 +1,5 @@
 import { OWNER } from "../agents";
+import { auditRowChanges } from "../agents/audit";
 import {
   getWorldCanonReceipt,
   getWorldCanonReceipts,
@@ -25,6 +26,7 @@ import {
   sourceEventsAllowed,
   type OwnerSourcePolicySummary,
   type SourceGrant,
+  type SourcePurpose,
 } from "../ledger/source-grants";
 import { tableColumns, tableExists } from "../ledger/schema";
 import { eventIdFromReference } from "../retrieval/ids";
@@ -154,6 +156,7 @@ const WALK_EVENT_CHUNK = 25_000;
 interface WalkDbSnapshotCache {
   readonly changes: number;
   readonly dataVersion: number;
+  readonly schemaVersion: number;
   readonly recoveryPending: Set<string> | null;
   readonly fallbackAllRevisions: boolean;
   readonly lineageReceiptIds: Set<string>;
@@ -171,7 +174,7 @@ interface WalkDbSnapshotCache {
   readonly liveFacts: Map<string, WalkLiveEventFact>;
 }
 
-const walkSnapshotCaches = new WeakMap<Database, WalkDbSnapshotCache>();
+const walkSnapshotCaches = new WeakMap<Database, Map<SourcePurpose, WalkDbSnapshotCache>>();
 let walkLivePredicateE: string | undefined;
 function getWalkLivePredicateE(): string {
   return (walkLivePredicateE ??= LIVE_PREDICATE.replaceAll("events.", "e."));
@@ -476,10 +479,11 @@ function sourceIdsDerivableFast(
   liveFacts: ReadonlyMap<string, WalkLiveEventFact>,
   policy: OwnerSourcePolicySummary,
   grantOf: (sourceKey: string) => SourceGrant | null,
+  sourcePurpose: SourcePurpose,
 ): boolean {
   if (policy.policyEpoch === 0) return true;
   if (policy.tooManyGrants) {
-    return sourceEventsAllowed(db, sourceIds, { owner: true, purpose: "derive", grantOf });
+    return sourceEventsAllowed(db, sourceIds, { owner: true, purpose: sourcePurpose, grantOf });
   }
   for (let i = 0; i < sourceIds.length; i += 1) {
     const id = sourceIds[i]!;
@@ -488,48 +492,62 @@ function sourceIdsDerivableFast(
     }
     const fact = liveFacts.get(id);
     if (fact === undefined) {
-      return sourceEventsAllowed(db, sourceIds, { owner: true, purpose: "derive", grantOf });
+      return sourceEventsAllowed(db, sourceIds, { owner: true, purpose: sourcePurpose, grantOf });
     }
     const sk = fact.sourceKey;
     if (sk === null) continue;
     if (policy.fullAllowGrants.has(sk)) continue;
     if (policy.restrictedFieldGrants.has(sk)) {
       if (fact.badField) {
-        return sourceEventsAllowed(db, sourceIds, { owner: true, purpose: "derive", grantOf });
+        return sourceEventsAllowed(db, sourceIds, { owner: true, purpose: sourcePurpose, grantOf });
       }
       continue;
     }
     if (policy.corruptGrantKeys.has(sk)) {
-      return sourceEventsAllowed(db, sourceIds, { owner: true, purpose: "derive", grantOf });
+      return sourceEventsAllowed(db, sourceIds, { owner: true, purpose: sourcePurpose, grantOf });
     }
     return false;
   }
   return true;
 }
 
-function runAssessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<string, PageAssessment> {
+function runAssessWalkEvidence(
+  db: Database,
+  pages: readonly CanonPage[],
+  sourcePurpose: SourcePurpose,
+  allowCacheStore: boolean,
+): Map<string, PageAssessment> {
   const assessed = new Map<string, PageAssessment>();
   if (pages.length === 0) return assessed;
 
   // 1. Check owner-only snapshot cache for full walks on unchanged DB snapshot.
-  // Invalidated immediately on any local write (total_changes) or external commit (data_version).
+  // Excludes local audit-log appends via auditRowChanges(db) while still invalidating
+  // immediately on any non-audit write (net changes), DDL (schema_version), or external commit (data_version).
   const isFullWalk = pages.length > WALK_FLAT_RECEIPT_THRESHOLD;
-  let snapStamp: { changes: number; version: number } | null = null;
+  let snapStamp: { netChanges: number; version: number; schemaVersion: number } | null = null;
   let cachedSnap: WalkDbSnapshotCache | undefined;
   if (isFullWalk) {
-    snapStamp = db
-      .query<{ changes: number; version: number }, []>(
-        "SELECT total_changes() AS changes, (SELECT data_version FROM pragma_data_version) AS version",
+    const rawStamp = db
+      .query<{ changes: number; version: number; schemaVersion: number }, []>(
+        "SELECT total_changes() AS changes, (SELECT data_version FROM pragma_data_version) AS version, (SELECT schema_version FROM pragma_schema_version) AS schemaVersion",
       )
       .get();
-    const existing = walkSnapshotCaches.get(db);
-    if (
-      snapStamp !== null &&
-      existing !== undefined &&
-      existing.changes === snapStamp.changes &&
-      existing.dataVersion === snapStamp.version
-    ) {
-      cachedSnap = existing;
+    if (rawStamp !== null) {
+      snapStamp = {
+        netChanges: rawStamp.changes - auditRowChanges(db),
+        version: rawStamp.version,
+        schemaVersion: rawStamp.schemaVersion,
+      };
+      const byPurpose = walkSnapshotCaches.get(db);
+      const existing = byPurpose?.get(sourcePurpose);
+      if (
+        existing !== undefined &&
+        existing.changes === snapStamp.netChanges &&
+        existing.dataVersion === snapStamp.version &&
+        existing.schemaVersion === snapStamp.schemaVersion
+      ) {
+        cachedSnap = existing;
+      }
     }
   }
 
@@ -891,7 +909,7 @@ function runAssessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<s
   }
 
   // 5. Collect unique event IDs across v1, v2, and world support events, then run ONE zero-blob batch load.
-  const sourcePolicy = getOwnerSourcePolicySummary(db, "derive");
+  const sourcePolicy = getOwnerSourcePolicySummary(db, sourcePurpose);
   const triggersIntact =
     cachedSnap !== undefined
       ? cachedSnap.triggersIntact
@@ -1046,7 +1064,7 @@ function runAssessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<s
       });
       continue;
     }
-    const derivable = sourceIdsDerivableFast(db, entry.sourceIds, liveFacts, sourcePolicy, grantOf);
+    const derivable = sourceIdsDerivableFast(db, entry.sourceIds, liveFacts, sourcePolicy, grantOf, sourcePurpose);
     assessed.set(entry.page.relPath, {
       evidence: { admitted: true, sourceIds: entry.sourceIds, revision: entry.revision },
       derivable,
@@ -1063,14 +1081,14 @@ function runAssessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<s
       }
     }
     if (unverifiedEntries.length > 0) {
-      const ownerDeriveCtx: ServeContext = {
+      const ownerPurposeCtx: ServeContext = {
         db,
         vaultPath: "",
         principal: OWNER,
-        sourcePurpose: "derive",
+        sourcePurpose,
       };
       const bases = unverifiedEntries.map((entry) => entry.receipt.basis.after!);
-      const allowed = worldBasesAllowedForWalk(ownerDeriveCtx, {
+      const allowed = worldBasesAllowedForWalk(ownerPurposeCtx, {
         bases,
         liveEvents: liveFacts,
         sourcePolicy,
@@ -1090,7 +1108,7 @@ function runAssessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<s
         });
         continue;
       }
-      const derivable = sourceIdsDerivableFast(db, entry.sourceIds, liveFacts, sourcePolicy, grantOf);
+      const derivable = sourceIdsDerivableFast(db, entry.sourceIds, liveFacts, sourcePolicy, grantOf, sourcePurpose);
       assessed.set(entry.page.relPath, {
         evidence: { admitted: true, sourceIds: entry.sourceIds, revision: entry.revision },
         derivable,
@@ -1098,10 +1116,26 @@ function runAssessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<s
     }
   }
 
-  if (isFullWalk && snapStamp !== null && cachedSnap === undefined) {
-    walkSnapshotCaches.set(db, {
-      changes: snapStamp.changes,
+  if (allowCacheStore && isFullWalk && snapStamp !== null && cachedSnap === undefined) {
+    let byPurpose = walkSnapshotCaches.get(db);
+    if (byPurpose === undefined) {
+      byPurpose = new Map();
+      walkSnapshotCaches.set(db, byPurpose);
+    }
+    // Reset stale entries from older snapshots so memory stays bounded to at most 2 active purposes.
+    for (const [key, entry] of byPurpose) {
+      if (
+        entry.changes !== snapStamp.netChanges ||
+        entry.dataVersion !== snapStamp.version ||
+        entry.schemaVersion !== snapStamp.schemaVersion
+      ) {
+        byPurpose.delete(key);
+      }
+    }
+    byPurpose.set(sourcePurpose, {
+      changes: snapStamp.netChanges,
       dataVersion: snapStamp.version,
+      schemaVersion: snapStamp.schemaVersion,
       recoveryPending,
       fallbackAllRevisions,
       lineageReceiptIds,
@@ -1163,7 +1197,7 @@ function runAssessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<s
           db,
           vaultPath: "",
           principal: OWNER,
-          sourcePurpose: "derive",
+          sourcePurpose,
           worldReadBudget: { bytes: 0, verifiedClaims: sharedVerified },
         },
         false,
@@ -1175,7 +1209,7 @@ function runAssessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<s
         evidence.admitted &&
         sourceEventsAllowed(db, evidence.sourceIds, {
           owner: true,
-          purpose: "derive",
+          purpose: sourcePurpose,
           grantOf,
         });
       assessed.set(page.relPath, { evidence, derivable });
@@ -1212,7 +1246,7 @@ function runAssessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<s
         evidence: delivered,
         derivable:
           delivered.admitted &&
-          sourceEventsAllowed(db, delivered.sourceIds, { owner: true, purpose: "derive", grantOf }),
+          sourceEventsAllowed(db, delivered.sourceIds, { owner: true, purpose: sourcePurpose, grantOf }),
       });
     }
   }
@@ -1220,7 +1254,11 @@ function runAssessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<s
   return assessed;
 }
 
-export function assessWalkEvidence(db: Database, pages: readonly CanonPage[]): Map<string, PageAssessment> {
+export function assessWalkEvidence(
+  db: Database,
+  pages: readonly CanonPage[],
+  sourcePurpose: SourcePurpose = "derive",
+): Map<string, PageAssessment> {
   if (pages.length === 0) return new Map();
   if (pages.length === 1) {
     const page = pages[0]!;
@@ -1238,18 +1276,18 @@ export function assessWalkEvidence(db: Database, pages: readonly CanonPage[]): M
       db,
       page,
       resolver,
-      undefined,
+      { db, vaultPath: "", principal: OWNER, sourcePurpose },
       false,
       liveExternalEvent,
       skipRecovery,
     );
     const derivable =
       evidence.admitted &&
-      sourceEventsAllowed(db, evidence.sourceIds, { owner: true, purpose: "derive" });
+      sourceEventsAllowed(db, evidence.sourceIds, { owner: true, purpose: sourcePurpose });
     return new Map([[page.relPath, { evidence, derivable }]]);
   }
-  if (db.inTransaction) return runAssessWalkEvidence(db, pages);
-  return db.transaction(() => runAssessWalkEvidence(db, pages)).deferred();
+  if (db.inTransaction) return runAssessWalkEvidence(db, pages, sourcePurpose, false);
+  return db.transaction(() => runAssessWalkEvidence(db, pages, sourcePurpose, true)).deferred();
 }
 
 /** Local positive projections additionally require current derivation permission. */

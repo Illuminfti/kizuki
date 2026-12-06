@@ -535,10 +535,26 @@ export async function createServeRuntime(options: ServeRuntimeOptions): Promise<
               now >= prior.at &&
               now - prior.at < RETRIEVAL_REFRESH_RECHECK_MS;
             if (!unchanged) {
-              // Reuse the public bounded, authority-preserving projection. The engine
-              // stages it before replacement, including edits, deletions and page writes.
+              // Reuse the public bounded, authority-preserving projection. Drain
+              // the snapshot array through a one-shot generator so large corpora
+              // are released for GC as soon as staging finishes instead of being
+              // pinned across the entire embedding phase.
+              let snapshot: ReturnType<typeof readRetrievalDocuments> | null = readRetrievalDocuments(
+                options.db,
+                options.vaultPath,
+                budget,
+              );
+              const stream = (function* () {
+                const list = snapshot!;
+                snapshot = null;
+                for (let i = 0; i < list.length; i += 1) {
+                  const doc = list[i]!;
+                  list[i] = undefined as unknown as (typeof list)[number];
+                  yield doc;
+                }
+              })();
               await options.retrieval.rebuildFromDocuments(
-                readRetrievalDocuments(options.db, options.vaultPath, budget),
+                stream,
                 options.signal === undefined ? {} : { signal: options.signal },
               );
               if (stampBefore !== null) {

@@ -919,6 +919,9 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
       }
 
       const docCount = await this.stageIncomingDocs(docs, requiresEmbedding, check);
+      // Release caller-supplied iterable reference immediately so large in-memory
+      // snapshots are eligible for GC during embedding and commit.
+      docs = [];
       const sameSpace = reuseVectors && space !== null && storedSpace !== null && canonical(storedSpace) === canonical(space);
       const canDifferential =
         hasExisting && !migrationRequired && docCount > 0 &&
