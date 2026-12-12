@@ -1,6 +1,6 @@
 import { modelWireJson } from "../world-model-completion";
-import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
-import { chmodSync, truncateSync, writeFileSync } from "node:fs";
+import { afterEach, expect, test, setDefaultTimeout, setSystemTime } from "bun:test";
+import { chmodSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { accept, listCanonReceipts, listClaims, listRunReceipts, setSourceGrant, sourcePolicyEpoch, ConnectionStateStore, runServeDaemon, withAbortSignal, type RetrievalDoc } from "@kizuki/core";
 import { openLedger } from "@kizuki/core/testing";
@@ -403,7 +403,7 @@ test("serve refresh runs on cold port, skips unchanged back-to-back calls, inval
     });
   try {
     // Allow initial vault files to leave the 2-second racy window so canonFilesStamp settles.
-    await Bun.sleep(2_100);
+    setSystemTime(Date.now() + 2_100);
 
     const firstRuntime = await openRuntime();
     try {
@@ -486,6 +486,58 @@ test("serve refresh runs on cold port, skips unchanged back-to-back calls, inval
       await secondRuntime.close();
     }
   } finally {
+    setSystemTime();
+    await retrieval.close();
+    temporary.cleanup();
+    db.close();
+  }
+});
+
+test("serve refresh measures the recheck from completion and discards unverified stamps", async () => {
+  const setup = tempVault();
+  const db = openLedger(join(setup.vault, ".kizuki", "kizuki.db"));
+  const temporary = temporaryPortContext(DIRECT_RETRIEVAL_DESCRIPTOR);
+  let calls = 0;
+  let duration = 31 * 60_000;
+  const retrieval = Object.assign(new ReferenceRetrievalPort(temporary.ctx), {
+    rebuildFromDocuments: async () => {
+      calls += 1;
+      setSystemTime(Date.now() + duration);
+    },
+  });
+  try {
+    const runtime = await createServeRuntime({ db, vaultPath: setup.vault,
+      store: new ConnectionStateStore(join(setup.vault, ".kizuki")), env: setup.env, err: () => {}, retrieval });
+    const refreshAt = async (now: number) => {
+      setSystemTime(now);
+      expect((await runtime.hooks.refresh!()).degraded).not.toContain("retrieval refresh unavailable");
+      return calls;
+    };
+    try {
+      expect(await refreshAt(Date.now() + 3_000)).toBe(1);
+      const completedAt = Date.now();
+      const due = completedAt + 30 * 60_000;
+      duration = 0;
+      expect(await refreshAt(completedAt)).toBe(1);
+      expect(await refreshAt(due - 1)).toBe(1);
+      expect(await refreshAt(due)).toBe(2);
+
+      // A file inside the racy window prevents stamping. Removing it restores
+      // the original signature, which cannot vouch for the latest rebuild.
+      const transient = join(setup.vault, "transient.md");
+      writeFileSync(transient, "---\nstatus: archived\n---\n");
+      expect(await refreshAt(statSync(transient).ctimeMs)).toBe(3);
+      rmSync(transient);
+      expect(await refreshAt(due + 1)).toBe(4);
+
+      // A rebuild across a backward clock step must not be cached.
+      duration = -1;
+      expect(await refreshAt(due)).toBe(5);
+      duration = 0;
+      expect(await refreshAt(due)).toBe(6);
+    } finally { await runtime.close(); }
+  } finally {
+    setSystemTime();
     await retrieval.close();
     temporary.cleanup();
     db.close();

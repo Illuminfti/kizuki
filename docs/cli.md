@@ -606,6 +606,11 @@ the daemon did:
 canon writing: configured; daemon last_success=<ts|never> last_failure=<reason> at <ts> consecutive_failures=N
 ```
 
+MCP `system_health` v2 uses the same extraction cursor and grant checks as
+doctor. Only events visible to the caller count toward the 10,000-event limit.
+At that limit, `counts_capped` is true. Earlier deferred items are separate.
+Only an unrestricted owner sees the global `last_extracted_at` timestamp.
+
 It says `unverified` only when the daemon has left no receipts for the
 configured model. The `extraction` line shows the events waiting past the
 extract cursor for a granted source (counted up to 10,000, shown as `N+`) and

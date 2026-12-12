@@ -3,10 +3,13 @@ import { listConnections } from "../ledger/connections";
 import { count } from "../ledger/ledger";
 import { tableExists } from "../ledger/schema";
 import { loadConfiguredRetrieval } from "../retrieval/config";
+import { lastExtractedAt } from "../serve/doctor-extraction";
+import { extractBacklog } from "../serve/doctor-rails";
+import { EXTRACT_BACKLOG_CAP } from "../serve/types";
 import { authorizedEventSql } from "../world/policy-sql";
 import type { Sensitivity, Tool } from "../agents";
 import type { CanonIndex } from "./canon";
-import { asSensitivity, asTaint, eligible, loadCanon, pageDecision } from "./canon";
+import { asSensitivity, asTaint, eligible, isUnconstrainedOwnerGrant, loadCanon, pageDecision } from "./canon";
 import type { MemtHealthSnapshot, ServeContext } from "./types";
 
 export interface HealthV2Rail {
@@ -52,22 +55,6 @@ export interface ScopedViewSummary {
   claims: number;
   connections: number;
   capped: boolean;
-}
-
-function readLastExtractedAt(ctx: ServeContext): string | null {
-  if (tableExists(ctx.db, "run_receipts")) {
-    const row = ctx.db.query<{ ts: string | null }, []>(
-      "SELECT MAX(finished_at) AS ts FROM run_receipts WHERE rail = 'extract' AND status IN ('ok', 'completed', 'partial', 'success')",
-    ).get();
-    if (typeof row?.ts === "string" && row.ts.length > 0) return row.ts;
-  }
-  if (tableExists(ctx.db, "extract_batches")) {
-    const row = ctx.db.query<{ ts: string | null }, []>(
-      "SELECT MAX(created_at) AS ts FROM extract_batches WHERE outcome = 'ok'",
-    ).get();
-    if (typeof row?.ts === "string" && row.ts.length > 0) return row.ts;
-  }
-  return null;
 }
 
 function readRailsV2(ctx: ServeContext): HealthV2Rail[] {
@@ -179,26 +166,6 @@ function scopedPendingRetrievalOps(ctx: ServeContext, servablePageIds: readonly 
   return eventPending + pagePending;
 }
 
-function scopedExtractBacklog(ctx: ServeContext, lastExtractedAt: string | null): number {
-  if (!tableExists(ctx.db, "events")) return 0;
-  if (ctx.principal.kind === "owner") {
-    const row = lastExtractedAt === null
-      ? ctx.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM events WHERE deleted = 0").get()
-      : ctx.db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM events WHERE deleted = 0 AND accepted_at > ?").get(lastExtractedAt);
-    return row?.n ?? 0;
-  }
-  const permitted = authorizedEventSql(ctx);
-  const where = permitted.clauses.join(" AND ");
-  const row = lastExtractedAt === null
-    ? ctx.db.query<{ n: number }, (string | number)[]>(
-        `SELECT COUNT(*) AS n FROM events WHERE ${where}`,
-      ).get(...permitted.bindings)
-    : ctx.db.query<{ n: number }, (string | number)[]>(
-        `SELECT COUNT(*) AS n FROM events WHERE (${where}) AND events.accepted_at > ?`,
-      ).get(...permitted.bindings, lastExtractedAt);
-  return row?.n ?? 0;
-}
-
 export function buildHealthV2(
   ctx: ServeContext,
   viewSummary: ScopedViewSummary | null,
@@ -237,11 +204,13 @@ export function buildHealthV2(
         ...(viewSummary.capped ? { counts_capped: true as const } : {}),
       };
 
-  const lastExtractedAt = readLastExtractedAt(ctx);
+  const unrestricted = ctx.selection === undefined && isUnconstrainedOwnerGrant(ctx, grant);
+  const scope = unrestricted ? undefined : authorizedEventSql(ctx);
   const backlog = {
-    extract_events: scopedExtractBacklog(ctx, lastExtractedAt),
+    extract_events: extractBacklog(ctx.db, EXTRACT_BACKLOG_CAP, undefined, scope),
     pending_retrieval_ops: scopedPendingRetrievalOps(ctx, servablePageIds),
   };
+  if (backlog.extract_events >= EXTRACT_BACKLOG_CAP) counts.counts_capped = true;
   const rails = readRailsV2(ctx);
   const vectorLayer = readVectorLayer(ctx);
   const memt: MemtHealthSnapshot = ctx.memtHealth !== undefined
@@ -269,7 +238,8 @@ export function buildHealthV2(
     },
     counts,
     backlog,
-    last_extracted_at: lastExtractedAt,
+    // The latest model claim can belong to a source outside the caller's view.
+    last_extracted_at: unrestricted ? lastExtractedAt(ctx.db) : null,
     rails,
     vector_layer: vectorLayer,
     memt,

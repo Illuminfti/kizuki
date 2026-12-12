@@ -33,47 +33,44 @@ export interface WorkContext {
 /**
  * Events past the extract cursor that a granted source would send to a model,
  * counted up to `limit` and no further. `asOf` ignores events accepted later.
- * A vault with no source grants has no per-source policy: every event counts.
+ * A vault with no source grants has no per-source policy. Serving passes
+ * the caller's event predicates so hidden rows never consume the limit.
  */
 export function extractBacklog(
   db: Database,
   limit: number,
   asOf: string = NOW,
+  scope?: { clauses: string[]; bindings: (string | number)[] },
 ): number {
   const cursor = readExtractCursor(db);
-  const split = cursor === null ? -1 : cursor.indexOf("\t");
-  const past =
-    split > 0 && cursor !== null
-      ? "AND (e.accepted_at > ? OR (e.accepted_at = ? AND e.event_id > ?))"
-      : "";
-  const bindings: (string | number)[] = [];
-  if (past !== "" && cursor !== null) {
-    const acceptedAt = cursor.slice(0, split);
-    bindings.push(acceptedAt, acceptedAt, cursor.slice(split + 1));
+  const split = cursor?.indexOf("\t") ?? -1;
+  const clauses = ["events.deleted = 0", "events.accepted_at <= ?"];
+  const bindings: (string | number)[] = [asOf];
+  if (cursor !== null && split > 0 && split < cursor.length - 1) {
+    clauses.push("(events.accepted_at, events.event_id) > (?, ?)");
+    bindings.push(cursor.slice(0, split), cursor.slice(split + 1));
   }
-  let granted = "";
+  const hasBindings = tableExists(db, "source_event_bindings");
+  const hasGrants = tableExists(db, "source_grants");
   if (sourcePolicyEpoch(db) > 0) {
-    if (
-      !tableExists(db, "source_event_bindings") ||
-      !tableExists(db, "source_grants")
-    )
-      return 0;
-    granted = `AND EXISTS (
-      SELECT 1 FROM source_event_bindings b JOIN source_grants g ON g.source_key = b.source_key
-       WHERE b.event_id = e.event_id AND g.status = 'active'
-         AND json_extract(g.policy, '$.egress') <> 'local_only'
-         AND EXISTS (SELECT 1 FROM json_each(json_extract(g.policy, '$.purposes')) p WHERE p.value = 'extract'))`;
+    if (!hasBindings || !hasGrants) return 0;
+    clauses.push(`EXISTS (
+      SELECT 1 FROM source_event_bindings b
+       WHERE b.event_id = events.event_id AND b.source_key IN (
+         SELECT g.source_key FROM source_grants g
+          WHERE g.status = 'active' AND json_valid(g.policy)
+            AND json_extract(g.policy, '$.egress') <> 'local_only'
+            AND EXISTS (SELECT 1 FROM json_each(g.policy, '$.purposes') p WHERE p.value = 'extract')))`);
   }
-  return (
-    db
-      .query<{ n: number }, (string | number)[]>(
-        `SELECT count(*) AS n FROM (
-         SELECT 1 FROM events e
-          WHERE e.deleted = 0 AND e.accepted_at <= ? ${past} ${granted}
-          LIMIT ?)`,
-      )
-      .get(asOf, ...bindings, limit)?.n ?? 0
-  );
+  if (scope !== undefined) {
+    clauses.push(...scope.clauses);
+    bindings.push(...scope.bindings);
+  }
+  return db.query<{ n: number }, (string | number)[]>(
+    `SELECT count(*) AS n FROM (
+       SELECT 1 FROM events WHERE ${clauses.join(" AND ")} LIMIT ?
+     )`,
+  ).get(...bindings, limit)?.n ?? 0;
 }
 
 /** Connections with consent that no run has reached yet, so no checkpoint exists. */

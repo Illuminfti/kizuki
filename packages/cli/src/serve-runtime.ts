@@ -557,13 +557,15 @@ export async function createServeRuntime(options: ServeRuntimeOptions): Promise<
                 stream,
                 options.signal === undefined ? {} : { signal: options.signal },
               );
-              if (stampBefore !== null) {
-                const stampAfter = retrievalCorpusStamp(options.db, options.vaultPath, budget, Date.now());
-                if (stampAfter === stampBefore) {
-                  retrievalRefreshStamps.set(options.retrieval, { stamp: stampBefore, at: now });
-                } else {
-                  retrievalRefreshStamps.delete(options.retrieval);
-                }
+              const completedAt = Date.now();
+              if (
+                stampBefore !== null &&
+                completedAt >= now &&
+                retrievalCorpusStamp(options.db, options.vaultPath, budget, completedAt) === stampBefore
+              ) {
+                retrievalRefreshStamps.set(options.retrieval, { stamp: stampBefore, at: completedAt });
+              } else {
+                retrievalRefreshStamps.delete(options.retrieval);
               }
             }
           } catch {

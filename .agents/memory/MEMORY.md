@@ -12,3 +12,4 @@ Last reconciled: 2026-11-16 at 51eb5420f97578a3d2d0ac1dbcd5e7155be21f63
 - [Bounded canon citations still have to satisfy the gate](topics/canon-citation-bound.md)
 - [Forecast fixtures stay ahead of the real clock](topics/forecast-fixtures-ahead-of-clock.md)
 - [Ubuntu 26.04 drops the runner inotify limits](topics/runner-inotify-limits.md)
+- [Extraction counts and retrieval rechecks](topics/health-and-refresh.md)
