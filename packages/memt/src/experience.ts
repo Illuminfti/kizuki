@@ -444,6 +444,15 @@ const outcomeFromBit = (bit: number): ExperienceOutcome => OUTCOME_BY_BIT[bit] ?
 const sensitivityToRank = (raw: string): number => MEMT_SENSITIVITY_ORDER[safeSensitivity(raw)];
 const compareIds = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
+/** Project trials and curated summaries require a deliberate, exact lookup.
+ * A scope is a recall boundary. Sensitivity checks still apply independently.
+ */
+export const HARNESS_EXPERIMENT_DOMAIN = "harness-sim";
+
+function includeExperiments(domain: string | null, scopeKey: string | null): boolean {
+  return domain === HARNESS_EXPERIMENT_DOMAIN && Boolean(scopeKey);
+}
+
 function buildExperienceFilter(
   alias: string,
   opts: {
@@ -473,6 +482,10 @@ function buildExperienceFilter(
     params.push(domain);
   }
   const scopeKey = opts.scopeKey?.trim() ?? "";
+  if (!includeExperiments(domain, scopeKey)) {
+    clauses.push(`${alias}.domain <> ?`);
+    params.push(HARNESS_EXPERIMENT_DOMAIN);
+  }
   if (scopeKey.length > 0) {
     clauses.push(`${alias}.scope_key = ?`);
     params.push(scopeKey);
@@ -1770,6 +1783,7 @@ export class ExperienceBank {
     for (const o of allowedOutcomes) outcomeMask |= OUTCOME_BIT[o] ?? 0;
     const domainFilter = input.domain?.trim() || null;
     const scopeFilter = input.scopeKey?.trim() || null;
+    const includeTrials = includeExperiments(domainFilter, scopeFilter);
 
     const { clauses: baseFilters, params: baseParams } = buildExperienceFilter("e", {
       sensitivityCeiling: ceiling,
@@ -1858,6 +1872,7 @@ export class ExperienceBank {
           for (let i = 0; i < count; i += 1) {
             if (sensitivityRanks[i]! > ceilingRank) continue;
             if ((outcomeBits[i]! & outcomeMask) === 0) continue;
+            if (!includeTrials && domains[i] === HARNESS_EXPERIMENT_DOMAIN) continue;
             if (domainFilter !== null && domains[i] !== domainFilter) continue;
             if (scopeFilter !== null && scopeKeys[i] !== scopeFilter) continue;
 
@@ -2461,10 +2476,10 @@ export class ExperienceBank {
       const batch = this.db
         .query<ConsolidateRow, SQLQueryBindings[]>(
           `SELECT ${CONSOLIDATE_COLS} FROM experiences e
-           WHERE e.sensitivity ${sensIn} AND e.outcome != 'superseded'
+           WHERE e.sensitivity ${sensIn} AND e.outcome != 'superseded' AND e.domain <> ?
            ORDER BY e.examined_at ASC, e.id ASC LIMIT ?`,
         )
-        .all(...allowed, Math.min(maxEngrams, CONSOLIDATE_MAX_ENGRAMS));
+        .all(...allowed, HARNESS_EXPERIMENT_DOMAIN, Math.min(maxEngrams, CONSOLIDATE_MAX_ENGRAMS));
       const stmtCandidates = this.db.query<ConsolidateRow, [string, string, string, string]>(
         `SELECT ${CONSOLIDATE_COLS} FROM experiences e
          WHERE e.domain = ? AND e.scope_key = ? AND e.sensitivity = ? AND e.id != ? AND e.outcome != 'superseded'

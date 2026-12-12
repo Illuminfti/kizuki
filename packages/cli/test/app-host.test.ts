@@ -482,6 +482,15 @@ test('memt_status and memt_experiences stay strictly read-only on an untouched v
                 outcome: 'failed',
                 confidence: 0.45,
             });
+            // The desktop list has no explicit project selector and must omit experiments.
+            bank.recordExperience({
+                domain: 'harness-sim',
+                scope_key: 'sim-workspace',
+                sensitivity: 'work',
+                condition: 'canary rollback',
+                recommendation: 'synthetic project evidence',
+                outcome: 'verified',
+            });
             custody.registerSnapshot({
                 partition_key: 'default',
                 sensitivity_ceiling: 'work',

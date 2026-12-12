@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { ServeError, SourceGrantError, UndoError, WorldViewError, CanonRecoveryError, getCanonReceipt, inspectCanonRecovery, OWNER, getClaimsEpoch, sourcePolicyEpoch, getCheckpoint, inspectCheckpoints, initAgents, inspectSourceGrant, installServeService, queryServeService, readServeIntent, readVaultId, listCanonReceipts, listConnections, loadConfiguredRetrieval, loadEmbeddingSelection, resumeSourceRevocation, revokeSourceGrant, runBackfill, runSync, runRail, serveSearch, setSourceGrant, undoReceipt, withDeadline } from '@kizuki/core';
 import type { Checkpoint, Connector, SourceGrantPolicy, ServeContext } from '@kizuki/core';
 import { activeWorldOps, worldOpInputKeys, serveWorldView } from '@kizuki/core/world';
-import { ExperienceBank, SnapshotCustodyRegistry, allowedSensitivitiesForCeiling, loadMemtConfig, isMemtSensitivity, EXPERIENCE_OUTCOMES, type EngramTrace, type ExperienceOutcome, type ExperienceRecord, type MemtSensitivity } from '@kizuki/memt';
+import { ExperienceBank, HARNESS_EXPERIMENT_DOMAIN, SnapshotCustodyRegistry, allowedSensitivitiesForCeiling, loadMemtConfig, isMemtSensitivity, EXPERIENCE_OUTCOMES, type EngramTrace, type ExperienceOutcome, type ExperienceRecord, type MemtSensitivity } from '@kizuki/memt';
 import { createGmailConnector, inspectGmailState, assertSameGmailIdentity } from '@kizuki/connector-gmail';
 import { createGoogleCalendarConnector, inspectGoogleCalendarState, assertSameGoogleCalendarIdentity } from '@kizuki/connector-google-calendar';
 import { inspectXApiState } from '@kizuki/connectors';
@@ -278,8 +278,8 @@ function inspectAppMemtExperiences(
         db = new Database(config.registryPath, { readonly: true });
         const allowed = allowedSensitivitiesForCeiling(input.ceiling);
         const domains = db.query<{ domain: string }, string[]>(
-            `SELECT DISTINCT domain FROM experiences WHERE sensitivity IN (${allowed.map(() => '?').join(', ')}) ORDER BY domain ASC LIMIT 64`,
-        ).all(...allowed).map(row => row.domain);
+            `SELECT DISTINCT domain FROM experiences WHERE domain <> ? AND sensitivity IN (${allowed.map(() => '?').join(', ')}) ORDER BY domain ASC LIMIT 64`,
+        ).all(HARNESS_EXPERIMENT_DOMAIN, ...allowed).map(row => row.domain);
         const bank = new ExperienceBank({ db });
         if (mode === 'search') {
             const hits = bank.searchExperiences({
@@ -297,10 +297,11 @@ function inspectAppMemtExperiences(
             };
         }
         const clauses: string[] = [
+            'e.domain <> ?',
             `e.sensitivity IN (${allowed.map(() => '?').join(', ')})`,
             `e.outcome IN (${outcomes.map(() => '?').join(', ')})`,
         ];
-        const params: (string | number)[] = [...allowed, ...outcomes];
+        const params: (string | number)[] = [HARNESS_EXPERIMENT_DOMAIN, ...allowed, ...outcomes];
         if (input.domain) {
             clauses.push('e.domain = ?');
             params.push(input.domain);

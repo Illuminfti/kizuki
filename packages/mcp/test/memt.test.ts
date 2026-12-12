@@ -320,3 +320,33 @@ describe("MemT-1.0 MCP tools & context_packet integration", () => {
     expect((isolatedRec["experience"] as { sensitivity: string }).sensitivity).toBe("personal");
   });
 });
+
+test("broad MCP reads omit experiments and explicit recall respects project and ceiling", async () => {
+  const running = live();
+  const owner = await connectWithMemt(running.owner());
+  const personal = await connectWithMemt(running.agent("reader-personal"));
+  const domain = "harness-sim";
+  const scope_key = "sim-one";
+  const query = "synthscopefixture";
+  for (const [scope, marker] of [["sim-one", "only-first"], ["sim-two", "only-second"]] as const) {
+    const saved = await call(owner, "memt_experience", {
+      action: "record", domain, scope_key: scope, sensitivity: "private",
+      condition: query, recommendation: marker, verification: "checked fixture", citations: [running.eventId],
+    });
+    expect(saved.isError).toBeUndefined();
+  }
+  for (const tool of ["memt_experience", "memt_recall"] as const) {
+    const args = tool === "memt_experience" ? { action: "search", query } : { query, scope: "all" };
+    const read = async (client: Client, extra: Record<string, unknown> = {}) => {
+      const result = await call(client, tool, { ...args, ...extra });
+      expect(result.isError).toBeUndefined();
+      return JSON.stringify(payloadOf(result));
+    };
+    expect(await read(owner)).not.toContain("only-");
+    expect(await read(owner, { domain })).not.toContain("only-");
+    expect(await read(personal, { domain, scope_key })).not.toContain("only-");
+    const scoped = await read(owner, { domain, scope_key });
+    expect(scoped).toContain("only-first");
+    expect(scoped).not.toContain("only-second");
+  }
+});

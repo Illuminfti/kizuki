@@ -136,6 +136,7 @@ export {
   ENGRAM_QUESTION_KINDS,
   ENGRAM_QUESTION_STATUSES,
   EXPERIENCE_OUTCOMES,
+  HARNESS_EXPERIMENT_DOMAIN,
   ExperienceBank,
   cosineSimilarity,
   decodeFloat32Vector,

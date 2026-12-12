@@ -1689,7 +1689,17 @@ excluded-directory semantics.
 usage: kizuki memt <status|recall|engram|questions|answer|dream|brief|sync|snapshot|deploy-check> [options] [--json]
 ```
 
-Living engram memory (`@kizuki/memt`):
+The `harness-sim` domain holds project experiments and approved summaries.
+To retrieve them with `memt engram search` or `memt recall`, specify both
+`--domain harness-sim` and an exact `--scope-key`. A project lookup and a
+summary lookup are separate operations. The sensitivity ceiling still
+applies. General results, lists, experience counts, briefings, background
+consolidation and new snapshot inputs omit this domain. Lifecycle counters
+can still include activity from all scopes. An explicit scope selects
+evidence. It does not authenticate a caller or restrict an owner's direct
+access to the underlying registry. Existing snapshots are unchanged.
+
+Living engram memory (`@kizuki/memt`) includes the following commands.
 
 - `memt status [--json]`: strictly read-only inspection of mode (`local-hybrid`
   or `native-gpu`), GPU backend status, engram lifecycle counts (`active`,
