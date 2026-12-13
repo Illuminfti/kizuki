@@ -453,6 +453,44 @@ function warmLedgerSchemaCaches(db: Database): void {
   tableColumns(db, "proposals");
 }
 
+const memoryLedgerTemplates: Partial<Record<"default" | "staging", Uint8Array>> = {};
+
+function getMemoryLedgerTemplate(includeStaging: boolean): Uint8Array {
+  const slot = includeStaging ? "staging" : "default";
+  const cached = memoryLedgerTemplates[slot];
+  if (cached !== undefined) return cached;
+  const template = manageDatabaseLifetime(new Database(":memory:"));
+  try {
+    configureLedgerPragmas(template, "writer");
+    ensureLedgerSchema(template, includeStaging ? { includeStaging: true } : {});
+    const bytes = template.serialize();
+    memoryLedgerTemplates[slot] = bytes;
+    return bytes;
+  } finally {
+    template.close();
+  }
+}
+
+function openMemoryLedger(timeout: number, includeStaging: boolean): Database {
+  const template = getMemoryLedgerTemplate(includeStaging);
+  const db = manageDatabaseLifetime(Database.deserialize(template));
+  try {
+    configureLedgerBusyTimeout(db, timeout);
+    configureLedgerPragmas(db, "writer");
+    db.exec("PRAGMA foreign_keys = ON");
+    oneShotRun(
+      db,
+      "UPDATE world_view_partitions SET reserved_at = ? WHERE partition_id = 0 AND principal_id = 'owner'",
+      new Date().toISOString(),
+    );
+    warmLedgerSchemaCaches(db);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
 /**
  * Repair to the current schema. Every step is a write and every step is
  * idempotent, so one bounded retry around the whole of it is the budget: a
@@ -477,6 +515,9 @@ export function openLedger(
   options: { busyTimeoutMs?: number; includeStaging?: boolean } = {},
 ): Database {
   const timeout = validatedBusyTimeout(options.busyTimeoutMs);
+  if (dbPath === ":memory:") {
+    return openMemoryLedger(timeout, options.includeStaging === true);
+  }
   const db = manageDatabaseLifetime(new Database(dbPath));
   try {
     // Apple's SQLite persists WAL/SHM after close by default. Match the normal

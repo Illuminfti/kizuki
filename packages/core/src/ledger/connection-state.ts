@@ -1,16 +1,12 @@
 import type { Database } from "bun:sqlite";
 import {
   chmodSync,
-  constants,
   existsSync,
   mkdirSync,
   opendirSync,
   lstatSync,
-  openSync,
-  readSync,
   readdirSync,
   rmSync,
-  closeSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type {
@@ -23,12 +19,12 @@ import { sha256Hex } from "../util/hash";
 import { ulid } from "../util/ulid";
 import {
   MAX_CONNECTION_STATE_BYTES,
-  assertRegularStateFile,
   clearSwapDebris,
   connectionStatePath,
   fsyncDirectory,
   isCoreUlid,
   journalSourceKey,
+  readRegularStateFile,
   sourceJournalNames,
   restoreStateFile,
   stateRefFor,
@@ -99,19 +95,12 @@ class ExistingConnectionStateReader implements ConnectionStateReader {
   readonly directory: string;
   constructor(controlDirectory: string) { this.directory = join(controlDirectory, "connections"); }
   protected readStatePath(path: string): Uint8Array {
-    const stats = assertRegularStateFile(path, this.directory);
-    if (stats.size > MAX_CONNECTION_STATE_BYTES) throw new LedgerError("connection state exceeds maximum size");
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      const bytes = new Uint8Array(stats.size);
-      let offset = 0;
-      while (offset < bytes.byteLength) {
-        const read = readSync(fd, bytes, offset, bytes.byteLength - offset, offset);
-        if (read <= 0) throw new LedgerError("connection state read made no progress");
-        offset += read;
-      }
-      return bytes;
-    } finally { closeSync(fd); }
+    return readRegularStateFile(
+      path,
+      this.directory,
+      MAX_CONNECTION_STATE_BYTES,
+      "connection state exceeds maximum size",
+    );
   }
 
   read(connection: Connection): Uint8Array | null {

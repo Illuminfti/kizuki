@@ -16,9 +16,20 @@ function freezeEvent(event: CaptureEvent): CaptureEvent {
 export class InMemoryLedger {
   readonly #db: Database = openLedger(":memory:");
   readonly #byKey = new Map<string, CaptureEvent>();
+  #closed = false;
 
   get size(): number { return this.#byKey.size; }
   events(): readonly CaptureEvent[] { return [...this.#byKey.values()].map(freezeEvent); }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#db.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
 
   accept(input: unknown): AcceptResult {
     const validated = validateEventInput(input);

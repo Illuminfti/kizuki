@@ -308,8 +308,12 @@ function checkLedgerRoundTrip(
   failures: string[],
 ): void {
   const ledger = new InMemoryLedger();
-  if (!ledger.acceptMany(firstBatch).every((a) => a.status === "stored")) failures.push(firstFail);
-  if (!ledger.acceptMany(secondBatch).every((a) => a.status === "duplicate")) failures.push(secondFail);
+  try {
+    if (!ledger.acceptMany(firstBatch).every((a) => a.status === "stored")) failures.push(firstFail);
+    if (!ledger.acceptMany(secondBatch).every((a) => a.status === "duplicate")) failures.push(secondFail);
+  } finally {
+    ledger.close();
+  }
 }
 
 function parseManifest(raw: unknown, failures: string[]): Manifest | undefined {
@@ -727,7 +731,9 @@ async function withDeadline<T>(label: string, ms: number, operation: () => Promi
     }, ms);
   });
   try {
-    return await Promise.race([operation(), timeout]);
+    const pending = Promise.resolve().then(operation);
+    pending.catch(() => undefined);
+    return await Promise.race([pending, timeout]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }

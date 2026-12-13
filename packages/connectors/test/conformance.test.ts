@@ -1,4 +1,5 @@
 import { exportPurgeFixture, imapPurgeFixture, telegramPurgeFixture } from "./purge-fixtures";
+import { ROUND_TRIP_TIMEOUT_MS, withOwnedRoots } from "./temp-root";
 import { BEACON_IMPORT_CONNECTOR_ID, BEACON_FIXTURE_EXPORT } from "../src/import-beacon";
 import { XApiFixture } from "@kizuki/connector-x/api/testkit";
 import { GOOGLE_CALENDAR_CONNECTOR_ID, createGoogleCalendarConnector } from "@kizuki/connector-google-calendar";
@@ -461,18 +462,16 @@ async function seedExports(layout: Layout): Promise<void> {
 }
 
 test("all registry connectors pass conformance", async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "kizuki-conformance-"));
-  try {
+  await withOwnedRoots("kizuki-conformance-", async (makeRoot) => {
+    const root = await makeRoot();
     const layout = layoutFor(root);
     await seedExports(layout);
     const battery = batteryFor(layout);
     const ids = Object.keys(battery);
     const results = await Promise.all(ids.map((id) => battery[id]?.()));
     expect(results).toEqual(ids.map(() => ({ pass: true, failures: [] })));
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+  });
+}, ROUND_TRIP_TIMEOUT_MS);
 
 test("the conformance battery covers every registry entry", () => {
   const battery = batteryFor(layoutFor("/nonexistent"));
@@ -623,4 +622,26 @@ test("completion metadata is additive, boolean and never a connector getter", as
     }
     expect(getters).toBe(0);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("a late rejection after a conformance deadline does not leak an unhandled rejection", async () => {
+  let rejectLate!: (reason: Error) => void;
+  const base = scriptedSignInConnector();
+  const lateRejector: Connector = {
+    ...base,
+    health: () => new Promise((_, reject) => { rejectLate = reject; }),
+  };
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const result = await runConformance(lateRejector, { deadlineMs: 25 });
+    expect(result.pass).toBe(false);
+    expect(result.failures.some((item) => /timeout|exceeded/i.test(item))).toBe(true);
+    rejectLate(new Error("late failure after deadline"));
+    await Bun.sleep(20);
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });

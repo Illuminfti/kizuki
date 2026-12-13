@@ -2,17 +2,20 @@ import {
   closeSync,
   constants,
   existsSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   openSync,
+  readSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
   writeSync,
-  type Stats,
+  type BigIntStats,
 } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { LedgerError } from "./connections";
 import { isUlid, ULID_PATTERN } from "../util/ulid";
 
@@ -79,31 +82,381 @@ export function connectionStatePath(directory: string, ref: string): string {
   return path;
 }
 
-export function assertContainedPath(path: string, directory: string): void {
-  const realDir = realpathSync(directory);
-  let realFile: string;
-  try {
-    realFile = realpathSync(path);
-  } catch {
-    realFile = resolve(path);
+const NON_REGULAR_STATE_FILE_ERRNOS = new Set([
+  "ELOOP",
+  "ENXIO",
+  "EOPNOTSUPP",
+  "EISDIR",
+  "ENOTDIR",
+]);
+
+function mapStateFileError(error: unknown): LedgerError {
+  if (error instanceof LedgerError) {
+    return error;
   }
-  if (realFile !== realDir && !realFile.startsWith(realDir + sep)) {
-    throw new LedgerError("connection state ref escapes the store");
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  if (code !== undefined && NON_REGULAR_STATE_FILE_ERRNOS.has(code)) {
+    return new LedgerError("connection state is not a regular file");
   }
+  if (code === "ENOENT") {
+    return new LedgerError("connection state is missing");
+  }
+  return new LedgerError("connection state is unreadable");
 }
 
-export function assertRegularStateFile(path: string, directory: string): Stats {
-  let stats: Stats;
+const MAX_SYMLINK_HOPS = 40;
+
+interface RawPathParts {
+  root: string;
+  segments: string[];
+  trailingSep: boolean;
+}
+
+interface ParentWalkState {
+  hops: number;
+  touchedOutsideStore: boolean;
+  enteredStore: boolean;
+}
+
+function isContainedIn(candidate: string, root: string): boolean {
+  if (candidate === root) {
+    return true;
+  }
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return candidate.startsWith(prefix);
+}
+
+function joinChild(parent: string, segment: string): string {
+  return parent.endsWith(sep) ? `${parent}${segment}` : `${parent}${sep}${segment}`;
+}
+
+function splitRawPath(rawPath: string): RawPathParts {
+  const isWin32 = sep === "\\";
+  const root = isWin32 ? parse(rawPath).root : rawPath.startsWith("/") ? "/" : "";
+  const rest = rawPath.slice(root.length);
+  const trailingSep =
+    rawPath.length > root.length &&
+    (rawPath.endsWith("/") || (isWin32 && rawPath.endsWith("\\")));
+  const rawSegments = isWin32 ? rest.split(/[\\/]+/) : rest.split("/");
+  const segments = rawSegments.filter((segment) => segment.length > 0);
+  return { root, segments, trailingSep };
+}
+
+function escapesViaRemainingSegments(
+  start: string,
+  remaining: readonly string[],
+  realDir: string,
+): boolean {
+  let cursor = start;
+  for (const segment of remaining) {
+    if (segment === "" || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      cursor = dirname(cursor);
+      if (!isContainedIn(cursor, realDir)) {
+        return true;
+      }
+      continue;
+    }
+    cursor = joinChild(cursor, segment);
+  }
+  return !isContainedIn(cursor, realDir);
+}
+
+function resolveDirectoryLeftToRight(
+  startDir: string,
+  segments: readonly string[],
+  realDir: string,
+  state: ParentWalkState,
+  fromStoreSymlink: boolean,
+  outerRemaining: readonly string[],
+): string {
+  let current = startDir;
+  if (isContainedIn(current, realDir)) {
+    state.enteredStore = true;
+  }
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i]!;
+    if (segment === "" || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      current = dirname(current);
+      if (state.enteredStore && !isContainedIn(current, realDir)) {
+        throw new LedgerError("connection state ref escapes the store");
+      }
+      continue;
+    }
+    const next = joinChild(current, segment);
+    const remaining =
+      i + 1 < segments.length
+        ? [...segments.slice(i + 1), ...outerRemaining]
+        : outerRemaining;
+    let stats: BigIntStats;
+    try {
+      stats = lstatSync(next, { bigint: true });
+    } catch (error) {
+      if (
+        state.touchedOutsideStore ||
+        !isContainedIn(next, realDir) ||
+        escapesViaRemainingSegments(next, remaining, realDir)
+      ) {
+        throw new LedgerError("connection state ref escapes the store");
+      }
+      throw mapStateFileError(error);
+    }
+    if (stats.isSymbolicLink()) {
+      const linkInsideStore = isContainedIn(next, realDir);
+      const prevTouchedOutside = state.touchedOutsideStore;
+      if (fromStoreSymlink && !linkInsideStore) {
+        state.touchedOutsideStore = true;
+      }
+      state.hops += 1;
+      if (state.hops > MAX_SYMLINK_HOPS) {
+        if (!linkInsideStore || state.touchedOutsideStore) {
+          throw new LedgerError("connection state ref escapes the store");
+        }
+        throw new LedgerError("connection state is not a regular file");
+      }
+      let linkTarget: string;
+      try {
+        linkTarget = readlinkSync(next);
+      } catch (error) {
+        if (
+          state.touchedOutsideStore ||
+          !linkInsideStore ||
+          escapesViaRemainingSegments(next, remaining, realDir)
+        ) {
+          throw new LedgerError("connection state ref escapes the store");
+        }
+        throw mapStateFileError(error);
+      }
+      if (linkTarget.length === 0) {
+        if (state.touchedOutsideStore || !linkInsideStore) {
+          throw new LedgerError("connection state ref escapes the store");
+        }
+        throw new LedgerError("connection state is not a regular file");
+      }
+      const targetParts = splitRawPath(linkTarget);
+      const targetStart = targetParts.root !== "" ? targetParts.root : current;
+      const resolvedTarget = resolveDirectoryLeftToRight(
+        targetStart,
+        targetParts.segments,
+        realDir,
+        state,
+        fromStoreSymlink || linkInsideStore,
+        remaining,
+      );
+      if (
+        fromStoreSymlink &&
+        !linkInsideStore &&
+        resolvedTarget !== realDir &&
+        isContainedIn(realDir, resolvedTarget)
+      ) {
+        state.touchedOutsideStore = prevTouchedOutside;
+      }
+      if (
+        linkInsideStore &&
+        (state.touchedOutsideStore || !isContainedIn(resolvedTarget, realDir))
+      ) {
+        throw new LedgerError("connection state ref escapes the store");
+      }
+      current = resolvedTarget;
+      if (isContainedIn(current, realDir)) {
+        state.enteredStore = true;
+      }
+      continue;
+    }
+    if (!stats.isDirectory()) {
+      if (
+        state.touchedOutsideStore ||
+        !isContainedIn(next, realDir) ||
+        escapesViaRemainingSegments(next, remaining, realDir)
+      ) {
+        throw new LedgerError("connection state ref escapes the store");
+      }
+      throw new LedgerError("connection state is not a regular file");
+    }
+    if (
+      fromStoreSymlink &&
+      !isContainedIn(next, realDir) &&
+      !isContainedIn(realDir, next)
+    ) {
+      state.touchedOutsideStore = true;
+    }
+    current = next;
+    if (isContainedIn(current, realDir)) {
+      state.enteredStore = true;
+    }
+  }
+  return current;
+}
+
+function resolveContainedStateTarget(path: string, directory: string): string {
+  let realDir: string;
   try {
-    stats = lstatSync(path);
-  } catch {
+    realDir = realpathSync(directory);
+  } catch (error) {
+    throw mapStateFileError(error);
+  }
+  if (path.length === 0) {
     throw new LedgerError("connection state is missing");
+  }
+  if (path.includes("\0")) {
+    throw new LedgerError("connection state is unreadable");
+  }
+  const parts = splitRawPath(path);
+  let startDir: string;
+  if (parts.root !== "") {
+    startDir = parts.root;
+  } else {
+    try {
+      startDir = realpathSync(process.cwd());
+    } catch (error) {
+      throw mapStateFileError(error);
+    }
+  }
+  const state: ParentWalkState = {
+    hops: 0,
+    touchedOutsideStore: false,
+    enteredStore: false,
+  };
+  const lastSegment = parts.segments[parts.segments.length - 1];
+  const hasDirectoryOnlyTarget =
+    parts.trailingSep ||
+    lastSegment === undefined ||
+    lastSegment === "." ||
+    lastSegment === "..";
+  if (hasDirectoryOnlyTarget) {
+    const resolvedDir = resolveDirectoryLeftToRight(
+      startDir,
+      parts.segments,
+      realDir,
+      state,
+      false,
+      [],
+    );
+    if (!isContainedIn(resolvedDir, realDir)) {
+      throw new LedgerError("connection state ref escapes the store");
+    }
+    throw new LedgerError("connection state is not a regular file");
+  }
+  const parentSegments = parts.segments.slice(0, -1);
+  const realParent = resolveDirectoryLeftToRight(
+    startDir,
+    parentSegments,
+    realDir,
+    state,
+    false,
+    [],
+  );
+  const target = join(realParent, lastSegment);
+  if (!isContainedIn(realParent, realDir)) {
+    if (target === realDir) {
+      throw new LedgerError("connection state is not a regular file");
+    }
+    throw new LedgerError("connection state ref escapes the store");
+  }
+  return target;
+}
+
+function assertRegularStateFile(
+  path: string,
+  directory: string,
+): { target: string; stats: BigIntStats } {
+  const target = resolveContainedStateTarget(path, directory);
+  let stats: BigIntStats;
+  try {
+    stats = lstatSync(target, { bigint: true });
+  } catch (error) {
+    throw mapStateFileError(error);
   }
   if (stats.isSymbolicLink() || !stats.isFile()) {
     throw new LedgerError("connection state is not a regular file");
   }
-  assertContainedPath(path, directory);
-  return stats;
+  return { target, stats };
+}
+
+/**
+ * Bounded, symlink-refusing, inode-verified read of a regular file inside the
+ * connection-state directory. Closes TOCTOU windows between stat and read.
+ */
+export function readRegularStateFile(
+  path: string,
+  directory: string,
+  maxBytes: number,
+  exceedsMessage: string,
+): Uint8Array {
+  const { target, stats: expected } = assertRegularStateFile(path, directory);
+  const maxSize = BigInt(maxBytes);
+  if (expected.size > maxSize) {
+    throw new LedgerError(exceedsMessage);
+  }
+  let fd: number;
+  try {
+    fd = openSync(
+      target,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch (error) {
+    throw mapStateFileError(error);
+  }
+  try {
+    const actual = fstatSync(fd, { bigint: true });
+    if (
+      !actual.isFile() ||
+      actual.dev !== expected.dev ||
+      actual.ino !== expected.ino
+    ) {
+      throw new LedgerError("connection state is not a regular file");
+    }
+    if (actual.size > maxSize) {
+      throw new LedgerError(exceedsMessage);
+    }
+    const limit = maxBytes + 1;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const chunkSize = Math.min(Math.max(Number(actual.size), 4096), limit);
+    const scratch = new Uint8Array(chunkSize);
+    while (total < limit) {
+      const read = readSync(
+        fd,
+        scratch,
+        0,
+        Math.min(scratch.byteLength, limit - total),
+        total,
+      );
+      if (read <= 0) break;
+      chunks.push(scratch.slice(0, read));
+      total += read;
+    }
+    if (total > maxBytes) {
+      throw new LedgerError(exceedsMessage);
+    }
+    const after = fstatSync(fd, { bigint: true });
+    if (
+      after.size !== actual.size ||
+      after.size !== BigInt(total) ||
+      after.mtimeNs !== actual.mtimeNs ||
+      after.ctimeNs !== actual.ctimeNs
+    ) {
+      throw new LedgerError("connection state changed while reading");
+    }
+    if (chunks.length === 0) return new Uint8Array(0);
+    if (chunks.length === 1) return chunks[0]!;
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return combined;
+  } catch (error) {
+    throw mapStateFileError(error);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Internal test seam; this module is not re-exported from the public package. */

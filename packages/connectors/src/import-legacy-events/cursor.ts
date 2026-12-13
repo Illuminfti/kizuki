@@ -2,7 +2,7 @@ import { isPlainObject } from "@kizuki/core";
 import type { Cursor } from "@kizuki/core";
 import { KizukiError } from "../errors";
 import { isNonNegSafeInt, parseJsonObjectCursor } from "../util";
-import { LEGACY_EVENTS_CONNECTOR_ID } from "./mapping";
+import { KIND, LEGACY_EVENTS_CONNECTOR_ID } from "./mapping";
 import { MAX_REPORTED_SKIPS } from "./report";
 import type { LegacyEventsReport } from "./report";
 import type { RowSkip } from "./rows";
@@ -61,7 +61,7 @@ function decodeTotals(raw: unknown, from: bigint): RunTotals {
   const tallied = Object.entries(kinds);
   if (tallied.length > MAX_TALLIED_KINDS) malformed();
   for (const [kind, count] of tallied) {
-    if (typeof count !== "number") malformed();
+    if (!KIND.test(kind) || !isNonNegSafeInt(count)) malformed();
     totals.counts.kinds[kind] = count;
   }
   for (const skip of skipped.slice(0, MAX_REPORTED_SKIPS)) {

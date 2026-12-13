@@ -21,11 +21,14 @@ import {
   isoToRfc3339,
   mediaTypeFor,
   numberRepeats,
+  probeHealth,
   requireKnownKeys,
   safeFilename,
+  sanitizeHealthDetail,
   subjectSlug,
   unixSecondsToIso,
 } from "../src/util";
+import { importHealthReport, misconfiguredHealth } from "../src/import-report";
 
 async function withTempRoot<T>(body: (root: string) => Promise<T>): Promise<T> {
   const root = await mkdtemp(path.join(os.tmpdir(), "kizuki-util-"));
@@ -240,6 +243,36 @@ test("mediaTypeFor declares a type from the extension alone", () => {
   expect(mediaTypeFor("card.vcf")).toBe("text/vcard");
   expect(mediaTypeFor("notes")).toBe("application/octet-stream");
   expect(mediaTypeFor("archive.tar.zst")).toBe("application/octet-stream");
+  // Object.prototype property names must never leak through extension lookup.
+  expect(mediaTypeFor("evil.constructor")).toBe("application/octet-stream");
+  expect(mediaTypeFor("evil.toString")).toBe("application/octet-stream");
+  expect(mediaTypeFor("evil.__proto__")).toBe("application/octet-stream");
+  expect(mediaTypeFor("evil.valueOf")).toBe("application/octet-stream");
+});
+
+test("health detail helpers strip control characters and bound detail length to 256", async () => {
+  const hostile = `bad\u0000\u0007\u001b\u007f${"x".repeat(400)}`;
+  const sanitized = sanitizeHealthDetail(hostile);
+  expect(sanitized.length).toBe(256);
+  expect(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(sanitized)).toBe(false);
+
+  const probed = await probeHealth(async () => {
+    throw new Error(hostile);
+  });
+  expect(probed.state).toBe("misconfigured");
+  expect(probed.detail?.length).toBe(256);
+  expect(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(probed.detail ?? "")).toBe(false);
+
+  const mis = misconfiguredHealth("2026-01-01T00:00:00.000Z", hostile);
+  expect(mis.detail?.length).toBe(256);
+
+  const report = importHealthReport({
+    checked_at: "2026-01-01T00:00:00.000Z",
+    events: 1,
+    errors: [{ location: "a", code: `err\u0000${"y".repeat(300)}`, reason: "bad" }],
+  });
+  expect(report.detail?.length).toBeLessThanOrEqual(256);
+  expect(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(report.detail ?? "")).toBe(false);
 });
 
 test("a bounded read reports the bytes it cost, not the bytes it kept", async () => {

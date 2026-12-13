@@ -32,4 +32,8 @@ test("stored events are frozen copies of the core ledger row", () => {
   expect(ledger.events()[0]?.text).toBe("hello");
   const again = ledger.accept(sampleEvent("hello"));
   expect(again.status).toBe("duplicate");
+  ledger.close();
+  // Closing more than once is idempotent and never throws.
+  expect(() => ledger.close()).not.toThrow();
+  expect(() => ledger[Symbol.dispose]()).not.toThrow();
 });

@@ -17,7 +17,14 @@ export const FIXTURE_OBSERVED_AT = "2026-01-01T00:00:00.000Z";
 
 const MAX_UNIX_SECONDS = 2 ** 40;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+const HEALTH_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu;
+const MAX_HEALTH_DETAIL = 256;
 const BIDI_CONTROLS = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+export function sanitizeHealthDetail(detail: string): string {
+  const cleaned = detail.replace(HEALTH_CONTROL_CHARS, "?");
+  return cleaned.length <= MAX_HEALTH_DETAIL ? cleaned : cleaned.slice(0, MAX_HEALTH_DETAIL);
+}
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -71,7 +78,7 @@ export async function probeHealth(check: () => Promise<void>): Promise<HealthRep
     await check();
     return new HealthReport({ state: "ok", checked_at });
   } catch (error) {
-    return new HealthReport({ state: "misconfigured", checked_at, detail: errorMessage(error) });
+    return new HealthReport({ state: "misconfigured", checked_at, detail: sanitizeHealthDetail(errorMessage(error)) });
   }
 }
 
@@ -306,5 +313,6 @@ const MEDIA_TYPES: Readonly<Record<string, string>> = Object.freeze({
 
 export function mediaTypeFor(filename: string): string {
   const dot = filename.lastIndexOf(".");
-  return MEDIA_TYPES[dot === -1 ? "" : filename.slice(dot + 1).toLowerCase()] ?? "application/octet-stream";
+  const ext = dot === -1 ? "" : filename.slice(dot + 1).toLowerCase();
+  return Object.hasOwn(MEDIA_TYPES, ext) ? MEDIA_TYPES[ext]! : "application/octet-stream";
 }

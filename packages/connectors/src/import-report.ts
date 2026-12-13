@@ -1,6 +1,6 @@
 import { HealthReport } from "@kizuki/core";
 import type { CaptureEventInput } from "@kizuki/core";
-import { compareStrings } from "./util";
+import { compareStrings, sanitizeHealthDetail } from "./util";
 
 export interface ImportRecordError {
   location: string;
@@ -35,10 +35,10 @@ export function importHealthReport(opts: {
   return new HealthReport({
     state: opts.errors.length > 0 || opts.truncated === true ? "degraded" : "ok",
     checked_at: opts.checked_at,
-    detail: parts.join("; "),
+    detail: sanitizeHealthDetail(parts.join("; ")),
   });
 }
 
 export function misconfiguredHealth(checked_at: string, detail: string): HealthReport {
-  return new HealthReport({ state: "misconfigured", checked_at, detail });
+  return new HealthReport({ state: "misconfigured", checked_at, detail: sanitizeHealthDetail(detail) });
 }

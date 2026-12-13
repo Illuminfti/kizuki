@@ -715,4 +715,37 @@ describe("the report file", () => {
       expect((error as Error).message).not.toContain("library");
     }
   });
+
+  test("a mapped kind named after an Object.prototype member tallies cleanly and resumes", async () => {
+    const path = join(root, "proto-kind.jsonl");
+    writeFileSync(
+      path,
+      `${JSON.stringify({ id: "r1", ts: 1_767_225_600, body: "first" })}\n${JSON.stringify({ id: "r2", ts: 1_767_225_601, body: "second" })}\n`,
+    );
+    writeFileSync(
+      `${path}.kizuki-mapping.json`,
+      JSON.stringify({
+        schema: "kizuki.legacy-events-mapping/v1",
+        table: null,
+        source_record_id: { column: "id" },
+        kind: { const: "constructor" },
+        occurred_at: { column: "ts", format: "unix_seconds" },
+        text: { column: "body" },
+      }),
+    );
+    const connector = createLegacyEventsConnector({ path });
+    const first = await connector.backfill(null);
+    expect(first.events).toHaveLength(2);
+    expect(connector.lastReport()?.counts.kinds).toEqual({ constructor: 2 });
+    const resumed = await connector.backfill(first.cursor);
+    expect(resumed.events).toHaveLength(0);
+
+    // Crafted cursors with non-integer or invalid kind tallies are refused.
+    const craftedBadCount = JSON.parse(first.cursor as string) as { run: { counts: { kinds: Record<string, unknown> } } };
+    craftedBadCount.run.counts.kinds = { constructor: -1 };
+    await expect(connector.backfill(JSON.stringify(craftedBadCount))).rejects.toThrow(/malformed cursor/);
+
+    const craftedProto = (first.cursor as string).replace('"constructor":2', '"__proto__":1');
+    await expect(connector.backfill(craftedProto)).rejects.toThrow(/malformed cursor/);
+  });
 });

@@ -38,13 +38,13 @@ function cellValue(value: unknown): unknown {
 }
 
 export function openSqliteSource(path: string, table: string): LegacyRowSource {
+  const name = quoted(table);
   let db: Database;
   try {
     db = new Database(path, { readonly: true });
   } catch (error) {
     throw bad(`cannot open ${path}: ${errorMessage(error)}`, error);
   }
-  const name = quoted(table);
   try {
     const columns = db.query(`PRAGMA table_info(${name})`).all() as { name: string }[];
     if (columns.length === 0) throw bad(`table not found: ${table}`);
@@ -115,10 +115,14 @@ export function openJsonlSource(path: string): LegacyRowSource {
     throw bad("cannot inspect JSONL source", error);
   }
 
+  let closed = false;
   return {
     kind: "jsonl",
     columns: null,
     read(after: bigint, limit: number): LegacyRow[] {
+      if (after < 0n || !Number.isSafeInteger(Number(after))) {
+        throw bad("JSONL read offset is out of range");
+      }
       const rows: LegacyRow[] = [];
       const buffer = Buffer.alloc(CHUNK_BYTES);
       let offset = Number(after);
@@ -162,10 +166,14 @@ export function openJsonlSource(path: string): LegacyRowSource {
         }
         offset += cursor;
       }
-      if (rows.length < limit && (pending.byteLength > 0 || overlong)) flush(BigInt(total));
+      if (rows.length < limit && (pending.byteLength > 0 || overlong)) flush(BigInt(offset));
       return rows;
     },
     size(): bigint { return BigInt(total); },
-    close(): void { closeSync(handle); },
+    close(): void {
+      if (closed) return;
+      closed = true;
+      closeSync(handle);
+    },
   };
 }

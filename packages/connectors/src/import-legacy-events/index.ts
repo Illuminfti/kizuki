@@ -126,7 +126,8 @@ export class LegacyEventsConnector implements Connector {
         events.push(result.event);
         encoded += extra;
         totals.counts.events += 1;
-        totals.counts.kinds[result.event.kind] = (totals.counts.kinds[result.event.kind] ?? 0) + 1;
+        const kindCount = Object.hasOwn(totals.counts.kinds, result.event.kind) ? totals.counts.kinds[result.event.kind]! : 0;
+        totals.counts.kinds[result.event.kind] = kindCount + 1;
         if (result.event.deleted) totals.counts.tombstones += 1;
         const dropped = result.event.metadata["__blobs"];
         if (Array.isArray(dropped)) totals.counts.blobs_dropped += dropped.length;

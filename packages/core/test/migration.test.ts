@@ -246,12 +246,21 @@ describe("openLedger migrations", () => {
     db.close();
   });
 
+function seedLegacyDatabase(path: string, setup: (db: Database) => void): void {
+  const legacy = new Database(path);
+  try {
+    legacy.transaction(() => setup(legacy))();
+  } finally {
+    legacy.close();
+  }
+}
+
   test("upgrades v1 without losing events or legacy receipt hashes", () => {
     const directory = mkdtempSync(join(tmpdir(), "kizuki-ledger-v1-"));
     const path = join(directory, "ledger.sqlite");
     try {
-      const legacy = new Database(path);
-      legacy.exec(`
+      seedLegacyDatabase(path, (legacy) => {
+        legacy.exec(`
         CREATE TABLE schema_version (version INTEGER NOT NULL);
         INSERT INTO schema_version VALUES (1);
         CREATE TABLE events (
@@ -297,7 +306,7 @@ describe("openLedger migrations", () => {
           'facts/legacy.md', '${"b".repeat(64)}', '2026-01-01T00:00:00Z'
         );
       `);
-      legacy.close();
+      });
 
       const upgraded = openLedger(path);
       expect(schemaVersion(upgraded)).toBeGreaterThanOrEqual(2);
@@ -342,9 +351,9 @@ describe("openLedger migrations", () => {
     const directory = mkdtempSync(join(tmpdir(), "kizuki-ledger-v2-"));
     const path = join(directory, "ledger.sqlite");
     try {
-      const legacy = new Database(path);
-      legacy.exec(V2_SCHEMA);
-      legacy.exec(`
+      seedLegacyDatabase(path, (legacy) => {
+        legacy.exec(V2_SCHEMA);
+        legacy.exec(`
         INSERT INTO events VALUES (
           '01ARZ3NDEKTSV4RRFFQ69G5FAV', 'fixture', 'legacy', 'message',
           '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'kept', '[]',
@@ -364,7 +373,7 @@ describe("openLedger migrations", () => {
           '${"c".repeat(64)}', 'not true', 'proposal-live', '2026-01-03T00:00:00Z'
         );
       `);
-      legacy.close();
+      });
 
       const upgraded = openLedger(path);
       expect(schemaVersion(upgraded)).toBe(LEDGER_SCHEMA_VERSION);
@@ -467,9 +476,9 @@ describe("openLedger migrations", () => {
     const directory = mkdtempSync(join(tmpdir(), "kizuki-ledger-v3-"));
     const path = join(directory, "ledger.sqlite");
     try {
-      const legacy = new Database(path);
-      legacy.exec(V2_SCHEMA);
-      legacy.exec(`
+      seedLegacyDatabase(path, (legacy) => {
+        legacy.exec(V2_SCHEMA);
+        legacy.exec(`
         INSERT INTO events VALUES (
           '01ARZ3NDEKTSV4RRFFQ69G5FAV', 'fixture', 'legacy', 'message',
           '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'kept', '[]',
@@ -496,9 +505,9 @@ describe("openLedger migrations", () => {
           '2026-01-03T00:00:01Z'
         );
       `);
-      applyClaimsV3(legacy);
-      legacy.exec("UPDATE schema_version SET version = 3");
-      legacy.close();
+        applyClaimsV3(legacy);
+        legacy.exec("UPDATE schema_version SET version = 3");
+      });
 
       const upgraded = openLedger(path);
       expect(schemaVersion(upgraded)).toBe(LEDGER_SCHEMA_VERSION);
@@ -622,9 +631,9 @@ describe("openLedger migrations", () => {
     const directory = mkdtempSync(join(tmpdir(), "kizuki-ledger-v2-cols-"));
     const path = join(directory, "ledger.sqlite");
     try {
-      const legacy = new Database(path);
-      legacy.exec(V2_SCHEMA);
-      legacy.close();
+      seedLegacyDatabase(path, (legacy) => {
+        legacy.exec(V2_SCHEMA);
+      });
       const upgraded = openLedger(path);
       expect(columns(upgraded, "canon_receipts")).toEqual(freshColumns);
       expect(schemaVersion(fresh)).toBe(LEDGER_SCHEMA_VERSION);
@@ -651,19 +660,19 @@ describe("openLedger migrations", () => {
     const directory = mkdtempSync(join(tmpdir(), "kizuki-ledger-v4-"));
     const path = join(directory, "ledger.sqlite");
     try {
-      const legacy = new Database(path);
-      legacy.exec(V2_SCHEMA);
-      applyClaimsV3(legacy);
-      applyCanonV4(legacy);
-      legacy.exec("UPDATE schema_version SET version = 4");
-      expect(
-        legacy
-          .query<{ name: string }, []>(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'purge_ops'",
-          )
-          .get(),
-      ).toBeNull();
-      legacy.close();
+      seedLegacyDatabase(path, (legacy) => {
+        legacy.exec(V2_SCHEMA);
+        applyClaimsV3(legacy);
+        applyCanonV4(legacy);
+        legacy.exec("UPDATE schema_version SET version = 4");
+        expect(
+          legacy
+            .query<{ name: string }, []>(
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'purge_ops'",
+            )
+            .get(),
+        ).toBeNull();
+      });
 
       const upgraded = openLedger(path);
       expect(schemaVersion(upgraded)).toBe(LEDGER_SCHEMA_VERSION);
@@ -700,12 +709,12 @@ describe("openLedger migrations", () => {
     const directory = mkdtempSync(join(tmpdir(), "kizuki-ledger-v7-agents-"));
     const path = join(directory, "ledger.sqlite");
     try {
-      const legacy = new Database(path);
-      legacy.exec(V2_SCHEMA);
-      applyClaimsV3(legacy);
-      applyCanonV4(legacy);
-      legacy.exec("UPDATE schema_version SET version = 7");
-      legacy.exec(`
+      seedLegacyDatabase(path, (legacy) => {
+        legacy.exec(V2_SCHEMA);
+        applyClaimsV3(legacy);
+        applyCanonV4(legacy);
+        legacy.exec("UPDATE schema_version SET version = 7");
+        legacy.exec(`
         CREATE TABLE agents (
           agent_id TEXT PRIMARY KEY,
           name TEXT NOT NULL UNIQUE,
@@ -743,15 +752,15 @@ describe("openLedger migrations", () => {
           '2026-01-01T00:00:00.000Z'
         );
       `);
-      expect(
-        legacy
-          .query<{ name: string }, []>(
-            "SELECT name FROM pragma_table_info('agent_grants')",
-          )
-          .all()
-          .some(({ name }) => name === "grant_epoch"),
-      ).toBe(false);
-      legacy.close();
+        expect(
+          legacy
+            .query<{ name: string }, []>(
+              "SELECT name FROM pragma_table_info('agent_grants')",
+            )
+            .all()
+            .some(({ name }) => name === "grant_epoch"),
+        ).toBe(false);
+      });
 
       const upgraded = openLedger(path);
       expect(schemaVersion(upgraded)).toBe(LEDGER_SCHEMA_VERSION);
@@ -775,13 +784,13 @@ describe("openLedger migrations", () => {
     const directory = mkdtempSync(join(tmpdir(), "kizuki-ledger-v8-agents-"));
     const path = join(directory, "ledger.sqlite");
     try {
-      const leftover = new Database(path);
-      leftover.exec(V2_SCHEMA);
-      applyClaimsV3(leftover);
-      applyCanonV4(leftover);
-      applyConnectionsV8(leftover);
-      leftover.exec("UPDATE schema_version SET version = 8");
-      leftover.close();
+      seedLegacyDatabase(path, (leftover) => {
+        leftover.exec(V2_SCHEMA);
+        applyClaimsV3(leftover);
+        applyCanonV4(leftover);
+        applyConnectionsV8(leftover);
+        leftover.exec("UPDATE schema_version SET version = 8");
+      });
 
       const upgraded = openLedger(path);
       expect(schemaVersion(upgraded)).toBe(LEDGER_SCHEMA_VERSION);
@@ -809,13 +818,13 @@ describe("openLedger migrations", () => {
     const directory = mkdtempSync(join(tmpdir(), "kizuki-ledger-v9-derived-"));
     const path = join(directory, "ledger.sqlite");
     try {
-      const leftover = new Database(path);
-      leftover.exec(V2_SCHEMA);
-      applyClaimsV3(leftover);
-      applyCanonV4(leftover);
-      applyConnectionsV8(leftover);
-      applyAgentsV9(leftover);
-      leftover.exec(`
+      seedLegacyDatabase(path, (leftover) => {
+        leftover.exec(V2_SCHEMA);
+        applyClaimsV3(leftover);
+        applyCanonV4(leftover);
+        applyConnectionsV8(leftover);
+        applyAgentsV9(leftover);
+        leftover.exec(`
         CREATE TABLE derived_meta (
           layer TEXT PRIMARY KEY,
           rebuilt_at TEXT NOT NULL,
@@ -824,7 +833,7 @@ describe("openLedger migrations", () => {
         INSERT INTO derived_meta VALUES ('search', '2026-01-01T00:00:00Z', 1);
         UPDATE schema_version SET version = 9;
       `);
-      leftover.close();
+      });
 
       const upgraded = openLedger(path);
       expect(schemaVersion(upgraded)).toBe(LEDGER_SCHEMA_VERSION);
@@ -875,11 +884,11 @@ describe("openLedger migrations", () => {
     const directory = mkdtempSync(join(tmpdir(), "kizuki-ledger-v7-"));
     const path = join(directory, "ledger.sqlite");
     try {
-      const legacy = new Database(path);
-      legacy.exec(V2_SCHEMA);
-      applyClaimsV3(legacy);
-      applyCanonV4(legacy);
-      legacy.exec(`
+      seedLegacyDatabase(path, (legacy) => {
+        legacy.exec(V2_SCHEMA);
+        applyClaimsV3(legacy);
+        applyCanonV4(legacy);
+        legacy.exec(`
         CREATE TABLE derived_meta (
           layer TEXT PRIMARY KEY,
           rebuilt_at TEXT NOT NULL,
@@ -897,7 +906,7 @@ describe("openLedger migrations", () => {
         INSERT INTO search_docs (page_id, body) VALUES ('fact:one', 'stale');
         UPDATE schema_version SET version = 7;
       `);
-      legacy.close();
+      });
 
       const upgraded = openLedger(path);
       expect(schemaVersion(upgraded)).toBe(LEDGER_SCHEMA_VERSION);
@@ -1131,9 +1140,9 @@ describe("openLedger migrations", () => {
     const directory = mkdtempSync(join(tmpdir(), "kizuki-ledger-v20-"));
     const path = join(directory, "ledger.sqlite");
     try {
-      const legacy = new Database(path);
-      legacy.exec(V2_SCHEMA);
-      legacy.close();
+      seedLegacyDatabase(path, (legacy) => {
+        legacy.exec(V2_SCHEMA);
+      });
       const upgraded = openLedger(path);
       expect(schemaVersion(upgraded)).toBe(LEDGER_SCHEMA_VERSION);
       expect(tableExists(upgraded, SOURCE_SURVIVOR_LINEAGE_TABLE)).toBe(true);
