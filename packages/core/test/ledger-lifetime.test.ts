@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openLedger } from "../src/ledger/db";
-import { QUERY_CACHE_LIMIT, manageDatabaseLifetime } from "../src/ledger/lifetime";
+import { QUERY_CACHE_LIMIT, ledgerCursorsSettled, manageDatabaseLifetime } from "../src/ledger/lifetime";
 import { configureLedgerWalLifecycle } from "../src/ledger/wal-lifecycle";
 
 // These tests spawn real processes; bound them for a loaded host.
@@ -263,3 +263,95 @@ for (const pastBunCache of [false, true]) test(`a nested query() of SQL mid-iter
     expect(outer).toEqual([1, 2, 3]);
   } finally { dispose(); }
 });
+
+for (const method of ["all", "get", "values", "run", "raw"] as const) {
+  test(`a prepared ${method} callback saved before the first row can finish the read`, () => {
+    const { db, other, dispose } = walFixture(false);
+    try {
+      db.exec("PRAGMA query_only=ON");
+      using statement = db.prepare(ROWS_SQL);
+      const consume = Reflect.get(statement, method).bind(statement);
+      for (const _ of statement.iterate()) break;
+      other.exec("INSERT INTO rows_fixture VALUES(4)");
+      expect(ledgerCursorsSettled(db)).toBe(false);
+      consume();
+      expect(db.query("SELECT count(*) n FROM rows_fixture").get()).toEqual({ n: 4 });
+      expect(ledgerCursorsSettled(db)).toBe(true);
+    } finally { dispose(); }
+  });
+  test(`a successful prepared ${method} releases only its own implicit snapshot`, () => {
+    const { db, other, dispose } = walFixture(false);
+    try {
+      db.exec("PRAGMA query_only=ON");
+      const count = () => db.query<{ n: number }, []>("SELECT count(*) n FROM rows_fixture").get()!.n;
+      using statement = db.prepare(ROWS_SQL);
+      using nested = db.prepare(ROWS_SQL);
+      for (const _ of statement.iterate()) break;
+      for (const _ of nested.iterate()) break;
+      other.exec("INSERT INTO rows_fixture VALUES(4)");
+      expect(count()).toBe(3);
+      expect(ledgerCursorsSettled(db)).toBe(false);
+      // A completed operation resets this statement. The second SELECT
+      // must still prevent the next envelope from trusting the old view.
+      Reflect.apply(Reflect.get(statement, method), statement, []);
+      expect(ledgerCursorsSettled(db)).toBe(false);
+      expect(count()).toBe(3);
+      nested.finalize();
+      expect(count()).toBe(4);
+      expect(ledgerCursorsSettled(db)).toBe(true);
+      for (const _ of statement) break;
+      expect(ledgerCursorsSettled(db)).toBe(false);
+      statement.finalize();
+      expect(ledgerCursorsSettled(db)).toBe(true);
+    } finally { dispose(); }
+  });
+}
+
+test("a failed first step cannot strand the next read or clear another prepared hold", () => {
+  const { db, other, dispose } = walFixture(true);
+  try {
+    const count = () => db.query<{ n: number }, []>("SELECT count(*) n FROM rows_fixture").get()!.n;
+    using statement = db.prepare("SELECT n FROM rows_fixture WHERE n > ?");
+    using invalid = db.prepare("SELECT json_extract('xyz', '$.missing') FROM rows_fixture");
+    expect(() => [...statement.iterate(0, 1)]).toThrow();
+    expect(() => [...invalid.iterate()]).toThrow();
+    other.exec("INSERT INTO rows_fixture VALUES(4)");
+    expect(count()).toBe(4);
+    expect(ledgerCursorsSettled(db)).toBe(true);
+    for (const _ of statement.iterate(0)) break;
+    expect(() => [...invalid.iterate()]).toThrow();
+    other.exec("INSERT INTO rows_fixture VALUES(5)");
+    expect(count()).toBe(4);
+    expect(ledgerCursorsSettled(db)).toBe(false);
+    statement.get(0);
+    expect(count()).toBe(5);
+    expect(ledgerCursorsSettled(db)).toBe(true);
+  } finally { dispose(); }
+});
+
+for (const kind of ["prepare", "query"] as const) {
+  for (const otherConnection of [false, true]) {
+    test(`borrowed ${kind} iteration stays with the receiver, separate database = ${otherConnection}`, () => {
+      const first = manageDatabaseLifetime(new Database(":memory:"));
+      const second = otherConnection ? manageDatabaseLifetime(new Database(":memory:")) : first;
+      try {
+        using source = first.prepare("SELECT 1 n UNION ALL SELECT 2 n");
+        const target = second[kind]("SELECT 3 n UNION ALL SELECT 4 n");
+        const loop = source.iterate.call(target);
+        expect(loop.next().value).toEqual({ n: 3 });
+        expect(source.get()).toEqual({ n: 1 });
+        if (otherConnection) expect(ledgerCursorsSettled(first)).toBe(true);
+        expect(ledgerCursorsSettled(second)).toBe(false);
+        loop.return?.();
+        if (kind === "prepare") {
+          expect(ledgerCursorsSettled(second)).toBe(false);
+          expect(source.get.call(target)).toEqual({ n: 3 });
+        }
+        expect(ledgerCursorsSettled(second)).toBe(true);
+      } finally {
+        first.close(true);
+        if (otherConnection) second.close(true);
+      }
+    });
+  }
+}

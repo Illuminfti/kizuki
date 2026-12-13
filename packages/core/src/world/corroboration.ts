@@ -36,8 +36,15 @@ export const AUTHORITY_CLAIM_MIN_ROOTS = 2;
 
 const IDENTITY_SQL = IDENTITY_PREDICATES.map(predicate => `'${predicate}'`).join(",");
 const CROSS_SOURCE_IDENTITY_SQL = CROSS_SOURCE_IDENTITY_PREDICATES.map(predicate => `'${predicate}'`).join(",");
-const OBJECT_TERMS_SQL = AUTHORITY_TERMS.map(term => `lower(json_extract(m.payload,'$.object.value')) LIKE '%${term}%'`).join(" OR ");
-const BODY_TERMS_SQL = AUTHORITY_TERMS.map(term => `(lower(json_extract(s.admission,'$.rendering.body')) LIKE '%${term}%')`).join(" OR ");
+// Keep one decoded scalar per support. The offset prevents flattening
+// from duplicating JSON extraction and case folding for every term.
+// Retain SQLite's LIKE and NULL semantics for both authority checks.
+function authorityTermsSql(column: string, field: string): string {
+  const match = AUTHORITY_TERMS.map(term => `normalized LIKE '%${term}%'`).join(" OR ");
+  return `(SELECT ${match} FROM (SELECT lower(json_extract(${column},'${field}')) AS normalized LIMIT 1 OFFSET 0))`;
+}
+const OBJECT_TERMS_SQL = authorityTermsSql("m.payload", "$.object.value");
+const BODY_TERMS_SQL = authorityTermsSql("s.admission", "$.rendering.body");
 const EVIDENCE_REF_RE = /^(event|claim):([A-Za-z0-9][A-Za-z0-9._:/-]{0,255})$/;
 const SENSITIVITY_RANK: Readonly<Record<Sensitivity, number>> = {
   public: 0,

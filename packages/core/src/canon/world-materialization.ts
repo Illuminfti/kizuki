@@ -22,7 +22,8 @@ import { tableExists } from "../ledger/schema";
 import { canonicalJson, sha256Hex } from "../util/hash";
 import { assertionEndpoints } from "../world/allocation";
 import { eligibleWorldClaim, type Eligible, type EligibleSupport, type ReadBudget } from "../world/projection";
-import { retainedWorldClaimForReceipt } from "../world/pipeline/eligible";
+import { receiptContentKey, retainedWorldClaimForReceipt } from "../world/pipeline/eligible";
+import { charge } from "../world/pipeline/frame";
 import { authorizedSupportSql } from "../world/policy-sql";
 import { hasAuthorityTerm, heldClaimSql, IDENTITY_PREDICATES } from "../world/corroboration";
 import type { ServeContext } from "../serving/types";
@@ -249,12 +250,47 @@ function assertBasisWithCaches(db: Database, basis: readonly WorldClaimBasis[] |
 export function assertRetainedWorldBasis(db: Database, basis: readonly WorldClaimBasis[] | null): void {
   assertBasisWithCaches(db, basis, "receipt_custody", createBasisCaches());
 }
+// A scoped batch may carry proof of exact v1 source bytes across snapshots.
+// Never keep an admission, grant, event, page decision or negative result.
+const receiptContentProofs = new WeakMap<Database, Set<string>>();
+const MAX_RECEIPT_CONTENT_PROOFS = 65_536;
+const chargedContent = new WeakMap<ReadBudget, Set<string>>();
+
+function currentBasisMatches(ctx: ServeContext, item: WorldClaimBasis, budget: ReadBudget): boolean {
+  const input = receiptContentKey(ctx, item, budget);
+  let proved = receiptContentProofs.get(ctx.db);
+  let charged = chargedContent.get(budget);
+  if (input && proved?.has(input.digest)) {
+    if (!charged?.has(input.digest)) {
+      charge(budget, input.admission);
+      if (!charged) chargedContent.set(budget, charged = new Set());
+      charged.add(input.digest);
+    }
+    return true;
+  }
+  const eligible = eligibleWorldClaim(ctx, item.claim_id, { kind: "all" }, budget,
+    { supportKeys: item.supports.map(support => support.support_key) });
+  if (!basisItemMatches(eligible, item)) return false;
+  // Grounding can depend on additional live pins outside the selected support.
+  // Its reads and byte charges stay entirely on the authoritative path.
+  if (input && eligible.supports.length === 1 &&
+      eligible.supports[0]!.admission.schema === "kizuki.world-admission/v1") {
+    if (!proved) receiptContentProofs.set(ctx.db, proved = new Set());
+    if (proved.size >= MAX_RECEIPT_CONTENT_PROOFS) proved.clear();
+    proved.add(input.digest);
+    if (!charged) chargedContent.set(budget, charged = new Set());
+    charged.add(input.digest);
+  }
+  return true;
+}
+
 /** Exact selected historical support remains valid after supersession, but never after source loss. */
 export function worldBasisAllowed(ctx: ServeContext, basis: readonly WorldClaimBasis[] | null, historical = false, sharedBudget?: ReadBudget): boolean {
   if (basis === null) return true;
   try {
     const budget: ReadBudget = sharedBudget ?? { bytes: 0, verifiedClaims: new WeakMap() };
     return basis.every(item => {
+      if (!historical && ctx.worldReadBudget === budget) return currentBasisMatches(ctx, item, budget);
       const eligible = eligibleWorldClaim(ctx, item.claim_id, { kind: "all" }, budget, { ...(historical ? { historical: true as const } : {}), supportKeys: item.supports.map(support => support.support_key) });
       return basisItemMatches(eligible, item);
     });

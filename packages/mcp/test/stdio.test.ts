@@ -453,3 +453,38 @@ describe("the stdio process entry", () => {
     expect(agentSearch?._meta).toBeUndefined();
   });
 });
+
+
+for (const token of [true,false]) {
+  test("first stdio ledger and health reads negotiate before dispatch, token=" + token, async () => {
+    const running=live();
+    const lines=HANDSHAKE.split("\n").slice(0,2);
+    const search={query:"kettle",scope:"ledger",limit:10,full_text:true};
+    const msg=(id:number,name:string,args:object)=>JSON.stringify({jsonrpc:"2.0",id,method:"tools/call",params:{name,arguments:args}});
+    lines.push(msg(10,"search",search),msg(11,"system_health",{}),
+      msg(12,"search",{...search,response_contract:"kizuki.envelope/v2"}),
+      msg(13,"search",{...search,response_contract:"unsupported"}),HANDSHAKE.split("\n")[2]!,
+      msg(14,"search",search),"");
+    const result=await run(["--vault",running.vaultPath,...(token ? ["--token-env","KIZUKI_TEST_TOKEN"] : ["--owner"])],
+      lines.join("\n"),token?{KIZUKI_TEST_TOKEN:running.tokens["reader-personal"]!}:{});
+    expect(result.code).toBe(0);
+    const rows=result.stdout.trim().split("\n").map(line=>JSON.parse(line));
+    const reply=(id:number)=>rows.find(row=>row.id===id)?.result;
+    const standard="kizuki.envelope/"+(token?"v2":"v1");
+    for (const id of [10,11,12,14]) {
+      const r=reply(id);
+      expect(r?.isError).not.toBe(true);
+      expect(r?.structuredContent?.schema).toBe(id===12?"kizuki.envelope/v2":standard);
+      if (id!==11) expect(JSON.stringify(r)).toContain("public kettle");
+      if (token) expect(JSON.stringify(r)).not.toContain("private kettle protocol");
+    }
+    expect(reply(13)?.isError).toBe(true);
+    expect(JSON.stringify(reply(13))).toContain("unsupported_contract");
+    expect(reply(2)?.tools?.length).toBeGreaterThan(0);
+    const calls=running.db.query<{tool:string;n:number},[]>(
+      "SELECT tool,count(*) n FROM agent_audit WHERE tool IN ('search','system_health') GROUP BY tool",
+    ).all();
+    expect(calls.find(c=>c.tool==="search")?.n).toBe(4);
+    expect(calls.find(c=>c.tool==="system_health")?.n).toBe(1);
+  });
+}

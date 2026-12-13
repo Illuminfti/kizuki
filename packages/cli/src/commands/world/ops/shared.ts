@@ -1,4 +1,6 @@
-import { parseWorldKnownAt, parseWorldValid } from "@kizuki/core/world";
+import { parseWorldKnownAt, parseWorldValid } from "../../../../../core/src/world/ops/parse";
+export { isWorldWireToken } from "../../../../../core/src/world/ops/parse";
+
 /** The default window of a command-line read. */
 export const CURRENT = {
   valid: { kind: "all" },

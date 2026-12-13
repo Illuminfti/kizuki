@@ -23,25 +23,33 @@ function daysInMonth(year: number, month: number): number {
   return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
 }
 
+function calendarInstant(year: number, month: number, day: number, hour: number, minute: number, second: number): boolean {
+  // A leap second is legal only at minute 59. An invalid digit produces NaN,
+  // which fails the positive range tests (including the year and fraction).
+  return year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month) &&
+    hour <= 23 && minute <= 59 && (second <= 59 || (second === 60 && minute === 59));
+}
+
+function decimalPair(s: string, index: number): number {
+  const high = s.charCodeAt(index) - 48, low = s.charCodeAt(index + 1) - 48;
+  return high >= 0 && high <= 9 && low >= 0 && low <= 9 ? high * 10 + low : NaN;
+}
+
 export function isRfc3339(s: unknown): s is string {
   if (typeof s !== "string") return false;
+  // Standard ledger seconds and ISO milliseconds. Other precisions and
+  // explicit offsets continue through the complete RFC3339 grammar below.
+  if ((s.length === 20 || s.length === 24) && (s.endsWith("Z") || s.endsWith("z"))) {
+    if (s[4] !== "-" || s[7] !== "-" || (s[10] !== "T" && s[10] !== "t") ||
+        s[13] !== ":" || s[16] !== ":") return false;
+    if (s.length === 24 && (s[19] !== "." || Number.isNaN(decimalPair(s, 20)) ||
+        s.charCodeAt(22) < 48 || s.charCodeAt(22) > 57)) return false;
+    return calendarInstant(decimalPair(s, 0) * 100 + decimalPair(s, 2), decimalPair(s, 5),
+      decimalPair(s, 8), decimalPair(s, 11), decimalPair(s, 14), decimalPair(s, 17));
+  }
   const m = RFC3339.exec(s);
   if (m === null) return false;
-
-  const year = Number(m[1]);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
-  const hour = Number(m[4]);
-  const minute = Number(m[5]);
-  const second = Number(m[6]);
-
-  if (year < 1) return false;
-  if (month < 1 || month > 12) return false;
-  if (day < 1 || day > daysInMonth(year, month)) return false;
-  if (hour > 23) return false;
-  if (minute > 59) return false;
-  // RFC3339 §5.6 leap seconds are second 60 of minute 59 only.
-  if (second > 60 || (second === 60 && minute !== 59)) return false;
+  if (!calendarInstant(Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]))) return false;
   if ((m[7] ?? "").length > RFC3339_MAX_FRACTION_DIGITS) return false;
 
   const sign = m[9];

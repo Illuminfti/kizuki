@@ -121,7 +121,7 @@ export async function assessReflex(context: ServeContext, args: ReflexRequest, o
       model: result.model, evidence, matrix: result.cells, findings: reduceFindings(request.assumptions, result.cells),
       metrics: { ...result.metrics, elapsed_ms: Math.ceil(performance.now() - started) },
     };
-    return { canon: [], quoted: [], withheld, audit_served: audit, data: report };
+    return { canon: [], quoted: [], withheld, audit_events: audit, data: report };
   });
   if (envelope.data === undefined) throw new ServeError("error", "Reflex assessment unavailable");
   return envelope.data;

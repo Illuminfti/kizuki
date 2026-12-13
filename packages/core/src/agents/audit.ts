@@ -367,7 +367,8 @@ interface AuditStatements {
   insert: ReturnType<Database["query"]>;
   insertPlaceholder: ReturnType<Database["query"]>;
   update: ReturnType<Database["query"]>;
-  changes: ReturnType<Database["query"]>;
+  finalize: ReturnType<Database["query"]>;
+  present: ReturnType<Database["query"]>;
   totalChanges: ReturnType<Database["query"]>;
   schemaVersion: ReturnType<Database["query"]>;
   hasTriggers: ReturnType<Database["query"]>;
@@ -377,6 +378,11 @@ interface AuditStatements {
 
 const auditStatementsByDb = new WeakMap<Database, AuditStatements>();
 const auditTriggersCache = new WeakMap<Database, { sv: number; hasTriggers: boolean }>();
+// A pending reservation still decodes as an empty list for every audit
+// reader. The compact serializer always emits "[]" on completion, even
+// for an empty success. The conditional UPDATE consumes the marker in the
+// publication transaction, so a rollback also restores the reservation.
+const PENDING_SERVED = "[ ]";
 const ACCESS_TOOLS_SQL = TOOLS.map(() => "?").join(", ");
 
 function auditStatements(db: Database): AuditStatements {
@@ -396,7 +402,12 @@ function auditStatements(db: Database): AuditStatements {
     update: db.query<never, [string, string, string, number, number, string]>(
       "UPDATE agent_audit SET query_shape = ?, served = ?, denied = ?, served_count = ?, denied_count = ? WHERE audit_id = ?",
     ),
-    changes: db.query<{ n: number }, []>("SELECT changes() AS n"),
+    finalize: db.query<never, [string,string,string,number,number,string,string,string,number|null,string]>(
+      `UPDATE agent_audit SET query_shape = ?, served = ?, denied = ?, served_count = ?, denied_count = ?
+       WHERE audit_id = ? AND agent_id = ? AND tool = ? AND grant_epoch IS ? AND at = ?
+         AND served = '${PENDING_SERVED}' AND denied = '[]' AND served_count = 0 AND denied_count = 0`,
+    ),
+    present: db.query<{ hit: number }, [string]>("SELECT 1 AS hit FROM agent_audit WHERE audit_id = ?"),
     totalChanges: db.query<{ n: number }, []>("SELECT total_changes() AS n"),
     schemaVersion: db.query<{ sv: number }, []>("PRAGMA schema_version"),
     hasTriggers: db.query<{ hit: number }, []>(
@@ -466,6 +477,13 @@ export function auditRowChanges(db: Database): number {
   return auditChangesByDb.get(db) ?? 0;
 }
 
+// A successful statement can silently affect zero rows (e.g. RAISE(IGNORE)),
+// or an AFTER trigger can remove its result. Do not release such a response.
+function requireRecorded(stmts: AuditStatements, id: string, changes: number | bigint): void {
+  if (stmts.present.get(id) === null) throw new Error("serving audit reservation is missing");
+  if (Number(changes) !== 1) throw new Error("serving audit update was not recorded");
+}
+
 function insertAudit(
   db: Database,
   agentId: string,
@@ -475,16 +493,18 @@ function insertAudit(
   denied: AuditDenial[],
   at: string,
   grantEpoch: number | null,
-  creditChanges = !isInTransaction(db),
+  state: "recorded" | "pending" | "limited" = "recorded",
 ): string {
+  const creditChanges = state === "recorded" && !isInTransaction(db);
   const payload = serializeAuditPayload(args, served, denied);
   const auditId = ulid();
   const stmts = auditStatements(db);
   const before = creditChanges ? sqliteTotalChanges(db) : 0;
-  stmts.insert.run(
-    auditId, agentId, tool, payload.shaped, payload.servedJson, payload.deniedJson,
+  const inserted = stmts.insert.run(
+    auditId, agentId, tool, payload.shaped, state === "pending" ? PENDING_SERVED : payload.servedJson, payload.deniedJson,
     payload.servedCount, payload.deniedCount, grantEpoch, at,
   );
+  requireRecorded(stmts, auditId, inserted.changes);
   if (creditChanges) addAuditRowChanges(db, sqliteTotalChanges(db) - before);
   return auditId;
 }
@@ -524,7 +544,7 @@ export function reserveAudit(
     const rate = checkRate(db, principal, tool, stamped);
     const denied: AuditDenial[] = rate.allow ? [] : [{ id: `tool:${tool}`, reason: "rate_limited" }];
     const before = trackChanges ? sqliteTotalChanges(db) : 0;
-    const audit_id = insertAudit(db, agentId, tool, args, [], denied, stamped, grantEpochOf(principal), false);
+    const audit_id = insertAudit(db, agentId, tool, args, [], denied, stamped, grantEpochOf(principal), rate.allow ? "pending" : "limited");
     const delta = trackChanges ? sqliteTotalChanges(db) - before : 0;
     if (rate.allow) return { outcome: { allow: true as const, audit_id }, delta };
     const retry = checkRate(db, principal, tool, stamped);
@@ -574,19 +594,20 @@ export function recordImmediateAudit(
     db,
     () => {
       if (!hasAgentAuditTriggers(db, stmts)) {
-        stmts.insert.run(
+        const result = stmts.insert.run(
           auditId, agentId, tool, payload.shaped, payload.servedJson, payload.deniedJson,
           payload.servedCount, payload.deniedCount, grantEpoch, stamped,
         );
+        // A TEMP trigger can exist independently of the main schema.
+        if (Number(result.changes) !== 1) throw new Error("serving audit insert was not recorded");
         options?.beforeCommit?.();
         return { auditId, delta: trackChanges || trackPending ? 1 : 0 };
       }
       const before = trackChanges || trackPending ? sqliteTotalChanges(db) : 0;
-      stmts.insertPlaceholder.run(auditId, agentId, tool, grantEpoch, stamped);
-      stmts.update.run(payload.shaped, payload.servedJson, payload.deniedJson, payload.servedCount, payload.deniedCount, auditId);
-      if ((stmts.changes.get() as { n: number } | null)?.n !== 1) {
-        throw new Error("serving audit update was not recorded");
-      }
+      const reserved = stmts.insertPlaceholder.run(auditId, agentId, tool, grantEpoch, stamped);
+      requireRecorded(stmts, auditId, reserved.changes);
+      const finalized = stmts.update.run(payload.shaped, payload.servedJson, payload.deniedJson, payload.servedCount, payload.deniedCount, auditId);
+      requireRecorded(stmts, auditId, finalized.changes);
       const delta = trackChanges || trackPending ? sqliteTotalChanges(db) - before : 0;
       options?.beforeCommit?.();
       return { auditId, delta };
@@ -636,13 +657,20 @@ export function updateAudit(
   args: Record<string, unknown>,
   served: AuditItem[],
   denied: AuditDenial[],
+  expected?: { principal: Principal; tool: Tool; at: string },
 ): void {
   const payload = serializeAuditPayload(args, served, denied);
   const trackChanges = !isInTransaction(db);
   const trackPending = !trackChanges && pendingTxAuditChanges.has(db);
   const stmts = auditStatements(db);
   const before = trackChanges || trackPending ? sqliteTotalChanges(db) : 0;
-  stmts.update.run(payload.shaped, payload.servedJson, payload.deniedJson, payload.servedCount, payload.deniedCount, auditId);
+  // Match the exact reservation in the write statement. The id alone
+  // doesn't prove that a concurrent correction left it with this reader.
+  const values = [payload.shaped, payload.servedJson, payload.deniedJson, payload.servedCount, payload.deniedCount, auditId] as const;
+  const updated = expected === undefined ? stmts.update.run(...values)
+    : stmts.finalize.run(...values, agentIdOf(expected.principal), expected.tool,
+        grantEpochOf(expected.principal), stampIso(expected.at));
+  requireRecorded(stmts, auditId, updated.changes);
   if (trackChanges) addAuditRowChanges(db, sqliteTotalChanges(db) - before);
   else if (trackPending) recordTxAuditDelta(db, sqliteTotalChanges(db) - before);
 }

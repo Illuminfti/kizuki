@@ -1,22 +1,22 @@
+import { admitsEvidence, type EvidenceCheck } from "./evidence";
+import { registryStamp } from "./history";
 import type { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { MemTClient, MemTSession } from "./client";
+import { mkdirSync } from "node:fs";
+import { loadMemtConfig, type MemtConfig } from "./registry-reader";
+export { loadMemtConfig, type MemtConfig } from "./registry-reader";
+import { MemTClient, MemTSession, type MemTSnapshotExportResult } from "./client";
+import { parseMemTRid } from "./protocol";
 import {
   clampInt,
   clampUnit,
-  defaultMemtRegistryPath,
-  defaultMemtSnapshotDir,
-  evictOldestIfFull,
-  isPlainObject,
   normalizeSourceRefVariants,
   omitUndefined,
-  openMemtRegistryDb,
-  sha256Hex,
+  assertRegistryBinding,
+  openBoundRegistry,
   withinSensitivityCeiling,
 } from "./db";
 import type { MemtSensitivity } from "./db";
-import { ExperienceBank } from "./experience";
+import { ExperienceBank, HARNESS_EXPERIMENT_DOMAIN, isExperimentDomain, recallView } from "./experience";
 import type {
   AnswerQuestionInput,
   AnswerQuestionResult,
@@ -32,117 +32,10 @@ import type { EngramBriefing } from "./briefing";
 import type { EngramParams } from "./engram";
 import { CollaborationSliceStore } from "./collaboration";
 import type { CollaborationSlice, CompileCollaborationSliceInput, PurgeCollaborationResult } from "./collaboration";
-import { normalizeMemTModel } from "./protocol";
-import type { MemTCapabilities, MemTIdentity, MemTModelFamily } from "./protocol";
-import { MemTCustodyError, SnapshotCustodyRegistry, validateMemTSnapshotFile } from "./snapshot";
+import { MemTClientError } from "./protocol";
+import type { MemTCapabilities, MemTIdentity } from "./protocol";
+import { MemTCustodyError, SnapshotCustodyRegistry } from "./snapshot";
 import type { InvalidateSnapshotsResult, MemtSnapshotRecord } from "./snapshot";
-
-const MAX_SERVE_TOML_BYTES = 65_536;
-const MAX_TOML_CACHE_ENTRIES = 64;
-
-interface CachedMemtToml {
-  readonly mtimeMs: number;
-  readonly ctimeMs: number;
-  readonly size: number;
-  readonly ino: number;
-  readonly table: Readonly<Record<string, unknown>>;
-}
-
-const memtTomlCache = new Map<string, CachedMemtToml>();
-
-function loadMemtTomlTable(tomlPath: string): Readonly<Record<string, unknown>> {
-  let st: ReturnType<typeof statSync>;
-  try {
-    st = statSync(tomlPath);
-  } catch {
-    memtTomlCache.delete(tomlPath);
-    return {};
-  }
-  const cached = memtTomlCache.get(tomlPath);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size && cached.ino === st.ino) {
-    return cached.table;
-  }
-  let table: Record<string, unknown> = {};
-  try {
-    if (st.size <= MAX_SERVE_TOML_BYTES) {
-      const parsed: unknown = Bun.TOML.parse(readFileSync(tomlPath, "utf8"));
-      if (isPlainObject(parsed) && isPlainObject(parsed["memt"])) table = parsed["memt"];
-    }
-  } catch {
-    table = {};
-  }
-  const frozen = Object.freeze({ ...table });
-  evictOldestIfFull(memtTomlCache, MAX_TOML_CACHE_ENTRIES);
-  memtTomlCache.set(tomlPath, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino, table: frozen });
-  return frozen;
-}
-
-export interface MemtConfig {
-  readonly enabled: boolean;
-  readonly url: string | null;
-  readonly apiKey: string | null;
-  readonly model: MemTModelFamily | null;
-  readonly probeTimeoutMs: number;
-  readonly requestTimeoutMs: number;
-  readonly offlineBackoffMs: number;
-  readonly defaultLeaseTtlSeconds: number;
-  readonly snapshotDir: string;
-  readonly registryPath: string;
-  readonly rrfK: number;
-  readonly defaultPartition: string;
-}
-
-function readBoundedInt(value: unknown, fallback: number, min: number, max: number): number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
-}
-
-function readNonEmptyStr(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function normalizeOptionalUrl(value: unknown): string | null {
-  const trimmed = readNonEmptyStr(value);
-  if (trimmed === null) return null;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString().replace(/\/+$/, "") : null;
-  } catch {
-    return null;
-  }
-}
-
-export function loadMemtConfig(
-  vaultPath: string,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): MemtConfig {
-  const memtTable = loadMemtTomlTable(join(vaultPath, ".kizuki", "serve.toml"));
-  const envEnabledRaw = env["KIZUKI_MEMT_ENABLED"]?.trim().toLowerCase();
-  const enabled =
-    envEnabledRaw === "false" || envEnabledRaw === "0"
-      ? false
-      : envEnabledRaw === "true" || envEnabledRaw === "1"
-        ? true
-        : typeof memtTable["enabled"] === "boolean"
-          ? memtTable["enabled"]
-          : true;
-
-  return Object.freeze({
-    enabled,
-    url: normalizeOptionalUrl(env["KIZUKI_MEMT_URL"]) ?? normalizeOptionalUrl(memtTable["url"] ?? memtTable["endpoint"]),
-    apiKey: readNonEmptyStr(env["KIZUKI_MEMT_API_KEY"]) ?? readNonEmptyStr(memtTable["api_key"]),
-    model: normalizeMemTModel(env["KIZUKI_MEMT_MODEL"] ?? memtTable["model"]) ?? null,
-    probeTimeoutMs: readBoundedInt(memtTable["probe_timeout_ms"], 1_200, 100, 15_000),
-    requestTimeoutMs: readBoundedInt(memtTable["request_timeout_ms"], 20_000, 500, 300_000),
-    offlineBackoffMs: readBoundedInt(memtTable["offline_backoff_ms"], 15_000, 500, 300_000),
-    defaultLeaseTtlSeconds: readBoundedInt(memtTable["lease_ttl_seconds"], 300, 1, 3600),
-    snapshotDir: readNonEmptyStr(memtTable["snapshot_dir"]) ?? defaultMemtSnapshotDir(vaultPath),
-    registryPath: readNonEmptyStr(memtTable["registry_path"]) ?? defaultMemtRegistryPath(vaultPath),
-    rrfK: readBoundedInt(memtTable["rrf_k"], 60, 1, 500),
-    defaultPartition: readNonEmptyStr(memtTable["default_partition"]) ?? "default",
-  });
-}
 
 export type System2EvidenceKind = "page" | "event" | "claim";
 
@@ -250,7 +143,8 @@ export function fuseHybridRecall(input: FuseHybridRecallInput): HybridRecallResu
   const expItems: HybridRecallItem[] = [];
   let expRank = 0;
   for (const hit of input.experienceHits) {
-    const exp = hit.experience;
+    const exp = recallView(hit.experience);
+    const experimental = exp.domain === HARNESS_EXPERIMENT_DOMAIN;
     if (!withinSensitivityCeiling(exp.sensitivity, input.sensitivityCeiling)) continue;
     expRank += 1;
 
@@ -290,10 +184,10 @@ export function fuseHybridRecall(input: FuseHybridRecallInput): HybridRecallResu
       system2Rank: null,
       experienceRank: expRank,
       sensitivity: exp.sensitivity,
-      taint: "clean",
-      trustTag: exp.outcome === "verified" ? "verified_procedure" : "observed_procedure",
-      untrustedCapturedText: false,
-      text: `When: ${exp.condition}\nDo: ${exp.recommendation}` + (exp.verification.length > 0 ? `\nVerify: ${exp.verification}` : ""),
+      taint: experimental ? "quoted" : "clean",
+      trustTag: experimental ? "untrusted_captured_text" : exp.outcome === "verified" ? "verified_procedure" : "observed_procedure",
+      untrustedCapturedText: experimental,
+      text: experimental ? `Experiment evidence\n${exp.condition}\n${exp.recommendation}\n${exp.verification}` : `When: ${exp.condition}\nDo: ${exp.recommendation}` + (exp.verification.length > 0 ? `\nVerify: ${exp.verification}` : ""),
       title: `${exp.domain}/${exp.scope_key}`,
       citations: Object.freeze(exp.citations.length > 0 ? [...exp.citations] : [`experience:${exp.id}`]),
       experience: exp,
@@ -346,7 +240,8 @@ export function fuseHybridRecall(input: FuseHybridRecallInput): HybridRecallResu
     items: Object.freeze(sliced),
     system2Count: sliced.filter((i) => i.source === "system2").length,
     experienceCount: sliced.filter((i) => i.source === "experience").length,
-    synthesis: input.memtSynthesis ?? null,
+    synthesis: expItems.some(item => item.experience?.domain === HARNESS_EXPERIMENT_DOMAIN)
+      ? null : input.memtSynthesis ?? null,
     degraded: Object.freeze([...(input.degraded ?? [])]),
   };
 }
@@ -367,6 +262,9 @@ export interface MemtEngineStatus {
 }
 
 export interface MemtHybridRecallInput {
+  readonly allowEvidence?: EvidenceCheck | undefined;
+  /** Obtain a new authorization view after asynchronous work. */
+  readonly refreshEvidence?: () => EvidenceCheck;
   readonly query: string;
   readonly sensitivityCeiling: MemtSensitivity;
   readonly domain?: string;
@@ -395,6 +293,10 @@ export interface ConsolidateReport {
 }
 
 export interface InternalizePartitionInput {
+  /** An explicit export filter also applies to every inherited member. */
+  readonly requireDomainMatch?: boolean;
+  /** Refresh source and caller admission before each handoff and publication. */
+  readonly refreshEvidence?: () => EvidenceCheck;
   readonly partitionKey: string;
   readonly domain: string;
   readonly sensitivityCeiling: MemtSensitivity;
@@ -430,11 +332,21 @@ export interface MemtEngineOptions {
   readonly vaultPath: string;
   readonly config?: Partial<MemtConfig>;
   readonly dbPath?: string;
+  readonly readOnly?: boolean;
   readonly client?: MemTClient;
   readonly fetch?: typeof fetch;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly now?: () => number;
   readonly engramParams?: Partial<EngramParams>;
+}
+
+function matchesTransfer(
+  reply: MemTSnapshotExportResult, session: MemTSession, epoch: string, name: string, path: string,
+): boolean {
+  return !!reply && (reply.session === undefined || reply.session === session.sessionId)
+    && (reply.epoch === undefined || reply.epoch === epoch)
+    && (reply.snapshotName === undefined || reply.snapshotName === name)
+    && (reply.snapshotPath === undefined || reply.snapshotPath === path);
 }
 
 export class MemtEngine {
@@ -446,6 +358,33 @@ export class MemtEngine {
   readonly client: MemTClient | null;
 
   private readonly db: Database;
+  private readonly binding: string;
+  private readonly configuredRegistry: boolean;
+  private readonly configuredSnapshots: boolean;
+
+  // This check is also valid inside the publication transaction. An
+  // explicit caller override takes precedence over the vault configuration.
+  assertRegistryCurrent(): void {
+    if (this.closed) throw new Error("memory registry changed");
+    if (this.configuredRegistry || this.configuredSnapshots) {
+      const current = loadMemtConfig(this.vaultPath);
+      if (this.configuredRegistry && current.registryPath !== this.config.registryPath) {
+        throw new Error("memory registry changed");
+      }
+      if (this.configuredSnapshots && current.snapshotDir !== this.config.snapshotDir) {
+        throw new Error("memory snapshot location changed");
+      }
+    }
+    assertRegistryBinding(this.db, this.config.registryPath, this.binding);
+  }
+
+  /** A caller publishing recall after an await must compare on this same
+   * connection and revalidate the file binding. No database lock is kept. */
+  registryRevision(): string {
+    this.assertRegistryCurrent();
+    if (this.db.inTransaction) throw new Error("recall needs a committed memory snapshot");
+    return registryStamp(this.db);
+  }
   private readonly clock: () => number;
   private gpuOnline = false;
   private lastProbeMs = 0;
@@ -454,19 +393,31 @@ export class MemtEngine {
   private cachedIdentity: MemTIdentity | null = null;
   private cachedCapabilities: MemTCapabilities | null = null;
   private activeSessions = new Map<string, MemTSession>();
-  private loadedSnapshotByPartition = new Map<string, string>();
   private closed = false;
 
   get isGpuOnline(): boolean { return !this.closed && this.gpuOnline; }
 
   constructor(options: MemtEngineOptions) {
     this.vaultPath = options.vaultPath;
-    this.config = Object.freeze({ ...loadMemtConfig(options.vaultPath, options.env), ...(options.config ?? {}) });
+    this.config = Object.freeze({
+      ...loadMemtConfig(options.vaultPath, options.env), ...(options.config ?? {}),
+      ...(options.dbPath === undefined ? {} : {registryPath: options.dbPath}),
+    });
     this.clock = options.now ?? (() => Date.now());
-    this.db = openMemtRegistryDb(options.dbPath ?? this.config.registryPath);
-    this.experiences = new ExperienceBank(omitUndefined({ db: this.db, engramParams: options.engramParams }));
-    this.snapshots = new SnapshotCustodyRegistry({ db: this.db });
-    this.collaboration = new CollaborationSliceStore({ db: this.db });
+    this.configuredRegistry = options.dbPath === undefined && options.config?.registryPath === undefined;
+    this.configuredSnapshots = options.config?.snapshotDir === undefined;
+    const current = openBoundRegistry(this.config.registryPath, options.readOnly === true);
+    this.db = current.db;
+    this.binding = current.identity;
+    try {
+      this.assertRegistryCurrent();
+      this.experiences = new ExperienceBank(omitUndefined({ db: this.db, snapshotDir: this.config.snapshotDir, engramParams: options.engramParams }));
+      this.snapshots = new SnapshotCustodyRegistry({ db: this.db });
+      this.collaboration = new CollaborationSliceStore({ db: this.db });
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
 
     this.client =
       options.client ??
@@ -551,9 +502,71 @@ export class MemtEngine {
     };
   }
 
+  // A result crosses one more await before the host can publish it. Keep
+  // its evidence off the wire and only for the lifetime of that result.
+  private readonly publication = new WeakMap<HybridRecallResult, (allow: EvidenceCheck) => void>();
+
+  assertRecallCurrent(result: HybridRecallResult, allow: EvidenceCheck): void {
+    const check = this.publication.get(result);
+    if (!check) throw new Error("Missing recall evidence");
+    check(allow);
+    this.assertRegistryCurrent();
+  }
+
   async recall(input: MemtHybridRecallInput): Promise<HybridRecallResult> {
+    this.assertRegistryCurrent();
+    if (input.domain !== undefined && isExperimentDomain(input.domain) && input.domain !== HARNESS_EXPERIMENT_DOMAIN) {
+      throw new TypeError("invalid experiment domain");
+    }
     const degraded: string[] = [];
+    let native: Omit<MemtLatentSynthesis, "citations"> | null = null;
+    let generation: ReturnType<SnapshotCustodyRegistry["bindForRecall"]> | undefined;
+    // A project selector grants recall only. Never send its query or
+    // experiments to a model for synthesis or present them as instructions.
+    const wantSynthesis = input.domain?.trim() !== HARNESS_EXPERIMENT_DOMAIN && (input.includeSynthesis ?? true);
+
+    if (wantSynthesis && this.client !== null && this.config.enabled) {
+      const partitionKey = input.partitionKey ?? input.domain ?? this.config.defaultPartition;
+      const fresh = input.refreshEvidence ?? (input.allowEvidence && (() => input.allowEvidence!));
+      try {
+        // A snapshot cannot select individual scopes. Domain admission
+        // is checked against the same members that attest the file.
+        if (input.scopeKey?.trim()) {
+          throw new MemTCustodyError("evidence_withheld", partitionKey, "Snapshot cannot establish the requested scope");
+        }
+        // Without a registered snapshot the GPU has no admissible memory
+        // to synthesize. Check custody before even probing the backend.
+        const binding = fresh || input.domain !== undefined || this.snapshots.getSnapshot(partitionKey)
+          ? this.snapshots.bindForRecall(partitionKey, this.config.snapshotDir, input.sensitivityCeiling,
+              fresh ?? (() => () => true), input.domain?.trim())
+          : undefined;
+        if ((await this.probe()).mode === "native-gpu") {
+          this.assertRegistryCurrent();
+          binding?.check();
+          const answer = await this.runNativeSynthesis(input, partitionKey, binding);
+          binding?.check();
+          native = answer;
+          if (answer !== null) generation = binding;
+        } else {
+          degraded.push("memt-gpu-offline");
+        }
+      } catch (error) {
+        if (error instanceof MemTCustodyError) {
+          degraded.push(`memt-custody-${error.code}`);
+        } else {
+          // A rejected principal refresh must reach the serving layer.
+          if (fresh && !(error instanceof MemTClientError)) throw error;
+          this.gpuOnline = false;
+          this.lastProbeMs = this.clock();
+          this.lastProbeError = error instanceof Error ? error.message : String(error);
+          degraded.push("memt-gpu-offline");
+        }
+      }
+    }
+
+    // Do not retain local hits, traces or fallback text across a GPU await.
     const filters = omitUndefined({
+      allowEvidence: input.refreshEvidence?.() ?? input.allowEvidence,
       sensitivityCeiling: input.sensitivityCeiling,
       domain: input.domain,
       scopeKey: input.scopeKey,
@@ -565,31 +578,12 @@ export class MemtEngine {
     );
     const recalledHits = input.spreading === false ? expHits : this.experiences.spreadActivation({ ...filters, hits: expHits });
 
-    let synthesis: MemtLatentSynthesis | null = null;
-    const wantSynthesis = input.includeSynthesis ?? true;
+    // Local hits are selected after the native query. They cannot
+    // support its answer. Only the bound generation supplied model input.
+    const synthesis = native ? { ...native, citations: Object.freeze([...(generation?.record.source_ids ?? [])]) }
+      : wantSynthesis ? this.distillLocalSynthesis(input.query, expHits) : null;
 
-    if (wantSynthesis && this.client !== null && this.config.enabled) {
-      if ((await this.probe()).mode === "native-gpu") {
-        const partitionKey = input.partitionKey ?? input.domain ?? this.config.defaultPartition;
-        try {
-          synthesis = await this.runNativeSynthesis(input.query, partitionKey, input.sensitivityCeiling, input.maxSynthesisTokens ?? 256, expHits);
-        } catch (error) {
-          if (error instanceof MemTCustodyError) {
-            degraded.push(`memt-custody-${error.code}`);
-          } else {
-            this.gpuOnline = false;
-            this.lastProbeMs = this.clock();
-            this.lastProbeError = error instanceof Error ? error.message : String(error);
-            degraded.push("memt-gpu-offline");
-          }
-        }
-      } else {
-        degraded.push("memt-gpu-offline");
-      }
-    }
-    if (wantSynthesis && synthesis === null) synthesis = this.distillLocalSynthesis(input.query, expHits);
-
-    return fuseHybridRecall(
+    const result = fuseHybridRecall(
       omitUndefined({
         system2Hits: input.system2Hits ?? [],
         experienceHits: recalledHits,
@@ -601,147 +595,288 @@ export class MemtEngine {
         rrfK: this.config.rrfK,
       }),
     );
+    if (input.refreshEvidence) {
+      // Include the inputs of local distillation and link expansion, even
+      // when the final display limit omits them from the visible items.
+      const support = new Set([...expHits, ...recalledHits].map(hit => hit.experience.citations));
+      this.publication.set(result, allow => {
+        generation?.check(allow);
+        for (const citations of support) {
+          if (!allow({ citations })) throw new MemTCustodyError("evidence_withheld", "", "Recall evidence changed");
+        }
+      });
+    }
+    this.assertRegistryCurrent();
+    return result;
   }
 
   private async runNativeSynthesis(
-    query: string,
+    input: MemtHybridRecallInput,
     partitionKey: string,
-    sensitivityCeiling: MemtSensitivity,
-    maxTokens: number,
-    expHits: readonly ExperienceSearchHit[],
-  ): Promise<MemtLatentSynthesis | null> {
+    binding?: ReturnType<SnapshotCustodyRegistry["bindForRecall"]>,
+  ): Promise<Omit<MemtLatentSynthesis, "citations"> | null> {
     if (this.client === null) return null;
-    const record = this.snapshots.getSnapshot(partitionKey);
-    let loadedSnapshotName: string | undefined;
-    if (record !== null) {
-      const snapshotPath = join(this.config.snapshotDir, record.snapshot_name);
-      loadedSnapshotName = this.snapshots.assertLoadable(
+    // An admitted read needs a fresh session. Retained sessions can contain
+    // writes or imports from an earlier grant, even under the same name.
+    const expiry = this.clock() + this.config.defaultLeaseTtlSeconds * 1000;
+    const session = binding ? await this.createSession() : await this.getOrCreateSession(partitionKey);
+    const { sessionId, epoch } = session;
+    const recheck = () => {
+      this.assertRegistryCurrent();
+      if (!binding) return;
+      binding.check();
+      if (session.identity?.config_sha256 !== binding.record.identity_sha256) {
+        throw new MemTCustodyError("identity_mismatch", partitionKey, "Snapshot server identity changed");
+      }
+      if (!session.lease || session.isClosed || session.hasUncertainTransaction || session.sessionId !== sessionId ||
+          session.epoch !== epoch || epoch !== session.capabilities.epoch || this.clock() >= expiry) {
+        throw new MemTCustodyError("stale", partitionKey, "Snapshot session expired");
+      }
+    };
+
+    try {
+      if (binding) {
+        recheck();
+        const name = binding.record.snapshot_name;
+        const loaded = await session.loadSnapshot({ name, path: binding.path, assertCurrent: recheck });
+        if (!matchesTransfer(loaded, session, epoch, name, binding.path)) {
+          throw new MemTCustodyError("identity_mismatch", partitionKey, "Unexpected snapshot import reply");
+        }
+      }
+      recheck();
+      const res = await session.query(`Synthesize concise factual and procedural recall for: ${input.query}`, {
+        maxNewTokens: input.maxSynthesisTokens ?? 256,
+      });
+      recheck();
+      const answered = res.rid === undefined ? undefined : parseMemTRid(res.rid);
+      if ((res.epoch !== undefined && res.epoch !== epoch) || answered === null ||
+          (answered && (answered.mode !== "query" || answered.session !== sessionId))) {
+        throw new MemTCustodyError("identity_mismatch", partitionKey, "Unexpected snapshot query reply");
+      }
+      return omitUndefined({
+        source: "memt-native-gpu" as const,
+        text: res.text,
         partitionKey,
-        omitUndefined({
-          requiredSensitivityCeiling: sensitivityCeiling,
-          expectedIdentitySha256: this.cachedIdentity?.config_sha256,
-          filePath: existsSync(snapshotPath) ? snapshotPath : undefined,
-        }),
-      ).snapshot_name;
+        snapshotName: binding?.record.snapshot_name,
+        trustTag: "latent_synthesis_unverified" as const,
+      });
+    } finally {
+      if (binding) await session.close();
     }
+  }
 
-    const session = await this.getOrCreateSession(partitionKey);
-    if (loadedSnapshotName !== undefined && this.loadedSnapshotByPartition.get(partitionKey) !== loadedSnapshotName) {
-      await session.loadSnapshot({ name: loadedSnapshotName, path: join(this.config.snapshotDir, loadedSnapshotName) });
-      this.loadedSnapshotByPartition.set(partitionKey, loadedSnapshotName);
-    }
-
-    const res = await session.query(`Synthesize concise factual and procedural recall for: ${query}`, { maxNewTokens: maxTokens });
-    return omitUndefined({
-      source: "memt-native-gpu" as const,
-      text: res.text,
-      partitionKey,
-      snapshotName: loadedSnapshotName,
-      citations: this.collectHitCitations(expHits),
-      trustTag: "latent_synthesis_unverified" as const,
+  private createSession(): Promise<MemTSession> {
+    if (this.client === null) throw new Error("MemT GPU client is not configured");
+    return this.client.createSession({
+      memoryRead: true,
+      retainKv: false,
+      leaseTtlSeconds: this.config.defaultLeaseTtlSeconds,
     });
   }
 
   private async getOrCreateSession(partitionKey: string): Promise<MemTSession> {
     const existing = this.activeSessions.get(partitionKey);
     if (existing !== undefined && !existing.isClosed) return existing;
-    if (this.client === null) throw new Error("MemT GPU client is not configured");
-    const created = await this.client.createSession({
-      memoryRead: true,
-      retainKv: false,
-      leaseTtlSeconds: this.config.defaultLeaseTtlSeconds,
-    });
+    const created = await this.createSession();
     this.activeSessions.set(partitionKey, created);
-    this.loadedSnapshotByPartition.delete(partitionKey);
     return created;
   }
 
   async internalizePartition(input: InternalizePartitionInput): Promise<InternalizePartitionResult> {
-    const status = await this.probe({ force: true });
-    if (status.mode !== "native-gpu" || this.client === null) {
-      return {
-        mode: "local-hybrid",
-        internalized: false,
-        partitionKey: input.partitionKey,
-        experienceIds: [],
-        tokensCommitted: 0,
-        reason: status.last_probe_error ?? "MemT GPU backend is offline",
-      };
-    }
+    const { partitionKey, sensitivityCeiling, eventWatermark, refreshEvidence } = input;
+    const skip = (reason: string, mode: InternalizePartitionResult["mode"] = "native-gpu"): InternalizePartitionResult =>
+      ({ mode, internalized: false, partitionKey, experienceIds: [], tokensCommitted: 0, reason });
+    if (this.closed || !this.config.enabled || this.client === null) return skip("MemT GPU backend is offline", "local-hybrid");
 
-    const pending = this.experiences.getUninternalizedExperiences(
-      omitUndefined({ domain: input.domain, sensitivityCeiling: input.sensitivityCeiling, minConfidence: input.minConfidence }),
-    );
-    const docs: string[] = [];
-    const sourceIdSet = new Set<string>(input.sourceIds ?? []);
-    for (const exp of pending) {
-      docs.push(
-        `[Procedure ${exp.id} | ${exp.domain}/${exp.scope_key} | ${exp.outcome}]\n` +
-          `Condition: ${exp.condition}\nRecommendation: ${exp.recommendation}\n` +
-          (exp.verification.length > 0 ? `Verification: ${exp.verification}\n` : "") +
-          `Citations: ${exp.citations.join(", ")}`,
-      );
-      for (const citation of exp.citations) sourceIdSet.add(citation);
-    }
-    for (const summary of input.summaryTexts ?? []) {
-      const trimmed = summary.trim();
-      if (trimmed.length > 0) docs.push(trimmed);
-    }
-    if (docs.length === 0) {
-      return {
-        mode: "native-gpu",
-        internalized: false,
-        partitionKey: input.partitionKey,
-        experienceIds: [],
-        tokensCommitted: 0,
-        reason: "no uninternalized experiences or summaries to commit",
-      };
-    }
-
-    mkdirSync(this.config.snapshotDir, { recursive: true, mode: 0o700 });
-    const snapshotName =
-      input.snapshotName ?? `${input.partitionKey.replace(/[^A-Za-z0-9._-]/g, "_")}-${Date.now().toString(36)}.safetensors`;
-    const snapshotPath = join(this.config.snapshotDir, snapshotName);
-
-    const session = await this.getOrCreateSession(input.partitionKey);
-    const commitRes = await session.ingestDocument(docs.join("\n\n---\n\n"));
-    const exportRes = await session.saveSnapshot({ name: snapshotName, path: snapshotPath });
-
-    const exportedPath = exportRes.snapshotPath ?? snapshotPath;
-    if (existsSync(exportedPath)) {
-      const validation = validateMemTSnapshotFile(exportedPath);
-      if (!validation.ok) {
-        throw new MemTCustodyError(
-          "invalid_snapshot_file",
-          input.partitionKey,
-          `Exported snapshot '${exportedPath}' failed memt-memory-v1 validation: ${validation.errors.join("; ")}`,
-        );
-      }
-    }
-
-    const snapshotRecord = this.snapshots.registerSnapshot({
-      partition_key: input.partitionKey,
-      sensitivity_ceiling: input.sensitivityCeiling,
-      source_ids: [...sourceIdSet],
-      snapshot_name: exportRes.snapshotName ?? snapshotName,
-      identity_sha256: this.cachedIdentity?.config_sha256 ?? sha256Hex(commitRes.epoch),
-      event_watermark: input.eventWatermark ?? new Date().toISOString(),
-      taint_state: "clean",
-    });
-
-    const expIds = pending.map((e) => e.id);
-    if (expIds.length > 0) this.experiences.markInternalized(expIds, snapshotRecord.snapshot_name);
-    this.loadedSnapshotByPartition.set(input.partitionKey, snapshotRecord.snapshot_name);
-
-    return {
-      mode: "native-gpu",
-      internalized: true,
-      partitionKey: input.partitionKey,
-      experienceIds: Object.freeze(expIds),
-      snapshotRecord,
-      snapshotPath: exportedPath,
-      tokensCommitted: commitRes.tokensCommitted,
+    // A union of sources cannot certify document-level selectors.
+    const fresh = () => {
+      this.assertRegistryCurrent();
+      return refreshEvidence?.() ?? (() => true);
     };
+    const summaries = (input.summaryTexts ?? []).map(text => text.trim()).filter(Boolean);
+    const support = [...new Set((input.sourceIds ?? []).map(id => id.trim()))];
+    const admitted = (allow: EvidenceCheck) => allow({ citations: [] }) && allow({ citations: support });
+    const initial = fresh();
+    if (support.includes("") || !admitted(initial)) return skip("Snapshot evidence unavailable");
+    const domain = input.domain.trim();
+    if (!domain || isExperimentDomain(domain)) return skip("Snapshot needs a training domain");
+    if (input.requireDomainMatch && summaries.length) return skip("Snapshot cannot establish the requested domain");
+    const previous = this.snapshots.getSnapshot(partitionKey);
+    const rebuilding = previous?.taint_state === "stale";
+    // A correction returns the entire canonical generation to the queue.
+    // Rebuild it as a unit or leave it pending. No cross-partition imports,
+    // implicit summary replacement, hidden members or truncated batches.
+    const complete = (allow: EvidenceCheck, count: number) => {
+      if (partitionKey !== domain && this.snapshots.getSnapshot(domain)?.taint_state === "stale") return false;
+      if (!rebuilding) return true;
+      return partitionKey === domain && summaries.length === 0 && support.length === 0 &&
+        withinSensitivityCeiling(previous.sensitivity_ceiling, sensitivityCeiling) &&
+        allow({ citations: previous.source_ids }) &&
+        !this.db.query("SELECT 1 FROM experiences WHERE internalized_in_snapshot=? LIMIT 1").get(previous.snapshot_name) &&
+        this.db.query<{ n: number }, [string]>(`SELECT count(*) AS n FROM experiences
+          WHERE internalized_in_snapshot IS NULL AND domain=? AND outcome IN ('verified','observed')`).get(domain)?.n === count;
+    };
+    // Pin the original JSON in the selection transaction. Valid legacy
+    // encodings can differ from JSON.stringify, and decoding can omit bad IDs.
+    const pending = this.db.transaction(() => {
+      const raw = this.db.query<{ citations_json: string }, [string]>("SELECT citations_json FROM experiences WHERE id=?");
+      const rows = this.experiences.getUninternalizedExperiences(omitUndefined({
+        domain, sensitivityCeiling, minConfidence: input.minConfidence, limit: rebuilding ? 1000 : undefined,
+        allowEvidence: refreshEvidence ? initial : undefined,
+      }));
+      return rows.flatMap(exp => {
+        const citationsJson = raw.get(exp.id)?.citations_json;
+        return citationsJson && admitsEvidence(initial, citationsJson) ? [{ ...exp, citationsJson }] : [];
+      });
+    }).deferred();
+    if (!complete(initial, pending.length)) return skip("Snapshot needs a complete authorized rebuild");
+    if (!pending.length && !summaries.length) return skip("no uninternalized experiences or summaries to commit");
+
+    const snapshotName = input.snapshotName ?? `${partitionKey.replace(/[^A-Za-z0-9._-]/g, "_")}-${crypto.randomUUID()}.safetensors`;
+    const changed = () => new MemTCustodyError("stale", partitionKey, "Snapshot inputs changed");
+    try {
+      // Only a clean, currently readable file can supply inherited state.
+      // An explicitly invalidated partition is rebuilt from scratch.
+      const prior = previous?.taint_state === "clean"
+        ? this.snapshots.bindForRecall(
+          partitionKey, this.config.snapshotDir, sensitivityCeiling, fresh, input.requireDomainMatch ? domain : undefined,
+        )
+        : null;
+      const sources = new Set(support);
+      for (const exp of pending) for (const id of exp.citations) sources.add(id);
+      if (prior) for (const id of prior.record.source_ids) sources.add(id);
+      const sourceIds = [...sources];
+      // Check just the selected rows, independent of later changes to ranking.
+      const unchanged = this.db.query(`SELECT 1 FROM experiences
+        WHERE id=? AND internalized_in_snapshot IS NULL AND domain=? AND scope_key=? AND sensitivity=?
+          AND condition=? AND recommendation=? AND verification=? AND outcome=? AND citations_json=?
+          AND confidence=? AND use_count=? AND created_at=? AND updated_at=?
+          AND (embedding IS NOT NULL AND length(embedding)>0)=?`);
+      const checkInputs = () => {
+        if (this.closed) throw changed();
+        const allow = fresh();
+        if (!admitted(allow) || !allow({ citations: sourceIds }) || !complete(allow, pending.length)) throw changed();
+        if (prior) prior.check(allow);
+        else if (JSON.stringify(this.snapshots.getSnapshot(partitionKey)) !== JSON.stringify(previous)) throw changed();
+        for (const exp of pending) {
+          if (!allow({ citations: exp.citations }) ||
+              !unchanged.get(exp.id, exp.domain, exp.scope_key, exp.sensitivity,
+                exp.condition, exp.recommendation, exp.verification, exp.outcome, exp.citationsJson,
+                exp.confidence, exp.use_count, exp.created_at, exp.updated_at, Number(exp.has_embedding))) throw changed();
+        }
+      };
+
+      mkdirSync(this.config.snapshotDir, { recursive: true, mode: 0o700 });
+      const output = this.snapshots.stageExport(partitionKey, this.config.snapshotDir, snapshotName);
+      let published = false;
+      try {
+        const status = await this.probe({ force: true });
+        if (status.mode !== "native-gpu") return skip(status.last_probe_error ?? "MemT GPU backend is offline", "local-hybrid");
+        const identity = status.identity?.config_sha256;
+        const epoch = status.capabilities?.epoch;
+        if (!identity || !epoch || (prior && prior.record.identity_sha256 !== identity)) {
+          throw new MemTCustodyError("identity_mismatch", partitionKey, "Snapshot server identity changed");
+        }
+        checkInputs();
+
+        // Never expose a speculative write to retained readers or later
+        // writers. Close the lease before the final synchronous publication.
+        const expiry = this.clock() + this.config.defaultLeaseTtlSeconds * 1000;
+        const session = await this.createSession();
+        const serverChanged = () =>
+          this.cachedIdentity?.config_sha256 !== identity || this.cachedCapabilities?.epoch !== epoch ||
+          session.identity?.config_sha256 !== identity || session.epoch !== epoch || session.capabilities.epoch !== epoch ||
+          this.clock() >= expiry;
+        const checkSession = () => {
+          if (serverChanged() || session.hasUncertainTransaction || session.isClosed || !session.lease) throw changed();
+        };
+        const assertCurrent = () => {
+          checkInputs();
+          checkSession();
+        };
+        let file: ReturnType<typeof output.validate>;
+        let tokensCommitted: number;
+        try {
+          if (prior) {
+            checkInputs();
+            checkSession();
+            const loaded = await session.loadSnapshot({ name: prior.record.snapshot_name, path: prior.path, assertCurrent });
+            if (!matchesTransfer(loaded, session, epoch, prior.record.snapshot_name, prior.path)) throw changed();
+          }
+          checkInputs();
+          checkSession();
+          const docs = pending.map(exp =>
+            `[Procedure ${exp.id} | ${exp.domain}/${exp.scope_key} | ${exp.outcome}]\n` +
+            `Condition: ${exp.condition}\nRecommendation: ${exp.recommendation}\n` +
+            (exp.verification.length > 0 ? `Verification: ${exp.verification}\n` : "") +
+            `Citations: ${exp.citations.join(", ")}`);
+          const commit = await session.ingestDocument([...docs, ...summaries].join("\n\n---\n\n"), { assertCurrent });
+          tokensCommitted = commit.tokensCommitted;
+          if (commit.session !== session.sessionId || commit.epoch !== epoch ||
+              !Number.isSafeInteger(tokensCommitted) || tokensCommitted <= 0) throw changed();
+          checkInputs();
+          checkSession();
+          const saved = await session.saveSnapshot({ name: snapshotName, path: output.stagedPath, assertCurrent });
+          checkSession();
+          if (!matchesTransfer(saved, session, epoch, snapshotName, output.stagedPath)) throw changed();
+          file = output.validate(identity);
+        } finally { await session.close(); }
+
+        const experienceIds = pending.map(exp => exp.id);
+        const snapshotRecord = this.db.transaction(() => {
+          checkInputs();
+          file.check();
+          if (serverChanged() || this.snapshots.getSnapshotByName(snapshotName)) throw changed();
+          const inherited = prior?.record.snapshot_name ?? null;
+          const members = this.snapshots.memberDigest(inherited, experienceIds);
+          const record = this.snapshots.registerSnapshot({
+            partition_key: partitionKey, sensitivity_ceiling: sensitivityCeiling, source_ids: sourceIds,
+            snapshot_name: snapshotName, identity_sha256: identity,
+            event_watermark: eventWatermark ?? new Date().toISOString(), taint_state: "clean",
+          });
+          if (this.experiences.markInternalized(experienceIds, snapshotName, record.updated_at) !== experienceIds.length ||
+              JSON.stringify(this.snapshots.getSnapshot(partitionKey)) !== JSON.stringify(record)) {
+            throw changed();
+          }
+          // Move only the membership pointer. Inherited text, timestamps
+          // and the previous artifact remain unchanged.
+          if (inherited !== null) {
+            this.db.query("UPDATE experiences SET internalized_in_snapshot=? WHERE internalized_in_snapshot=?")
+              .run(snapshotName, inherited);
+          }
+          if (members !== this.snapshots.memberDigest(snapshotName)) throw changed();
+          file.check();
+          const membersOnly = summaries.length === 0 && (prior === null || prior.membersOnly);
+          this.assertRegistryCurrent();
+          output.publish(record, file.digest, members, membersOnly);
+          this.assertRegistryCurrent();
+          return record;
+        }).immediate();
+        published = true;
+        return { mode: "native-gpu", internalized: true, partitionKey, experienceIds: Object.freeze(experienceIds),
+          snapshotRecord, snapshotPath: output.path, tokensCommitted };
+      } finally { output.finish(published); }
+    } catch (error) {
+      if (error instanceof MemTCustodyError && (error.code === "stale" || error.code === "evidence_withheld")) {
+        return skip(error.message);
+      }
+      throw error;
+    }
+  }
+
+  /** Recheck a completed write when its caller is about to report a file.
+   * Another partition can replace or invalidate it while the caller waits. */
+  assertSnapshotCurrent(
+    result: InternalizePartitionResult, ceiling: MemtSensitivity, fresh: () => EvidenceCheck, domain?: string,
+  ): (() => void) | undefined {
+    if (!result.internalized) return;
+    this.assertRegistryCurrent();
+    const bound = this.snapshots.bindForRecall(result.partitionKey, this.config.snapshotDir, ceiling, fresh, domain);
+    if (bound.path !== result.snapshotPath || JSON.stringify(bound.record) !== JSON.stringify(result.snapshotRecord)) {
+      throw new MemTCustodyError("stale", result.partitionKey, "Snapshot generation changed");
+    }
+    this.assertRegistryCurrent();
+    return bound.checkFiles;
   }
 
   compileCollaborationSlice(input: CompileCollaborationSliceInput): CollaborationSlice {
@@ -770,7 +905,6 @@ export class MemtEngine {
     options?: { readonly sensitivityCeiling?: MemtSensitivity },
   ): MemtPurgeResult {
     const snapshots = this.snapshots.invalidateForPurgedSources(sourceIds);
-    for (const partitionKey of snapshots.invalidatedPartitions) this.loadedSnapshotByPartition.delete(partitionKey);
     return {
       snapshots,
       experiences: this.experiences.purgeBySourceRefs(sourceIds, options),
@@ -778,12 +912,21 @@ export class MemtEngine {
     };
   }
 
+  /** A bound, single-call reader closes its model lease inside recall.
+   * Finish without suspending between final evidence checks and return. */
+  closeReader(): void {
+    if (this.closed) return;
+    if (this.activeSessions.size) throw new Error("Cannot close a reader with active model sessions");
+    this.closed = true;
+    this.db.close();
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
+    if (!this.activeSessions.size) return this.closeReader();
     this.closed = true;
     const sessions = [...this.activeSessions.values()];
     this.activeSessions.clear();
-    this.loadedSnapshotByPartition.clear();
     await Promise.allSettled(sessions.map((session) => session.close()));
     this.db.close();
   }

@@ -1,3 +1,12 @@
+import {
+  buildExperienceFilter, EXPERIENCE_META_COLS, experimentHistory, HARNESS_EXPERIMENT_DOMAIN,
+  includeExperiments, makeExperienceRecord, metaRowToExperience, ordinaryDomainSql, type ExperienceMetaRow,
+} from "./experience-reader";
+export { HARNESS_EXPERIMENT_DOMAIN } from "./experience-reader";
+import { SnapshotCustodyRegistry } from "./snapshot";
+import { admitsEvidence, type EvidenceCheck } from "./evidence";
+import { erasureDependents, supportedLessonIds } from "./lesson-support";
+import { checkNewCondition, registryStamp, managedExperiment, requireCompletion, validExperimentQuery, type ExperimentQuery, type ExperimentWindow } from "./history";
 import type { Database, SQLQueryBindings, Statement } from "bun:sqlite";
 import {
   MEMT_SENSITIVITY_ORDER,
@@ -11,6 +20,7 @@ import {
   generatePrefixedId,
   hasEngramSchema,
   isMemtSensitivity,
+  isPlainObject,
   isRowWithinCeiling,
   isStringIn,
   maxSensitivity,
@@ -64,6 +74,7 @@ export interface ExperienceRecord {
 }
 
 export interface RecordExperienceInput {
+  readonly allowEvidence?: EvidenceCheck | undefined;
   readonly id?: string;
   readonly domain: string;
   readonly scope_key: string;
@@ -86,6 +97,7 @@ export interface RecordExperienceResult {
 }
 
 export interface SearchExperiencesInput {
+  readonly allowEvidence?: EvidenceCheck | undefined;
   readonly query: string;
   readonly sensitivityCeiling: MemtSensitivity;
   readonly domain?: string;
@@ -112,6 +124,7 @@ export interface ExperienceSearchHit {
 }
 
 export interface SpreadActivationInput {
+  readonly allowEvidence?: EvidenceCheck | undefined;
   readonly hits: readonly ExperienceSearchHit[];
   readonly sensitivityCeiling: MemtSensitivity;
   readonly domain?: string;
@@ -143,6 +156,7 @@ export interface EngramQuestion {
 }
 
 export interface OpenQuestionsInput {
+  readonly allowEvidence?: EvidenceCheck | undefined;
   readonly sensitivityCeiling: MemtSensitivity;
   readonly scopeKey?: string;
   readonly domain?: string;
@@ -150,11 +164,13 @@ export interface OpenQuestionsInput {
 }
 
 export interface SurfaceQuestionInput {
+  readonly allowEvidence?: EvidenceCheck | undefined;
   readonly questionId: string;
   readonly sensitivityCeiling: MemtSensitivity;
 }
 
 export interface AnswerQuestionInput {
+  readonly allowEvidence?: EvidenceCheck | undefined;
   readonly questionId: string;
   readonly answer?: string;
   readonly verdict?: EngramAnswerVerdict;
@@ -194,6 +210,7 @@ export interface EngramBriefingCandidate {
 }
 
 export interface EngramBriefingInput {
+  readonly allowEvidence?: EvidenceCheck | undefined;
   readonly sensitivityCeiling: MemtSensitivity;
   readonly scopeKey?: string;
   readonly domain?: string;
@@ -202,7 +219,17 @@ export interface EngramBriefingInput {
   readonly allow?: (candidate: EngramBriefingCandidate) => boolean;
 }
 
+/** Direct tool operations carry the same explicit scope as search. Raw
+ * owner inspection remains separate so a retired result can be audited. */
+export interface EngramVisibility {
+  readonly allowEvidence?: EvidenceCheck | undefined;
+  readonly sensitivityCeiling: MemtSensitivity;
+  readonly domain?: string | null;
+  readonly scopeKey?: string | null;
+}
+
 export interface MarkOutcomeOptions {
+  readonly visibility?: EngramVisibility;
   readonly confidence?: number;
   readonly verification?: string;
   readonly addCitations?: readonly string[];
@@ -224,6 +251,9 @@ export interface EngramLink {
 }
 
 export interface RecordUseInput {
+  readonly allowEvidence?: EvidenceCheck | undefined;
+  readonly domain?: string | null;
+  readonly scopeKey?: string | null;
   readonly ids: readonly string[];
   readonly sessionKey: string;
   readonly now?: Date;
@@ -238,6 +268,7 @@ export interface RecordUseResult {
 }
 
 export interface AddLinkInput {
+  readonly visibility?: EngramVisibility;
   readonly sourceId: string;
   readonly targetId: string;
   readonly relation: EngramLinkRelation;
@@ -252,6 +283,7 @@ export interface AddLinkResult {
 }
 
 export interface UninternalizedExperiencesFilter {
+  readonly allowEvidence?: EvidenceCheck | undefined;
   readonly domain?: string;
   readonly sensitivityCeiling?: MemtSensitivity;
   readonly minConfidence?: number;
@@ -270,24 +302,6 @@ export interface ExperienceCountStats {
   readonly verified: number;
   readonly observed: number;
   readonly failed: number;
-}
-
-interface ExperienceMetaRow {
-  id: string;
-  domain: string;
-  scope_key: string;
-  sensitivity: string;
-  condition: string;
-  recommendation: string;
-  verification: string;
-  outcome: string;
-  citations_json: string;
-  confidence: number;
-  use_count: number;
-  internalized_in_snapshot: string | null;
-  has_embedding: number;
-  created_at: string;
-  updated_at: string;
 }
 
 interface ExperienceRow extends Omit<ExperienceMetaRow, "has_embedding"> {
@@ -368,22 +382,28 @@ interface DedupEntry {
   dim: number;
 }
 
-const EXPERIENCE_META_COLS = `e.id, e.domain, e.scope_key, e.sensitivity, e.condition, e.recommendation,
-  e.verification, e.outcome, e.citations_json, e.confidence, e.use_count, e.internalized_in_snapshot,
-  (e.embedding IS NOT NULL AND length(e.embedding) > 0) AS has_embedding, e.created_at, e.updated_at`;
-
 const sensitivityRankSql = (column: string): string =>
   `CASE ${column} ${Object.entries(MEMT_SENSITIVITY_ORDER).map(([n, r]) => `WHEN '${n}' THEN ${r}`).join(" ")} ELSE ${MEMT_SENSITIVITY_ORDER.private} END`;
 
+export function isExperimentDomain(value: string): boolean {
+  return value.trim().toLowerCase() === HARNESS_EXPERIMENT_DOMAIN;
+}
+
+// An experiment gains support from verified results, never from nearby
+// traces. Its eligible links remain available for explicit scoped inspection.
+// Filter both ends here, before projecting decay or caching ranking facts.
 // Count only links/competitors whose far end is no more sensitive than `e` (strict ceiling noninterference).
+const influenceScopeSql = (other: "o" | "c") =>
+  `${ordinaryDomainSql("e")} AND ${ordinaryDomainSql(other)}
+   AND ${sensitivityRankSql(other + ".sensitivity")} <= ${sensitivityRankSql("e.sensitivity")}`;
 const countedLinksSql = (near: "source_id" | "target_id", far: "source_id" | "target_id"): string =>
   `(SELECT count(*) FROM engram_links l JOIN experiences o ON o.id = l.${far}
      WHERE l.${near} = e.id AND l.relation != 'contradicts'
-       AND ${sensitivityRankSql("o.sensitivity")} <= ${sensitivityRankSql("e.sensitivity")})`;
+       AND ${influenceScopeSql("o")})`;
 
 const OUTCOMPETED_SQL = `(SELECT count(DISTINCT i.cause_id) FROM engram_interference i JOIN experiences c ON c.id = i.cause_id
      WHERE i.experience_id = e.id AND i.at > t.last_used_at
-       AND ${sensitivityRankSql("c.sensitivity")} <= ${sensitivityRankSql("e.sensitivity")})`;
+       AND ${influenceScopeSql("c")})`;
 
 const ENGRAM_FACT_COLS = `e.standing AS standing, e.is_lesson AS is_lesson,
   t.strength AS trace_strength, t.stability AS trace_stability,
@@ -443,55 +463,6 @@ const outcomeToBit = (raw: string): number => (OUTCOME_BIT as Record<string, num
 const outcomeFromBit = (bit: number): ExperienceOutcome => OUTCOME_BY_BIT[bit] ?? "superseded";
 const sensitivityToRank = (raw: string): number => MEMT_SENSITIVITY_ORDER[safeSensitivity(raw)];
 const compareIds = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-
-/** Project trials and curated summaries require a deliberate, exact lookup.
- * A scope is a recall boundary. Sensitivity checks still apply independently.
- */
-export const HARNESS_EXPERIMENT_DOMAIN = "harness-sim";
-
-function includeExperiments(domain: string | null, scopeKey: string | null): boolean {
-  return domain === HARNESS_EXPERIMENT_DOMAIN && Boolean(scopeKey);
-}
-
-function buildExperienceFilter(
-  alias: string,
-  opts: {
-    readonly sensitivityCeiling?: MemtSensitivity;
-    readonly outcomes?: readonly ExperienceOutcome[];
-    readonly excludeSuperseded?: boolean;
-    readonly domain?: string | null;
-    readonly scopeKey?: string | null;
-  },
-): { clauses: string[]; params: SQLQueryBindings[] } {
-  const clauses: string[] = [];
-  const params: SQLQueryBindings[] = [];
-  if (opts.sensitivityCeiling !== undefined) {
-    const allowed = allowedSensitivitiesForCeiling(opts.sensitivityCeiling);
-    clauses.push(`${alias}.sensitivity IN (${sqlPlaceholders(allowed.length)})`);
-    params.push(...allowed);
-  }
-  if (opts.outcomes !== undefined) {
-    clauses.push(`${alias}.outcome IN (${sqlPlaceholders(opts.outcomes.length)})`);
-    params.push(...opts.outcomes);
-  } else if (opts.excludeSuperseded === true) {
-    clauses.push(`${alias}.outcome != 'superseded'`);
-  }
-  const domain = opts.domain?.trim() ?? "";
-  if (domain.length > 0) {
-    clauses.push(`${alias}.domain = ?`);
-    params.push(domain);
-  }
-  const scopeKey = opts.scopeKey?.trim() ?? "";
-  if (!includeExperiments(domain, scopeKey)) {
-    clauses.push(`${alias}.domain <> ?`);
-    params.push(HARNESS_EXPERIMENT_DOMAIN);
-  }
-  if (scopeKey.length > 0) {
-    clauses.push(`${alias}.scope_key = ?`);
-    params.push(scopeKey);
-  }
-  return { clauses, params };
-}
 
 const normalizeTextForDedup = (v: string): string =>
   v.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
@@ -670,27 +641,23 @@ function selectMmrIndices(
   return selected;
 }
 
-const makeExperienceRecord = (fields: ExperienceRecord): ExperienceRecord =>
-  Object.freeze({ ...fields, citations: Object.freeze(fields.citations) });
-
-function metaRowToExperience(row: ExperienceMetaRow): ExperienceRecord {
+/** Only the owner history wire and the internal audit reader need the
+ * source keys. Project a work-level lesson after the live support gate,
+ * before lexical matching, graph expansion or rendering any search hit. */
+export function recallView(exp: ExperienceRecord): ExperienceRecord {
+  if (exp.scope_key !== "sim-harnesses" || !managedExperiment(exp.domain,exp.scope_key,exp.condition)) return exp;
+  const parsed: unknown = JSON.parse(exp.verification);
+  if (!isPlainObject(parsed) || parsed.kind!=="shared" || !isPlainObject(parsed.lesson)) throw new Error("invalid shared lesson");
+  const {problem,context,guidance,check} = parsed.lesson;
   return makeExperienceRecord({
-    id: row.id,
-    domain: row.domain,
-    scope_key: row.scope_key,
-    sensitivity: safeSensitivity(row.sensitivity),
-    condition: row.condition,
-    recommendation: row.recommendation,
-    verification: row.verification,
-    outcome: row.outcome as ExperienceOutcome,
-    citations: parseStringArrayJson(row.citations_json),
-    confidence: row.confidence,
-    use_count: row.use_count,
-    internalized_in_snapshot: row.internalized_in_snapshot,
-    has_embedding: row.has_embedding !== 0,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
+    ...exp, condition: "simhistory " + String(problem),
+    verification: JSON.stringify({kind:"shared",lesson:{problem,context,guidance,check}}),
+    citations: ["experience:" + exp.id], internalized_in_snapshot:null,
   });
+}
+
+function recalled(row: ExperienceMetaRow): ExperienceRecord {
+  return recallView(metaRowToExperience(row));
 }
 
 interface AnalyzedQueryTerm {
@@ -768,7 +735,89 @@ function buildFts5Expression(terms: readonly AnalyzedQueryTerm[], mode: "AND" | 
   return parts.join(` ${mode} `);
 }
 
-function computeLexicalCoverage(row: ExperienceMetaRow, terms: readonly AnalyzedQueryTerm[]): { coverage: number; exactRatio: number } {
+// SQLite's built-in BM25 reads global document frequencies and average
+// length, even with a filtered JOIN. Measure only admitted FTS5 postings.
+// The registry's contentful FTS5 table stores id in c0, followed in order
+// by domain, scope_key, condition, recommendation and verification. Read
+// these same indexed bytes by rowid once, avoiding repeated virtual column
+// reads. The authoritative eligibility check always uses experiences.
+const FTS_WEIGHTS = [2.5, 2, 3, 2.5, 1] as const;
+const FTS_FREQUENCY = FTS_WEIGHTS.map((weight, i) => {
+  // Compare marked and unmarked renders at NUL, where SQLite can truncate.
+  const frequency = `${weight} * (octet_length(highlight(experiences_fts, ${i + 1}, '|', '')) -
+    CASE WHEN instr(c.c${i + 1}, char(0)) THEN octet_length(highlight(experiences_fts, ${i + 1}, '', ''))
+    ELSE octet_length(c.c${i + 1}) END)`;
+  // Short domains and scope keys often cannot contain any query token.
+  return i < 2 ? `CASE WHEN octet_length(c.c${i + 1}) < ?1 THEN 0 ELSE ${frequency} END` : frequency;
+}).join(" + ");
+const FTS_SIZE = FTS_WEIGHTS.map((_, i) => `octet_length(c.c${i + 1})`).join(" + ");
+
+function admittedPostings(whereClause: string, multiple: boolean): string {
+  return `FROM ${multiple ? "json_each(?) q CROSS JOIN " : ""}experiences_fts f
+    CROSS JOIN experiences_fts_content c ON c.id = f.rowid
+    CROSS JOIN experiences e ON e.id = c.c0
+    WHERE experiences_fts MATCH ${multiple ? "q.value" : "?"} AND ${whereClause}`;
+}
+
+// SQLite's math functions are optional. On builds without ln(), collect at
+// most one count per expression, in the same read snapshot as ranking.
+function portableIdf(db: Database, whereClause: string, params: SQLQueryBindings[]): string {
+  const counts = db.query<{ phrase: number; df: number; n: number }, SQLQueryBindings[]>(`
+    WITH postings AS MATERIALIZED (
+      SELECT f.rowid AS slot, q.key AS phrase ${admittedPostings(whereClause, true)}
+    )
+    SELECT phrase, count(*) AS df, (SELECT count(DISTINCT slot) FROM postings) AS n
+    FROM postings GROUP BY phrase`).all(...params);
+  const weights: number[] = [];
+  for (const { phrase, df, n } of counts) weights[phrase] = Math.log((n + 1) / (df + 0.5));
+  return JSON.stringify(weights);
+}
+
+type FtsScorer = "single" | "native" | "portable";
+
+function rankedFtsSql(whereClause: string, scorer: FtsScorer): string {
+  const multiple = scorer !== "single";
+  // Materialize only integer keys and measurements, never text or graph facts.
+  const matches = `matches AS MATERIALIZED (
+    SELECT e.rowid AS doc, f.rowid AS slot, ${multiple ? "q.key" : "0"} AS phrase,
+           (${FTS_FREQUENCY}) AS frequency, (${FTS_SIZE}) AS bytes
+    ${admittedPostings(whereClause, multiple)}
+  )`;
+  // A single posting list has constant inverse document frequency. Sorting
+  // by length-normalized frequency alone gives the same order as saturation.
+  if (!multiple) return `
+    WITH ${matches}
+    SELECT doc, slot, frequency / (0.25 + 0.75 * bytes / (SELECT avg(bytes) FROM matches)) AS weight
+    FROM matches ORDER BY weight DESC, slot LIMIT ?`;
+
+  // Compute one smoothed inverse document frequency per phrase. Stream the
+  // original phrase order into each slot's sum and break ties by posting id.
+  const weights = scorer === "portable"
+    ? "SELECT key AS phrase, value AS idf FROM json_each(?)"
+    : `SELECT phrase, ln(((SELECT n FROM stats) + 1.0) / (count(*) + 0.5)) AS idf
+       FROM matches GROUP BY phrase`;
+  return `
+    WITH ${matches}, stats AS (
+      SELECT count(*) AS n, avg(bytes) AS mean FROM (SELECT slot, bytes FROM matches GROUP BY slot)
+    ), weights AS MATERIALIZED (${weights})
+    SELECT doc, slot, sum(idf * frequency / (frequency + 1.2 * (0.25 + 0.75 * bytes / mean))) AS weight
+    FROM stats CROSS JOIN matches CROSS JOIN weights USING (phrase)
+    GROUP BY slot ORDER BY weight DESC, slot LIMIT ?`;
+}
+
+function matchingExpressions(terms: readonly AnalyzedQueryTerm[], mode: "AND" | "OR", smart: boolean): string[] {
+  // Intersect in FTS5 before measuring a complete match. Separate fallback
+  // terms so rarer matches and literal inflections can survive the limit.
+  const groups = mode === "AND" ? [terms] : terms.map(term => [term]);
+  const expressions = new Set<string>();
+  for (const group of groups) {
+    expressions.add(buildFts5Expression(group, mode, smart));
+    if (smart && group.some(t => t.stem !== null)) expressions.add(buildFts5Expression(group, mode, false));
+  }
+  return [...expressions];
+}
+
+function computeLexicalCoverage(row: Pick<ExperienceMetaRow,"domain"|"scope_key"|"condition"|"recommendation"|"verification">, terms: readonly AnalyzedQueryTerm[]): { coverage: number; exactRatio: number } {
   if (terms.length === 0) return { coverage: 1, exactRatio: 1 };
   const haystack = `${row.domain} ${row.scope_key} ${row.condition} ${row.recommendation} ${row.verification}`.toLowerCase();
   let matched = 0, exactMatched = 0;
@@ -781,6 +830,32 @@ function computeLexicalCoverage(row: ExperienceMetaRow, terms: readonly Analyzed
     }
   }
   return { coverage: matched / terms.length, exactRatio: exactMatched / terms.length };
+}
+
+// The ordinary FTS path has already matched words. For a shared lesson
+// the only searchable vocabulary is the projected text, never JSON keys,
+// opaque source tags, the domain name, or a substring of a longer word.
+function lessonCoverage(row: ExperienceMetaRow, terms: readonly AnalyzedQueryTerm[]) {
+  const { lesson } = JSON.parse(recalled(row).verification) as {lesson: Record<string,string>};
+  const text = ["simhistory", ...Object.values(lesson)].join(" ");
+  const tokens = new Set(text.toLowerCase().match(/[\p{L}\p{N}_]+/gu));
+  const stems = new Set<string>();
+  for (const token of tokens) {
+    const {stem} = stemEnglishToken(token);
+    if (stem) stems.add(stem);
+  }
+  let exact = 0, matched = 0;
+  for (const term of terms) {
+    if (tokens.has(term.raw)) {
+      exact++;
+      matched++;
+    } else if (stems.has(term.raw) || (term.stem !== null &&
+        (stems.has(term.stem) || tokens.has(term.stem) ||
+         (term.allowPrefix && [...tokens].some(word => word.startsWith(term.stem!)))))) {
+      matched++;
+    }
+  }
+  return {coverage: matched / terms.length, exactRatio: exact / terms.length};
 }
 
 function outcomeWeight(outcome: string, params: EngramParams): number {
@@ -967,6 +1042,20 @@ function writeBucketMeta(
   bucket.updatedAtMs[idx] = updatedMs;
 }
 
+function addVectorRow(bucket: VectorBucket, row: VectorCacheRow): boolean {
+  const {dim} = bucket;
+  const bytes = row.embedding;
+  const idx = bucket.count;
+  ensureBucketCapacity(bucket, idx + 1);
+  if (!decodeAndNormalizeInto(bytes, bucket.data, idx * dim, dim)) return false;
+  bucket.ids[idx] = row.id;
+  writeBucketMeta(bucket, idx, row.domain, row.scope_key, sensitivityToRank(row.sensitivity), outcomeToBit(row.outcome), row.confidence, Date.parse(row.updated_at));
+  bucket.facts[idx] = factsFromRow(row);
+  bucket.indexById.set(row.id, idx);
+  bucket.count = idx + 1;
+  return true;
+}
+
 function sumValues(values: ReadonlyMap<string, number>): number {
   let total = 0;
   for (const value of values.values()) total += value;
@@ -1021,9 +1110,10 @@ function similarity(a: SimilarityFeatures, b: SimilarityFeatures): number | null
   return overlap >= SIMILAR_MIN_OVERLAP ? overlap : null;
 }
 
-const QUESTION_COLS = `q.id, q.experience_id, q.kind, q.status, q.asked_at, q.surfaced_count, q.answered_at, q.verdict, e.condition, e.recommendation`;
+const QUESTION_COLS = `q.id, q.experience_id, q.kind, q.status, q.asked_at, q.surfaced_count, q.answered_at, q.verdict, e.condition, e.recommendation, e.citations_json`;
 
 interface QuestionRow {
+  readonly citations_json: string;
   id: string;
   experience_id: string;
   kind: string;
@@ -1077,6 +1167,7 @@ function blendCentroid(
 export interface ExperienceBankOptions {
   readonly db?: Database;
   readonly dbPath?: string;
+  readonly snapshotDir?: string;
   readonly vaultPath?: string;
   readonly nearDuplicateThreshold?: number;
   readonly semanticDuplicateThreshold?: number;
@@ -1089,42 +1180,59 @@ export class ExperienceBank {
   private readonly ownsDb: boolean;
   private readonly nearDuplicateThreshold: number;
   private readonly semanticDuplicateThreshold: number;
-  private readonly engramSchema: boolean;
-  private readonly factCols: string;
-  private readonly factJoin: string;
-  private readonly reads: ReturnType<ExperienceBank["prepareReadStatements"]>;
+  private schemaPresent?: boolean;
+  private readStmts?: ReturnType<ExperienceBank["prepareReadStatements"]>;
   private writeStmts: ReturnType<ExperienceBank["prepareWriteStatements"]> | null = null;
+  private ftsHasLn?: boolean;
   private readonly ftsStmtCache = new Map<string, Statement<ExperienceHitRow, SQLQueryBindings[]>>();
   private readonly inStmtCache = new Map<number, Statement<ExperienceHitRow, string[]>>();
 
   private hasSourcesTableCached: boolean | null = null;
   private vectorCacheLoaded = false;
-  private vectorCacheDataVersion = -1;
+  private vectorCacheDataVersion = "";
   private readonly vectorBuckets = new Map<number, VectorBucket>();
   private readonly vectorDimById = new Map<string, number>();
   private livedClockCache: { readonly dataVersion: number; readonly byScope: Map<string, ScopeClock> } | null = null;
-  private dedupCacheDataVersion = -1;
+  private dedupCacheDataVersion = "";
   private readonly dedupScopeCache = new Map<string, DedupEntry[]>();
   private readonly dedupScopeKeyById = new Map<string, string>();
 
+  private readonly snapshotDir: string | undefined;
+
+  private invalidateMembership(
+    row: Pick<ExperienceRecord, "internalized_in_snapshot" | "domain">, now: string,
+    ceiling: MemtSensitivity = "private", allow: EvidenceCheck = () => true,
+  ) {
+    if (row.internalized_in_snapshot === null) return null;
+    return new SnapshotCustodyRegistry({ db: this.db }).invalidateMember(
+      row.internalized_in_snapshot, row.domain, this.snapshotDir, now, ceiling, allow,
+    );
+  }
+
   constructor(options: ExperienceBankOptions) {
+    this.snapshotDir = options.snapshotDir;
     ({ db: this.db, ownsDb: this.ownsDb } = resolveRegistryDb(options));
     this.nearDuplicateThreshold = options.nearDuplicateThreshold ?? 0.82;
     this.semanticDuplicateThreshold = options.semanticDuplicateThreshold ?? 0.92;
     this.engramParams = resolveEngramParams(options.engramParams);
-    this.engramSchema = hasEngramSchema(this.db);
-    this.factCols = this.engramSchema ? ENGRAM_FACT_COLS : LEGACY_FACT_COLS;
-    this.factJoin = this.engramSchema ? ENGRAM_FACT_JOIN : "";
-    this.reads = this.prepareReadStatements();
   }
+
+  // A fresh history reader needs only the experiences table. Prepare
+  // graph, deduplication and vector statements on first use instead.
+  private get engramSchema(): boolean { return this.schemaPresent ??= hasEngramSchema(this.db); }
+  private get factCols(): string { return this.engramSchema ? ENGRAM_FACT_COLS : LEGACY_FACT_COLS; }
+  private get factJoin(): string { return this.engramSchema ? ENGRAM_FACT_JOIN : ""; }
+  private get reads() { return this.readStmts ??= this.prepareReadStatements(); }
 
   private prepareReadStatements() {
     return {
       dataVersion: this.db.query<{ data_version: number }, []>("PRAGMA data_version"),
       getByIdFull: this.db.query<ExperienceRow, [string]>("SELECT * FROM experiences WHERE id = ?"),
       getByIdMeta: this.db.query<ExperienceMetaRow, [string]>(`SELECT ${EXPERIENCE_META_COLS} FROM experiences e WHERE e.id = ?`),
-      getByDedup: this.db.query<ExperienceRow, [string]>(
-        "SELECT * FROM experiences WHERE dedup_key = ? AND outcome != 'superseded' ORDER BY updated_at DESC LIMIT 1",
+      getByDedup: this.db.query<ExperienceRow, [string, string, string, number]>(
+        `SELECT * FROM experiences WHERE dedup_key = ? AND domain = ? AND scope_key = ?
+           AND ${sensitivityRankSql("sensitivity")} <= ? AND outcome != 'superseded'
+         ORDER BY updated_at DESC, id ASC LIMIT 1`,
       ),
       scopeCandidates: this.db.query<ScopeCandidateRow, [string, string]>(
         `SELECT id, dedup_key, sensitivity, condition, recommendation, embedding
@@ -1134,7 +1242,7 @@ export class ExperienceBank {
       loadVectors: this.db.query<VectorCacheRow, []>(
         `SELECT e.id, e.domain, e.scope_key, e.sensitivity, e.outcome, e.confidence,
                 e.updated_at, e.created_at, e.embedding, ${this.factCols}
-         FROM experiences e ${this.factJoin} WHERE e.embedding IS NOT NULL`,
+         FROM experiences e ${this.factJoin} WHERE e.embedding IS NOT NULL AND ${ordinaryDomainSql("e")}`,
       ),
       checkSourcesTable: this.db.query<{ ok: number }, []>(
         "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='experience_sources' LIMIT 1",
@@ -1309,8 +1417,24 @@ export class ExperienceBank {
     const tx = this.db.transaction(fn);
     return (...args: A): T => {
       try {
-        return tx(...args);
+        // Only advance the stamps of caches maintained incrementally by
+        // this bank. Another bank's writes and every unknown trigger force
+        // reloading. A savepoint is never an outer commit.
+        const track = !this.db.inTransaction && (this.vectorCacheLoaded || this.dedupScopeCache.size > 0) &&
+          !this.db.query(`SELECT 1 FROM sqlite_schema WHERE type='trigger'
+            UNION ALL SELECT 1 FROM sqlite_temp_schema WHERE type='trigger' LIMIT 1`).get();
+        const before = track ? registryStamp(this.db) : "";
+        const result = tx(...args);
+        if (before) {
+          const after = registryStamp(this.db);
+          if (after.startsWith(before.slice(0,before.lastIndexOf(":")+1))) {
+            if (before === this.vectorCacheDataVersion) this.vectorCacheDataVersion = after;
+            if (before === this.dedupCacheDataVersion) this.dedupCacheDataVersion = after;
+          }
+        }
+        return result;
       } catch (error) {
+        this.invalidateLocalCaches();
         this.livedClockCache = null;
         throw error;
       }
@@ -1363,17 +1487,18 @@ export class ExperienceBank {
     return count;
   }
 
-  private getCachedFtsStatement(whereClause: string): Statement<ExperienceHitRow, SQLQueryBindings[]> {
-    const cached = this.ftsStmtCache.get(whereClause);
+  private getCachedFtsStatement(whereClause: string, scorer: FtsScorer): Statement<ExperienceHitRow, SQLQueryBindings[]> {
+    const key = scorer + ":" + whereClause;
+    const cached = this.ftsStmtCache.get(key);
     if (cached !== undefined) return cached;
     const stmt = this.db.query<ExperienceHitRow, SQLQueryBindings[]>(
-      `SELECT ${EXPERIENCE_META_COLS}, ${this.factCols}
-       FROM experiences_fts f JOIN experiences e ON e.id = f.id ${this.factJoin}
-       WHERE experiences_fts MATCH ? AND ${whereClause}
-       ORDER BY f.rank ASC LIMIT ?`,
+      `WITH picked AS MATERIALIZED (${rankedFtsSql(whereClause, scorer)})
+       SELECT ${EXPERIENCE_META_COLS}, ${this.factCols}
+       FROM picked CROSS JOIN experiences e ON e.rowid = picked.doc ${this.factJoin}
+       ORDER BY picked.weight DESC, picked.slot`,
     );
     evictOldestIfFull(this.ftsStmtCache, MAX_CACHED_FTS_STATEMENTS);
-    this.ftsStmtCache.set(whereClause, stmt);
+    this.ftsStmtCache.set(key, stmt);
     return stmt;
   }
 
@@ -1419,35 +1544,63 @@ export class ExperienceBank {
   }
 
   private invalidateVectorCache(): void {
+    this.smallScope = undefined;
     this.vectorCacheLoaded = false;
     this.vectorBuckets.clear();
     this.vectorDimById.clear();
   }
 
-  private ensureVectorCache(): void {
-    const dv = this.readDataVersion();
-    if (this.vectorCacheLoaded && dv === this.vectorCacheDataVersion) return;
+  /** A small, complete, currently eligible bucket for one exact scope.
+   * Recheck the live SQL predicate first. Never memoize a ranking, partial
+   * top-k, caller-owned transaction, or mutable result of an external write. */
+  private smallScope: { key: string; stamp: string; bucket: VectorBucket } | undefined;
+
+  private smallVectorSet(
+    where: string, values: SQLQueryBindings[], dim: number,
+  ): VectorBucket | undefined {
+    const key = JSON.stringify([where,values,dim]);
+    const stamp = registryStamp(this.db);
+    const cached = this.smallScope;
+    if (cached?.key === key && cached.stamp === stamp) return cached.bucket;
+    this.smallScope = undefined;
+    // Count only through the first overflow, on a cache miss. This
+    // replaces the eligibility probe and bounds the data to one MiB.
+    const cap = Math.min(256,Math.floor(1_048_576/(4*dim)));
+    const rows = this.db.query<{n:number},SQLQueryBindings[]>(
+      `SELECT count(*) AS n FROM (SELECT 1 FROM experiences e WHERE ${where} LIMIT ?)`,
+    ).get(...values,cap+1)?.n ?? 0;
+    if (rows > cap) return undefined;
+    const bucket = createVectorBucket(dim,rows);
+    if (rows === 0) return bucket;
+    const query = this.db.query<VectorCacheRow,SQLQueryBindings[]>(
+      `SELECT e.id,e.domain,e.scope_key,e.sensitivity,e.outcome,e.confidence,
+         e.updated_at,e.created_at,e.embedding,${this.factCols}
+        FROM experiences e ${this.factJoin}
+       WHERE ${where} AND length(e.embedding) = ? ORDER BY e.rowid`,
+    );
+    for (const row of query.iterate(...values,dim*4)) addVectorRow(bucket,row);
+    this.smallScope = {key,stamp,bucket};
+    return bucket;
+  }
+
+  private ensureVectorCache(ownSnapshot: boolean): void {
+    // PRAGMA data_version alone misses writes through another bank on
+    // this same handle. A caller-owned transaction may still roll back.
+    const dv = ownSnapshot ? registryStamp(this.db) : "";
+    if (ownSnapshot && this.vectorCacheLoaded && dv === this.vectorCacheDataVersion) return;
+    this.vectorCacheLoaded = false;
     this.vectorBuckets.clear();
     this.vectorDimById.clear();
-    const rows = this.reads.loadVectors.all();
-    for (const row of rows) {
+    for (const row of this.reads.loadVectors.iterate()) {
       const bytes = row.embedding;
       if (bytes === null || bytes.byteLength === 0 || (bytes.byteLength & 3) !== 0) continue;
       const dim = bytes.byteLength >>> 2;
       let bucket = this.vectorBuckets.get(dim);
       if (bucket === undefined) {
-        bucket = createVectorBucket(dim, Math.max(64, Math.min(4096, rows.length)));
+        bucket = createVectorBucket(dim);
         this.vectorBuckets.set(dim, bucket);
       }
-      const idx = bucket.count;
-      ensureBucketCapacity(bucket, idx + 1);
-      if (!decodeAndNormalizeInto(bytes, bucket.data, idx * dim, dim)) continue;
-      bucket.ids[idx] = row.id;
-      writeBucketMeta(bucket, idx, row.domain, row.scope_key, sensitivityToRank(row.sensitivity), outcomeToBit(row.outcome), row.confidence, Date.parse(row.updated_at));
-      bucket.facts[idx] = factsFromRow(row);
-      bucket.indexById.set(row.id, idx);
-      bucket.count = idx + 1;
-      this.vectorDimById.set(row.id, dim);
+      if (addVectorRow(bucket,row)) this.vectorDimById.set(row.id, dim);
     }
     this.vectorCacheDataVersion = dv;
     this.vectorCacheLoaded = true;
@@ -1463,8 +1616,8 @@ export class ExperienceBank {
     updatedAt: string,
     unitVector: Float32Array | null,
   ): void {
-    if (!this.vectorCacheLoaded) return;
-    if (this.readDataVersion() !== this.vectorCacheDataVersion) {
+    if (!this.vectorCacheLoaded || isExperimentDomain(domain)) return;
+    if (registryStamp(this.db) !== this.vectorCacheDataVersion) {
       this.invalidateVectorCache();
       return;
     }
@@ -1537,7 +1690,7 @@ export class ExperienceBank {
 
   private syncEngramFacts(ids: Iterable<string>): void {
     if (!this.vectorCacheLoaded) return;
-    if (this.readDataVersion() !== this.vectorCacheDataVersion) {
+    if (registryStamp(this.db) !== this.vectorCacheDataVersion) {
       this.invalidateVectorCache();
       return;
     }
@@ -1563,8 +1716,8 @@ export class ExperienceBank {
   }
 
   private getScopeDedupEntries(domain: string, scopeKey: string): DedupEntry[] {
-    const dv = this.readDataVersion();
-    if (dv !== this.dedupCacheDataVersion) {
+    const dv = this.db.inTransaction ? "" : registryStamp(this.db);
+    if (!dv || dv !== this.dedupCacheDataVersion) {
       this.dedupScopeCache.clear();
       this.dedupScopeKeyById.clear();
       this.dedupCacheDataVersion = dv;
@@ -1575,6 +1728,7 @@ export class ExperienceBank {
 
     const entries: DedupEntry[] = [];
     for (const row of this.reads.scopeCandidates.all(domain, scopeKey)) {
+      if (managedExperiment(domain, scopeKey, row.condition)) continue;
       const unitVector =
         row.embedding !== null && row.embedding.byteLength > 0
           ? normalizeToUnitFloat32(decodeFloat32Vector(row.embedding))
@@ -1606,6 +1760,15 @@ export class ExperienceBank {
     const outcome: ExperienceOutcome = input.outcome ?? "observed";
     if (!isStringIn(outcome, EXPERIENCE_OUTCOMES)) throw new Error(`invalid experience outcome: ${String(outcome)}`);
 
+    if (isExperimentDomain(input.domain)) {
+      const shared = scopeKey === "sim-harnesses";
+      if (input.domain !== HARNESS_EXPERIMENT_DOMAIN || input.scope_key !== scopeKey ||
+          !validExperimentQuery(scopeKey) || input.sensitivity !== (shared ? "work" : "private") ||
+          (shared && !managedExperiment(domain, scopeKey, condition))) {
+        throw new Error("invalid experiment scope or sensitivity");
+      }
+    }
+
     const w = this.writes;
     const confidence = clampUnit(input.confidence ?? (outcome === "verified" ? 0.85 : 0.6), 0.5);
     const citations = mergeUniqueStrings([], input.citations ?? []);
@@ -1617,8 +1780,22 @@ export class ExperienceBank {
     const incomingUnit = encoded?.unit ?? null;
     const incomingDim = incomingUnit?.length ?? 0;
 
-    const scopeEntries = this.getScopeDedupEntries(domain, scopeKey);
-    const dedupCeilingRank = input.dedupSensitivityCeiling !== undefined ? MEMT_SENSITIVITY_ORDER[input.dedupSensitivityCeiling] : null;
+    const frozen = managedExperiment(domain, scopeKey, condition);
+    if (frozen && recommendation !== "Experiment evidence") throw new Error("invalid experiment recommendation");
+    if (domain === HARNESS_EXPERIMENT_DOMAIN) {
+      let kind: unknown;
+      try {
+        const value: unknown = JSON.parse(verification);
+        if (isPlainObject(value)) kind = value.kind;
+      } catch { /* ordinary free-form verification */ }
+      if ((kind === "shared" && scopeKey !== "sim-harnesses") ||
+          (kind === "attempt" && scopeKey === "sim-harnesses")) {
+        throw new Error("invalid experiment scope or sensitivity");
+      }
+    }
+    const scopeEntries = frozen ? [] : this.getScopeDedupEntries(domain, scopeKey);
+    const dedupCeilingRank = input.dedupSensitivityCeiling !== undefined
+      ? MEMT_SENSITIVITY_ORDER[requireSensitivity(input.dedupSensitivityCeiling)] : null;
     const incomingTokens = tokenizeNormalized(`${condition} ${recommendation}`);
     const incomingTokenCount = incomingTokens.size;
 
@@ -1632,16 +1809,11 @@ export class ExperienceBank {
         break;
       }
     }
-    if (matchedEntry === null) {
-      const exactRow = this.reads.getByDedup.get(dedupKey);
-      if (
-        exactRow !== null &&
-        exactRow.domain === domain &&
-        exactRow.scope_key === scopeKey &&
-        (dedupCeilingRank === null || (isMemtSensitivity(exactRow.sensitivity) && MEMT_SENSITIVITY_ORDER[exactRow.sensitivity] <= dedupCeilingRank))
-      ) {
-        duplicateRow = exactRow;
-      }
+    if (!frozen && matchedEntry === null) {
+      // The digest folds case. A different scope or a note above this
+      // caller's ceiling must not displace a matching older record.
+      duplicateRow = this.reads.getByDedup.get(dedupKey, domain, scopeKey,
+        dedupCeilingRank ?? MEMT_SENSITIVITY_ORDER.private);
     }
     if (matchedEntry === null && duplicateRow === null) {
       let bestScore = -1;
@@ -1670,6 +1842,14 @@ export class ExperienceBank {
     if (matchedEntry !== null && duplicateRow === null) duplicateRow = this.reads.getByIdFull.get(matchedEntry.id);
 
     if (duplicateRow !== null) {
+      if (duplicateRow.domain !== domain || duplicateRow.scope_key !== scopeKey ||
+          duplicateRow.outcome === "superseded" || (dedupCeilingRank !== null &&
+            sensitivityToRank(duplicateRow.sensitivity) > dedupCeilingRank)) {
+        throw new Error("experience changed during deduplication");
+      }
+      if (managedExperiment(duplicateRow.domain, duplicateRow.scope_key, duplicateRow.condition)) {
+        throw new Error("cannot merge a frozen experiment");
+      }
       const mergedSensitivity = maxSensitivity(safeSensitivity(duplicateRow.sensitivity), input.sensitivity);
       const mergedCitations = mergeUniqueStrings(parseStringArrayJson(duplicateRow.citations_json), citations);
       const mergedOutcome = mergeOutcomes(duplicateRow.outcome as ExperienceOutcome, outcome);
@@ -1684,15 +1864,31 @@ export class ExperienceBank {
       );
       const { id: dupId, domain: dupDomain, scope_key: dupScope, condition: dupCondition, recommendation: dupRec } = duplicateRow;
 
-      this.writeTransaction(() => {
-        w.updateExp.run(
-          mergedSensitivity, mergedVerification, mergedOutcome, JSON.stringify(mergedCitations),
+      const expected = duplicateRow;
+      const membership = this.writeTransaction(() => {
+        const live = this.reads.getByIdFull.get(dupId);
+        if (!live || live.domain !== domain || live.scope_key !== scopeKey ||
+            live.updated_at !== expected.updated_at || live.outcome !== expected.outcome ||
+            live.sensitivity !== expected.sensitivity || live.dedup_key !== expected.dedup_key ||
+            live.verification !== expected.verification || live.citations_json !== expected.citations_json) {
+          throw new Error("experience changed during deduplication");
+        }
+        if (input.allowEvidence && (!admitsEvidence(input.allowEvidence, live.citations_json) ||
+            !input.allowEvidence({citations:mergedCitations}))) throw new Error("experience unavailable");
+        const storedCitations = JSON.stringify(mergedCitations);
+        const membership = live.sensitivity !== mergedSensitivity || live.verification !== mergedVerification ||
+          live.outcome !== mergedOutcome || live.citations_json !== storedCitations
+          ? this.invalidateMembership(live, now, input.dedupSensitivityCeiling, input.allowEvidence)
+          : live.internalized_in_snapshot;
+        if (w.updateExp.run(
+          mergedSensitivity, mergedVerification, mergedOutcome, storedCitations,
           mergedConfidence, mergedUseCount, mergedEmbedding, now, dupId,
-        );
+        ).changes !== 1) throw new Error("experience changed during deduplication");
         w.deleteFts.run(dupId);
         w.insertFts.run(dupId, dupDomain, dupScope, dupCondition, dupRec, mergedVerification);
         w.indexSources(dupId, citations);
         this.markLivedHour(dupScope, now);
+        return membership;
       })();
 
       if (matchedEntry !== null) {
@@ -1717,7 +1913,7 @@ export class ExperienceBank {
           id: dupId, domain: dupDomain, scope_key: dupScope, sensitivity: mergedSensitivity,
           condition: dupCondition, recommendation: dupRec, verification: mergedVerification,
           outcome: mergedOutcome, citations: mergedCitations, confidence: mergedConfidence,
-          use_count: mergedUseCount, internalized_in_snapshot: duplicateRow.internalized_in_snapshot,
+          use_count: mergedUseCount, internalized_in_snapshot: membership,
           has_embedding: mergedEmbedding !== null && mergedEmbedding.byteLength > 0,
           created_at: duplicateRow.created_at, updated_at: now,
         }),
@@ -1727,18 +1923,29 @@ export class ExperienceBank {
     }
 
     const id = input.id?.trim() || generatePrefixedId("exp");
-    this.writeTransaction(() => {
+    const outer = !this.db.inTransaction;
+    const publishConditions = this.writeTransaction(() => {
+      if (input.allowEvidence && !input.allowEvidence({citations})) throw new Error("experience unavailable");
+      const afterInsert = frozen ? checkNewCondition(this.db,scopeKey,condition,outer) : null;
       w.insertExp.run(
         id, domain, scopeKey, input.sensitivity, condition, recommendation,
         verification, outcome, JSON.stringify(citations), confidence, embeddingBlob,
         dedupKey, now, now, 0,
       );
+      // A withdrawal or erasure may have happened since the helper read
+      // its inputs. Check inside the same writer transaction as the insert.
+      if (frozen && scopeKey === "sim-harnesses" &&
+          !supportedLessonIds(this.db, {onlyId:id,allowEvidence:input.allowEvidence}).includes(id)) {
+        throw new Error("experiment has no valid support");
+      }
       w.insertFts.run(id, domain, scopeKey, condition, recommendation, verification);
       w.indexSources(id, citations);
       this.markLivedHour(scopeKey, now);
+      return afterInsert;
     })();
+    publishConditions?.();
 
-    if (outcome !== "superseded") {
+    if (!frozen && outcome !== "superseded") {
       const cacheKey = `${domain}\0${scopeKey}`;
       scopeEntries.unshift({
         id, dedupKey, sensitivityRank: MEMT_SENSITIVITY_ORDER[input.sensitivity],
@@ -1766,7 +1973,18 @@ export class ExperienceBank {
     };
   }
 
+  experimentHistory(input: ExperimentQuery): ExperimentWindow {
+    return experimentHistory(this.db, input);
+  }
+
   searchExperiences(input: SearchExperiencesInput): ExperienceSearchHit[] {
+    if ((input.domain?.trim() === HARNESS_EXPERIMENT_DOMAIN || input.queryVector?.length || input.allowEvidence) && !this.db.inTransaction) {
+      return this.db.transaction(() => this.searchInSnapshot(input,true)).deferred();
+    }
+    return this.searchInSnapshot(input,false);
+  }
+
+  private searchInSnapshot(input: SearchExperiencesInput, ownSnapshot: boolean): ExperienceSearchHit[] {
     const ceiling = requireSensitivity(input.sensitivityCeiling);
     const limit = clampInt(input.limit, 10, 1, 100);
     const rrfK = input.rrfK ?? 60;
@@ -1774,7 +1992,8 @@ export class ExperienceBank {
     const nowMs = requireValidDate(input.now ?? new Date()).getTime();
     const params = resolveEngramParams(input.engramParams, this.engramParams);
     const clockOf = this.livedClocks();
-    const traceOf = (facts: EngramFacts): EngramTrace => projectFacts(facts, clockOf(facts.scopeKey), nowMs, params);
+    const traceOf = (id: string, facts: EngramFacts): EngramTrace =>
+      projectFacts(this.admittedFacts(id, facts, input.allowEvidence), clockOf(facts.scopeKey), nowMs, params);
     const ceilingRank = MEMT_SENSITIVITY_ORDER[ceiling];
     const allowedOutcomes = input.outcomes ?? DEFAULT_SEARCH_OUTCOMES;
     if (allowedOutcomes.length === 0) return [];
@@ -1784,14 +2003,34 @@ export class ExperienceBank {
     const domainFilter = input.domain?.trim() || null;
     const scopeFilter = input.scopeKey?.trim() || null;
     const includeTrials = includeExperiments(domainFilter, scopeFilter);
+    // Only ids from the exact eligibility query enter scoped buckets.
+    // Re-check the hydrated record as well, even for cached ordinary vectors.
+    const eligibleNow = (row: ExperienceMetaRow): boolean =>
+      isRowWithinCeiling(row.sensitivity, ceiling) && (outcomeToBit(row.outcome) & outcomeMask) !== 0 &&
+      (domainFilter === null || domainFilter === row.domain) &&
+      (scopeFilter === null || scopeFilter === row.scope_key) &&
+      (includeTrials ? row.domain === HARNESS_EXPERIMENT_DOMAIN && row.outcome !== "superseded" &&
+        row.sensitivity === (scopeFilter === "sim-harnesses" ? "work" : "private") : !isExperimentDomain(row.domain));
 
-    const { clauses: baseFilters, params: baseParams } = buildExperienceFilter("e", {
+    const { clauses: baseFilters, params: baseParams } = buildExperienceFilter(this.db, "e", {
       sensitivityCeiling: ceiling,
       outcomes: allowedOutcomes,
+      allowEvidence: input.allowEvidence,
       domain: domainFilter,
       scopeKey: scopeFilter,
     });
     const whereClause = baseFilters.join(" AND ");
+    // Probe the same predicate as ranking. An unrelated scope may have
+    // millions of keyword hits or vectors, and none are eligible here.
+    if (domainFilter === HARNESS_EXPERIMENT_DOMAIN && !includeTrials) return [];
+    const scopedVectors = includeTrials || input.allowEvidence !== undefined;
+    let compact: VectorBucket | undefined;
+    const width = input.queryVector?.length ?? 0;
+    if (ownSnapshot && scopedVectors && width > 0 && width <= 16_384) {
+      compact = this.smallVectorSet(whereClause,baseParams,width);
+      if (compact?.capacity === 0) return [];
+    } else if (domainFilter !== null && scopeFilter !== null &&
+        this.db.query(`SELECT 1 FROM experiences e WHERE ${whereClause} LIMIT 1`).get(...baseParams) === null) return [];
 
     const bm25RankById = new Map<string, number>();
     const lexicalCoverageById = new Map<string, number>();
@@ -1799,13 +2038,23 @@ export class ExperienceBank {
     const terms = analyzeQueryForFts5(input.query);
 
     if (terms.length > 0) {
-      const ftsStmt = this.getCachedFtsStatement(whereClause);
+      // Each ASCII letter or digit requires at least one source byte under
+      // unicode61. Phrases and non-ASCII spellings take the full matcher.
+      const minBytes = Math.min(16, ...terms.map(t => /^[a-z0-9]+$/.test(t.raw) ? (t.stem ?? t.raw).length : 0));
+      const projectedLessons = includeTrials && scopeFilter === "sim-harnesses";
+      const mayNeedIdf = terms.length > 1 || terms[0]!.stem !== null;
+      if (!projectedLessons && mayNeedIdf && this.ftsHasLn === undefined) {
+        this.ftsHasLn = this.db.query("SELECT 1 FROM pragma_function_list WHERE name='ln' AND narg=1").get() !== null;
+      }
       const runFtsSafe = (mode: "AND" | "OR", cap: number): ExperienceHitRow[] => {
         for (const smart of [true, false]) {
-          const expr = buildFts5Expression(terms, mode, smart);
-          if (expr.length === 0) continue;
+          const expr = matchingExpressions(terms, mode, smart);
+          const scorer = expr.length === 1 ? "single" : this.ftsHasLn ? "native" : "portable";
+          const ftsStmt = this.getCachedFtsStatement(whereClause, scorer);
+          const bindings = [expr.length === 1 ? expr[0]! : JSON.stringify(expr), ...baseParams];
           try {
-            return ftsStmt.all(expr, ...baseParams, cap);
+            if (scorer !== "portable") return ftsStmt.all(minBytes, ...bindings, cap);
+            return ftsStmt.all(minBytes, ...bindings, portableIdf(this.db, whereClause, bindings), cap);
           } catch {
             // fall back from smart prefix syntax to quoted literals
           }
@@ -1830,10 +2079,35 @@ export class ExperienceBank {
         }
       };
 
-      ingestLexical(runFtsSafe("AND", Math.min(80, Math.max(limit * 4, 24))), true);
-      const orThreshold = input.queryVector && input.queryVector.length > 0 ? Math.min(limit, 3) : Math.max(limit * 2, 10);
-      if (lexicalCandidates.length < orThreshold && terms.length > 1) {
-        ingestLexical(runFtsSafe("OR", Math.min(48, Math.max(limit * 4, 20))), false);
+      if (projectedLessons) {
+        // Historical postings include private support tokens. Even a yes/no
+        // exact match against them would identify the originating experiment.
+        const eligible = this.db.query<ExperienceHitRow, SQLQueryBindings[]>(
+          `SELECT ${EXPERIENCE_META_COLS}, ${this.factCols} FROM experiences e ${this.factJoin}
+            WHERE ${whereClause} ORDER BY e.updated_at DESC, e.id ASC`,
+        );
+        const cap = Math.max(24,limit * 4);
+        for (const row of eligible.iterate(...baseParams)) {
+          const match = lessonCoverage(row, terms);
+          if (!match.coverage) continue;
+          lexicalCandidates.push({row,rawOrder:0,isAndTier:match.coverage===1,...match});
+          if (lexicalCandidates.length >= 2*cap) {
+            lexicalCandidates.sort((a,b) => b.coverage-a.coverage || b.exactRatio-a.exactRatio);
+            lexicalCandidates.length = cap;
+          }
+        }
+      } else {
+        const readTiers = () => {
+          ingestLexical(runFtsSafe("AND", Math.min(80, Math.max(limit * 4, 24))), true);
+          const orThreshold = input.queryVector && input.queryVector.length > 0 ? Math.min(limit, 3) : Math.max(limit * 2, 10);
+          if (lexicalCandidates.length < orThreshold && terms.length > 1) {
+            ingestLexical(runFtsSafe("OR", Math.min(48, Math.max(limit * 4, 20))), false);
+          }
+        };
+        // A portable scorer reads phrase counts separately. Keep both tiers
+        // and their weights on one revision even when a writer commits.
+        if (mayNeedIdf && !this.ftsHasLn && !this.db.inTransaction) this.db.transaction(readTiers).deferred();
+        else readTiers();
       }
 
       lexicalCandidates.sort((a, b) => {
@@ -1858,49 +2132,81 @@ export class ExperienceBank {
     if (input.queryVector !== undefined && input.queryVector.length > 0) {
       const queryUnit = normalizeToUnitFloat32(input.queryVector);
       if (queryUnit !== null) {
-        this.ensureVectorCache();
         const dim = queryUnit.length;
-        const bucket = this.vectorBuckets.get(dim);
-        if (bucket !== undefined && bucket.count > 0) {
-          activeVectorBucket = bucket;
-          const vecCap = Math.min(128, Math.max(limit * 6, 32));
-          const { count, data, ids, domains, scopeKeys, sensitivityRanks, outcomeBits } = bucket;
-          const topIds: string[] = [];
-          const topSims: number[] = [];
-          let minSim = 0;
-
-          for (let i = 0; i < count; i += 1) {
-            if (sensitivityRanks[i]! > ceilingRank) continue;
-            if ((outcomeBits[i]! & outcomeMask) === 0) continue;
-            if (!includeTrials && domains[i] === HARNESS_EXPERIMENT_DOMAIN) continue;
-            if (domainFilter !== null && domains[i] !== domainFilter) continue;
-            if (scopeFilter !== null && scopeKeys[i] !== scopeFilter) continue;
-
-            const sim = unitDotPackedPair(queryUnit, 0, data, i * dim, dim);
-            if (sim <= minSim) continue;
-            const id = ids[i]!;
-            if (topSims.length < vecCap) {
-              let lo = 0, hi = topSims.length;
-              while (lo < hi) {
-                const mid = (lo + hi) >>> 1;
-                if (topSims[mid]! >= sim) lo = mid + 1;
-                else hi = mid;
-              }
-              topSims.splice(lo, 0, sim);
-              topIds.splice(lo, 0, id);
-              if (topSims.length === vecCap) minSim = topSims[vecCap - 1]!;
-            } else {
-              let pos = vecCap - 1;
-              while (pos > 0 && topSims[pos - 1]! < sim) {
-                topSims[pos] = topSims[pos - 1]!;
-                topIds[pos] = topIds[pos - 1]!;
-                pos -= 1;
-              }
-              topSims[pos] = sim;
-              topIds[pos] = id;
-              minSim = topSims[vecCap - 1]!;
+        const vecCap = Math.min(128, Math.max(limit * 6, 32));
+        const topIds: string[] = [];
+        const topSims: number[] = [];
+        let minSim = 0;
+        function offer(id: string, sim: number): void {
+          if (sim <= minSim) return;
+          if (topSims.length < vecCap) {
+            let lo = 0, hi = topSims.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >>> 1;
+              if (topSims[mid]! >= sim) lo = mid + 1;
+              else hi = mid;
+            }
+            topSims.splice(lo, 0, sim);
+            topIds.splice(lo, 0, id);
+            if (topSims.length === vecCap) minSim = topSims[vecCap - 1]!;
+          } else {
+            let pos = vecCap - 1;
+            while (pos > 0 && topSims[pos - 1]! < sim) {
+              topSims[pos] = topSims[pos - 1]!;
+              topIds[pos] = topIds[pos - 1]!;
+              pos -= 1;
+            }
+            topSims[pos] = sim;
+            topIds[pos] = id;
+            minSim = topSims[vecCap - 1]!;
+          }
+        }
+        let bucket: VectorBucket | undefined;
+        if (scopedVectors && compact === undefined) {
+          // A scoped lookup must never populate the process-wide cache.
+          // Rank only visible same-width rows. Keep one scratch vector,
+          // then hydrate the bounded union used in scoring and diversity.
+          const scratch = new Float32Array(dim);
+          const scan = this.db.query<{id:string;embedding:Uint8Array}, SQLQueryBindings[]>(
+            `SELECT e.id,e.embedding FROM experiences e
+             WHERE ${whereClause} AND length(e.embedding)=? ORDER BY e.rowid`,
+          );
+          for (const row of scan.iterate(...baseParams,dim*4)) {
+            if (decodeAndNormalizeInto(row.embedding,scratch,0,dim)) {
+              offer(row.id,unitDotPackedPair(queryUnit,0,scratch,0,dim));
             }
           }
+          const chosenIds = new Set([...topIds,...rowById.keys()]);
+          if (chosenIds.size) {
+            bucket = createVectorBucket(dim,chosenIds.size);
+            const hydrate = this.db.query<VectorCacheRow,[string,number]>(
+              `SELECT e.id, e.domain, e.scope_key, e.sensitivity, e.outcome, e.confidence,
+                e.updated_at, e.created_at, e.embedding, ${this.factCols}
+               FROM experiences e ${this.factJoin}
+               WHERE e.id IN (SELECT value FROM json_each(?)) AND length(e.embedding)=?`,
+            );
+            for (const row of hydrate.iterate(JSON.stringify([...chosenIds]),dim*4)) addVectorRow(bucket,row);
+          }
+        } else {
+          if (scopedVectors) {
+            bucket = compact;
+          } else {
+            this.ensureVectorCache(ownSnapshot);
+            bucket = this.vectorBuckets.get(dim);
+          }
+          if (bucket) {
+            const {count,data,ids,domains,scopeKeys,sensitivityRanks,outcomeBits} = bucket;
+            for (let i=0; i<count; i+=1) {
+              if (sensitivityRanks[i]! > ceilingRank || (outcomeBits[i]! & outcomeMask)===0) continue;
+              if (domainFilter !== null && domains[i] !== domainFilter) continue;
+              if (scopeFilter !== null && scopeKeys[i] !== scopeFilter) continue;
+              offer(ids[i]!,unitDotPackedPair(queryUnit,0,data,i*dim,dim));
+            }
+          }
+        }
+        if (bucket !== undefined && bucket.count > 0) {
+          activeVectorBucket = bucket;
+          const {data} = bucket;
 
           // Pure-vector fast path: score + MMR fully in memory, hydrating only final `limit` rows.
           if (terms.length === 0) {
@@ -1913,7 +2219,7 @@ export class ExperienceBank {
                 relevance: fusedRelevance(null, 0, vectorRank, cos, rrfK),
                 confidence: bucket.confidences[bIdx]!,
                 outcome: outcomeFromBit(bucket.outcomeBits[bIdx]!),
-                trace: traceOf(bucket.facts[bIdx]!),
+                trace: traceOf(id, bucket.facts[bIdx]!),
                 vectorRank,
                 cos,
                 updatedAtMs: bucket.updatedAtMs[bIdx]!,
@@ -1935,14 +2241,16 @@ export class ExperienceBank {
               ).map((idx) => pool[idx]!);
             }
 
-            const hydrated = new Map<string, ExperienceHitRow>();
-            for (const row of this.fetchHitRowsByIds(chosenPure.map((c) => c.id))) {
-              if (isRowWithinCeiling(row.sensitivity, ceiling)) hydrated.set(row.id, row);
+            // The score and trace already came from the same bucket.
+            // Avoid joining the graph a second time for the response text.
+            const hydrated = this.fetchMetaByIds(chosenPure.map(c => c.id));
+            for (const [id,row] of hydrated) {
+              if (!eligibleNow(row)) hydrated.delete(id);
             }
             return chosenPure
               .filter((item) => hydrated.has(item.id))
               .map((item) => ({
-                experience: metaRowToExperience(hydrated.get(item.id)!),
+                experience: recalled(hydrated.get(item.id)!),
                 score: item.score,
                 bm25Rank: null,
                 vectorRank: item.vectorRank,
@@ -1960,7 +2268,7 @@ export class ExperienceBank {
           }
           if (missingIds.length > 0) {
             for (const row of this.fetchHitRowsByIds(missingIds)) {
-              if (isRowWithinCeiling(row.sensitivity, ceiling)) rowById.set(row.id, row);
+              if (eligibleNow(row)) rowById.set(row.id, row);
             }
           }
         }
@@ -1984,12 +2292,12 @@ export class ExperienceBank {
         relevance: 1 / (rrfK + index + 1),
         confidence: row.confidence,
         outcome: row.outcome,
-        trace: traceOf(factsFromRow(row)),
+        trace: traceOf(row.id, factsFromRow(row)),
       }));
       const scores = scoreCandidates(fallback, params);
       return fallback
         .map((c, i) => ({
-          experience: metaRowToExperience(c.row),
+          experience: recalled(c.row),
           score: scores[i]!,
           bm25Rank: null,
           vectorRank: null,
@@ -2006,7 +2314,7 @@ export class ExperienceBank {
       readonly cosineSimilarity: number | null;
     })[] = [];
     for (const [id, row] of rowById.entries()) {
-      if (!isRowWithinCeiling(row.sensitivity, ceiling)) continue;
+      if (!eligibleNow(row)) continue;
       const bm25Rank = bm25RankById.get(id) ?? null;
       const vectorRank = vectorRankById.get(id) ?? null;
       const cos = cosineById.get(id) ?? null;
@@ -2015,7 +2323,7 @@ export class ExperienceBank {
         relevance: fusedRelevance(bm25Rank, lexicalCoverageById.get(id) ?? 0, vectorRank, cos, rrfK),
         confidence: row.confidence,
         outcome: row.outcome,
-        trace: traceOf(factsFromRow(row)),
+        trace: traceOf(row.id, factsFromRow(row)),
         bm25Rank,
         vectorRank,
         cosineSimilarity: cos,
@@ -2038,7 +2346,7 @@ export class ExperienceBank {
         ? scoredHits.slice(0, limit)
         : this.applyMmrDiversityMeta(scoredHits, limit, diversityLambda, activeVectorBucket);
     return selectedMeta.map((h) => ({
-      experience: metaRowToExperience(h.row),
+      experience: recalled(h.row),
       score: h.score,
       bm25Rank: h.bm25Rank,
       vectorRank: h.vectorRank,
@@ -2069,6 +2377,15 @@ export class ExperienceBank {
     }).map((idx) => pool[idx]!);
   }
 
+  private visibleIds(ids: readonly string[], visibility: EngramVisibility): Set<string> {
+    if (ids.length === 0) return new Set();
+    const { clauses, params } = buildExperienceFilter(this.db, "e", { ...visibility, onlyIds: ids });
+    const found = this.db.query<{ id: string }, SQLQueryBindings[]>(`
+      SELECT e.id FROM experiences e WHERE ${clauses.join(" AND ")}`
+    ).all(...params);
+    return new Set(found.map(r => r.id));
+  }
+
   recordOutcome(id: string, outcome: ExperienceOutcome, options: MarkOutcomeOptions = {}): ExperienceRecord | null {
     if (!isStringIn(outcome, EXPERIENCE_OUTCOMES)) throw new Error(`invalid outcome: ${String(outcome)}`);
     const existing = this.reads.getByIdMeta.get(id);
@@ -2092,8 +2409,53 @@ export class ExperienceBank {
       options.incrementUseCount === true ? normalizeSessionKey(options.sessionKey ?? `verify:${usedAt.slice(0, 10)}`) : null;
 
     let outcompeted: readonly string[] = [];
-    const reinforced = this.writeTransaction((): boolean => {
-      w.updateOutcome.run(outcome, nextConfidence, nextVerification, JSON.stringify(nextCitations), now, id);
+    let retiredLessons = false;
+    let membership = existing.internalized_in_snapshot;
+    const reinforced = this.writeTransaction((): boolean | null => {
+      if (options.visibility !== undefined) {
+        if (!this.visibleIds([id], options.visibility).has(id) ||
+            (options.visibility.allowEvidence && !options.visibility.allowEvidence({citations:nextCitations}))) return null;
+      }
+      const live = this.reads.getByIdMeta.get(id);
+      const managed = managedExperiment(existing.domain, existing.scope_key, existing.condition);
+      if (!live || live.domain !== existing.domain || live.scope_key !== existing.scope_key ||
+          live.sensitivity !== existing.sensitivity || live.condition !== existing.condition ||
+          live.recommendation !== existing.recommendation || live.verification !== existing.verification ||
+          live.outcome !== existing.outcome || live.citations_json !== existing.citations_json) {
+        if (managed && !options.visibility) throw new Error("experiment changed during evaluation");
+        return null;
+      }
+      if (managed) {
+        const retiring = outcome === "superseded" && nextVerification === existing.verification &&
+          nextCitations.length === existingCitations.length;
+        if (retiring && existing.sensitivity === "private" && existing.scope_key !== "sim-harnesses" &&
+            existing.outcome === "observed") {
+          // Resolve actual support before retiring the source. Never retire
+          // unrelated work, even if a note contains the same opaque tag.
+          const links = supportedLessonIds(this.db, {sourceCondition:existing.condition});
+          if (links.length > 0) {
+            this.db.query(`UPDATE experiences SET outcome = 'superseded', updated_at = ?
+                WHERE id IN (SELECT value FROM json_each(?))
+                  AND domain = 'harness-sim' AND scope_key = 'sim-harnesses'
+                  AND sensitivity = 'work' AND outcome = 'verified'`).run(now, JSON.stringify(links));
+            this.markLivedHour("sim-harnesses", now);
+            retiredLessons = true;
+          }
+        }
+        if (!retiring) {
+          if (existing.outcome !== "observed") throw new Error("experiment result is frozen");
+          requireCompletion(existing.verification, nextVerification, outcome, nextCitations);
+        }
+      }
+      // Retirement can be requested for a note whose original citations
+      // cannot be parsed. Never turn a withheld citation into an empty list.
+      const storedCitations = options.addCitations?.length ? JSON.stringify(nextCitations) : existing.citations_json;
+      membership = live.outcome !== outcome || live.verification !== nextVerification || live.citations_json !== storedCitations
+        ? this.invalidateMembership(live, now, options.visibility?.sensitivityCeiling, options.visibility?.allowEvidence)
+        : live.internalized_in_snapshot;
+      if (w.updateOutcome.run(outcome, nextConfidence, nextVerification, storedCitations, now, id).changes !== 1) {
+        throw new Error("experience changed during correction");
+      }
       w.deleteFts.run(id);
       w.insertFts.run(id, existing.domain, existing.scope_key, existing.condition, existing.recommendation, nextVerification);
       if (options.addCitations && options.addCitations.length > 0) w.indexSources(id, options.addCitations);
@@ -2105,6 +2467,10 @@ export class ExperienceBank {
       return true;
     })();
 
+    if (reinforced === null) return null;
+    // FTS contains no outcome. Frozen rows do not enter fuzzy dedup.
+    // Rebuild any already materialized vector metadata after a cascade.
+    if (retiredLessons) this.invalidateVectorCache();
     const sens = safeSensitivity(existing.sensitivity);
     this.upsertVectorCacheEntry(id, existing.domain, existing.scope_key, sens, outcome, nextConfidence, now, null);
     if (reinforced) this.syncEngramFacts([id, ...outcompeted]);
@@ -2122,7 +2488,7 @@ export class ExperienceBank {
       citations: nextCitations,
       confidence: nextConfidence,
       use_count: existing.use_count + (reinforced ? 1 : 0),
-      internalized_in_snapshot: existing.internalized_in_snapshot,
+      internalized_in_snapshot: membership,
       has_embedding: existing.has_embedding !== 0,
       created_at: existing.created_at,
       updated_at: now,
@@ -2168,7 +2534,7 @@ export class ExperienceBank {
 
   private interfereInTx(causeId: string, sessionKey: string, at: string): string[] {
     const cause = this.reads.getByIdFull.get(causeId);
-    if (cause === null) return [];
+    if (cause === null || isExperimentDomain(cause.domain)) return [];
     const w = this.writes;
     const own = similarityFeatures(cause);
     const scored: { readonly id: string; readonly similarity: number }[] = [];
@@ -2207,7 +2573,11 @@ export class ExperienceBank {
     if (ids.length > MAX_USE_IDS_PER_CALL) throw new RangeError(`at most ${MAX_USE_IDS_PER_CALL} engrams per use call`);
     const usedAt = requireValidDate(input.now ?? new Date()).toISOString();
     const touched = new Set<string>();
-    const result = this.writeTransaction(() => this.recordUseInTx(ids, sessionKey, usedAt, ceiling, touched))();
+    const result = this.writeTransaction(() => {
+      const allowed = this.visibleIds(ids, { sensitivityCeiling: ceiling ?? "private", allowEvidence:input.allowEvidence,
+        domain: input.domain ?? null, scopeKey: input.scopeKey ?? null });
+      return this.recordUseInTx(ids, sessionKey, usedAt, ceiling, touched, allowed);
+    })();
     this.syncEngramFacts([...result.reinforced, ...result.alreadyThisSession, ...touched]);
     return result;
   }
@@ -2218,13 +2588,14 @@ export class ExperienceBank {
     usedAt: string,
     ceiling: MemtSensitivity | undefined,
     outcompeted: Set<string>,
+    visible?: ReadonlySet<string>,
   ): RecordUseResult {
     const reinforced: string[] = [];
     const alreadyThisSession: string[] = [];
     const unknown: string[] = [];
     const present: string[] = [];
     const rowById = new Map<string, ExperienceMetaRow>();
-    const fetchedMeta = this.fetchMetaByIds(ids);
+    const fetchedMeta = this.fetchMetaByIds(visible ? ids.filter(id => visible.has(id)) : ids);
 
     for (const id of ids) {
       const row = fetchedMeta.get(id) ?? null;
@@ -2272,17 +2643,51 @@ export class ExperienceBank {
     };
   }
 
-  getTrace(id: string, now: Date = new Date()): EngramTrace | null {
-    const row = this.reads.factsById.get(id);
-    return row === null
-      ? null
-      : projectFacts(factsFromRow(row), this.livedClocks()(row.scope_key), requireValidDate(now).getTime(), this.engramParams);
+  /** A rejected neighbour cannot change the strength or rank of a visible
+   * trace. The cached fact counts are upper bounds. Only visit a real
+   * neighbourhood, never the whole registry or the vector column. */
+  private admittedFacts(id: string, facts: EngramFacts, allow?: EvidenceCheck): EngramFacts {
+    if (!allow || (!facts.linkCount && !facts.outcompeted)) return facts;
+    let linkCount = 0, outcompeted = 0;
+    using influences = this.db.prepare<{ competition: number; citations_json: string }, [string, string, string, string]>(`
+      WITH influences(neighbour, competition) AS (
+        SELECT target_id, 0 FROM engram_links WHERE source_id = ? AND relation != 'contradicts'
+        UNION ALL
+        SELECT source_id, 0 FROM engram_links WHERE target_id = ? AND relation != 'contradicts'
+        UNION ALL
+        SELECT DISTINCT i.cause_id, 1 FROM engram_interference i
+          JOIN engram_trace t ON t.experience_id = i.experience_id
+         WHERE i.experience_id = ? AND i.at > t.last_used_at
+      )
+      SELECT i.competition, o.citations_json FROM influences i
+        JOIN experiences o ON o.id = i.neighbour JOIN experiences e ON e.id = ?
+       WHERE ${influenceScopeSql("o")}`);
+    for (const row of influences.iterate(id, id, id, id)) {
+      if (!admitsEvidence(allow, row.citations_json)) continue;
+      if (row.competition) outcompeted++;
+      else linkCount++;
+    }
+    return { ...facts, linkCount, outcompeted };
   }
 
-  setStanding(id: string, standing: boolean, now: Date = new Date()): EngramTrace | null {
+  getTrace(id: string, now: Date = new Date(), allowEvidence?: EvidenceCheck): EngramTrace | null {
+    if (allowEvidence) {
+      if (!this.db.inTransaction) return this.db.transaction(() => this.getTrace(id, now, allowEvidence)).deferred();
+      const exp = this.reads.getByIdMeta.get(id);
+      if (!exp || !admitsEvidence(allowEvidence, exp.citations_json)) return null;
+    }
+    const row = this.reads.factsById.get(id);
+    return row === null ? null : projectFacts(
+      this.admittedFacts(id, factsFromRow(row), allowEvidence),
+      this.livedClocks()(row.scope_key), requireValidDate(now).getTime(), this.engramParams,
+    );
+  }
+
+  setStanding(id: string, standing: boolean, now: Date = new Date(), visibility?: EngramVisibility): EngramTrace | null {
     const at = requireValidDate(now).toISOString();
     const w = this.writes;
     const found = this.writeTransaction((): boolean => {
+      if (visibility !== undefined && !this.visibleIds([id], visibility).has(id)) return false;
       const row = this.reads.getByIdMeta.get(id);
       if (row === null) return false;
       w.setStanding.run(standing ? 1 : 0, id);
@@ -2291,7 +2696,7 @@ export class ExperienceBank {
     })();
     if (!found) return null;
     this.syncEngramFacts([id]);
-    return this.getTrace(id, now);
+    return visibility ? this.traceWithLinks(id, 1, visibility, now)?.trace ?? null : this.getTrace(id, now);
   }
 
   addLink(input: AddLinkInput): AddLinkResult | null {
@@ -2307,6 +2712,7 @@ export class ExperienceBank {
     const at = requireValidDate(input.now ?? new Date()).toISOString();
 
     const result = this.writeTransaction((): AddLinkResult | null => {
+      if (input.visibility !== undefined && this.visibleIds([sourceId, targetId], input.visibility).size !== 2) return null;
       const source = this.reads.getByIdMeta.get(sourceId);
       const target = this.reads.getByIdMeta.get(targetId);
       if (source === null || target === null) return null;
@@ -2318,22 +2724,35 @@ export class ExperienceBank {
     return result;
   }
 
-  linksOf(id: string, limit = 20, sensitivityCeiling?: MemtSensitivity): EngramLink[] {
-    if (!this.engramSchema) return [];
+  /** Check both ends before applying a limit. The count shown beside a
+   * trace uses the same visibility predicate as the listed edges. */
+  private scopedLinks(id: string, limit: number, visibility: EngramVisibility): { links: EngramLink[]; count: number } {
+    if (!this.engramSchema) return { links: [], count: 0 };
     const cap = clampInt(limit, 20, 1, MAX_LINKS_OF);
-    const allowed = allowedSensitivitiesForCeiling(sensitivityCeiling ?? "private");
-    const ph = sqlPlaceholders(allowed.length);
-    return this.db
-      .query<LinkRow, SQLQueryBindings[]>(
-        `SELECT l.source_id, l.target_id, l.relation, l.weight, l.formed_at, l.formed_by
-         FROM engram_links l
-         JOIN experiences s ON s.id = ?
-         JOIN experiences n ON n.id = CASE WHEN l.source_id = ? THEN l.target_id ELSE l.source_id END
-         WHERE (l.source_id = ? OR l.target_id = ?) AND s.sensitivity IN (${ph}) AND n.sensitivity IN (${ph})
-         ORDER BY l.weight DESC, l.formed_at ASC, l.source_id ASC, l.target_id ASC LIMIT ?`,
-      )
-      .all(id, id, id, id, ...allowed, ...allowed, cap)
-      .map(linkFromRow);
+    const { clauses, params } = buildExperienceFilter(this.db, "e", visibility);
+    const rows = this.db.query<LinkRow & { visible_count: number }, SQLQueryBindings[]>(`
+      WITH visible AS NOT MATERIALIZED (SELECT e.id FROM experiences e WHERE ${clauses.join(" AND ")})
+      SELECT l.source_id, l.target_id, l.relation, l.weight, l.formed_at, l.formed_by,
+             count(*) OVER () AS visible_count
+        FROM engram_links l JOIN visible s ON s.id=l.source_id JOIN visible n ON n.id=l.target_id
+       WHERE l.source_id = ? OR l.target_id = ?
+       ORDER BY l.weight DESC, l.formed_at ASC, l.source_id ASC, l.target_id ASC LIMIT ?`
+    ).all(...params, id, id, cap);
+    return { links: rows.map(linkFromRow), count: rows[0]?.visible_count ?? 0 };
+  }
+
+  linksOf(id: string, limit = 20, sensitivityCeiling?: MemtSensitivity): EngramLink[] {
+    return this.scopedLinks(id, limit, { sensitivityCeiling: sensitivityCeiling ?? "private" }).links;
+  }
+
+  traceWithLinks(id: string, limit: number, visibility: EngramVisibility, now = new Date()):
+    { trace: EngramTrace; links: EngramLink[] } | null {
+    if (!this.db.inTransaction) return this.db.transaction(() => this.traceWithLinks(id, limit, visibility, now)).deferred();
+    if (!this.visibleIds([id], visibility).has(id)) return null;
+    const trace = this.getTrace(id, now, visibility.allowEvidence);
+    if (trace === null) return null;
+    const { links, count } = this.scopedLinks(id, limit, visibility);
+    return { trace: { ...trace, linkCount: count }, links };
   }
 
   rebuildTraces(input: { readonly engramParams?: Partial<EngramParams> } = {}): { readonly rebuilt: number } {
@@ -2356,8 +2775,35 @@ export class ExperienceBank {
   }
 
   spreadActivation(input: SpreadActivationInput): ExperienceSearchHit[] {
+    if ((input.allowEvidence || input.domain?.trim() === HARNESS_EXPERIMENT_DOMAIN) && !this.db.inTransaction) {
+      return this.db.transaction(() => this.spreadActivation(input)).deferred();
+    }
     const ceiling = requireSensitivity(input.sensitivityCeiling);
-    const hits = [...input.hits];
+    const outcomes = input.outcomes ?? DEFAULT_SEARCH_OUTCOMES;
+    const scoped = input.domain?.trim() === HARNESS_EXPERIMENT_DOMAIN && Boolean(input.scopeKey?.trim());
+    if (outcomes.length === 0 || input.hits.length === 0) return [];
+    const { clauses: filters, params: filterParams } = buildExperienceFilter(this.db, "n", {
+      sensitivityCeiling: ceiling, allowEvidence:input.allowEvidence,
+      outcomes,
+      domain: input.domain ?? null,
+      scopeKey: input.scopeKey ?? null,
+    });
+    let hits = [...input.hits];
+    if (scoped || input.allowEvidence) {
+      // A caller can pass a hit from an earlier read. Recheck the seed,
+      // not just its neighbours, before it can activate another record.
+      hits = hits.filter(h => h.via === undefined && h.litBy === undefined);
+      const current = new Map(this.db.query<ExperienceMetaRow, SQLQueryBindings[]>(
+        `SELECT ${EXPERIENCE_META_COLS} FROM experiences e WHERE e.id IN (
+          SELECT n.id FROM experiences n WHERE n.id IN (SELECT value FROM json_each(?)) AND ${filters.join(" AND ")}
+         )`,
+      ).all(JSON.stringify(hits.map(h => h.experience.id)), ...filterParams).map(r => [r.id, recalled(r)]));
+      hits = hits.flatMap(hit => {
+        const original = hit.experience, fresh = current.get(original.id);
+        return fresh && original.domain === fresh.domain && original.scope_key === fresh.scope_key &&
+          fresh.verification===original.verification ? [{...hit,experience:fresh}] : [];
+      });
+    } else hits = hits.filter(h => !isExperimentDomain(h.experience.domain));
     const topScore = hits.reduce((max, h) => Math.max(max, h.score), 0);
     if (!this.engramSchema || hits.length === 0 || !(topScore > 0)) return hits;
     const params = resolveEngramParams(input.engramParams, this.engramParams);
@@ -2368,14 +2814,6 @@ export class ExperienceBank {
       contradicts: params.spreadContradictsWeight,
     };
 
-    const outcomes = input.outcomes ?? DEFAULT_SEARCH_OUTCOMES;
-    if (outcomes.length === 0) return hits;
-    const { clauses: filters, params: filterParams } = buildExperienceFilter("n", {
-      sensitivityCeiling: ceiling,
-      outcomes,
-      domain: input.domain ?? null,
-      scopeKey: input.scopeKey ?? null,
-    });
     const stmtLinks = this.db.query<{ id: string; relation: string; weight: number }, SQLQueryBindings[]>(
       `SELECT n.id AS id, l.relation AS relation, l.weight AS weight
        FROM engram_links l
@@ -2437,12 +2875,12 @@ export class ExperienceBank {
       const rootScore = Math.min(...litBy.map((root) => hits[directIndex.get(root)!]!.score));
       neighbours.push({
         hit: {
-          experience: metaRowToExperience(row),
+          experience: recalled(row),
           score: Math.min(n.activation * topScore, rootScore),
           bm25Rank: null,
           vectorRank: null,
           cosineSimilarity: null,
-          trace: projectFacts(factsFromRow(row), clockOf(row.scope_key), nowMs, params),
+          trace: projectFacts(this.admittedFacts(row.id, factsFromRow(row), input.allowEvidence), clockOf(row.scope_key), nowMs, params),
           via: "link",
           litBy: Object.freeze(litBy),
           activation: n.activation,
@@ -2476,10 +2914,10 @@ export class ExperienceBank {
       const batch = this.db
         .query<ConsolidateRow, SQLQueryBindings[]>(
           `SELECT ${CONSOLIDATE_COLS} FROM experiences e
-           WHERE e.sensitivity ${sensIn} AND e.outcome != 'superseded' AND e.domain <> ?
+           WHERE e.sensitivity ${sensIn} AND e.outcome != 'superseded' AND ${ordinaryDomainSql("e")}
            ORDER BY e.examined_at ASC, e.id ASC LIMIT ?`,
         )
-        .all(...allowed, HARNESS_EXPERIMENT_DOMAIN, Math.min(maxEngrams, CONSOLIDATE_MAX_ENGRAMS));
+        .all(...allowed, Math.min(maxEngrams, CONSOLIDATE_MAX_ENGRAMS));
       const stmtCandidates = this.db.query<ConsolidateRow, [string, string, string, string]>(
         `SELECT ${CONSOLIDATE_COLS} FROM experiences e
          WHERE e.domain = ? AND e.scope_key = ? AND e.sensitivity = ? AND e.id != ? AND e.outcome != 'superseded'
@@ -2573,30 +3011,37 @@ export class ExperienceBank {
 
   openQuestions(input: OpenQuestionsInput): EngramQuestion[] {
     const ceiling = requireSensitivity(input.sensitivityCeiling);
-    if (!this.engramSchema) return [];
+    // Consolidation queues ordinary memories only, just like questionWithin.
+    if (!this.engramSchema || isExperimentDomain(input.domain ?? "")) return [];
     const limit = clampInt(input.limit, 5, 1, MAX_OPEN_QUESTIONS);
-    const { clauses: expClauses, params } = buildExperienceFilter("e", {
-      sensitivityCeiling: ceiling,
-      excludeSuperseded: true,
-      domain: input.domain ?? null,
-      scopeKey: input.scopeKey ?? null,
+    const { clauses, params } = buildExperienceFilter(this.db, "e", {
+      sensitivityCeiling: ceiling, excludeSuperseded: true,
+      domain: input.domain ?? null, scopeKey: input.scopeKey ?? null,
     });
-    const clauses = ["q.status = 'open'", `q.surfaced_count < ${QUESTION_MAX_SURFACINGS}`, ...expClauses];
-    return this.db
-      .query<QuestionRow, SQLQueryBindings[]>(
-        `SELECT ${QUESTION_COLS} FROM engram_questions q JOIN experiences e ON e.id = q.experience_id
-         WHERE ${clauses.join(" AND ")} ORDER BY q.asked_at ASC, q.id ASC LIMIT ?`,
-      )
-      .all(...params, limit)
-      .map(questionFromRow);
+    // Visit only open questions. An unavailable source must never fill a
+    // slot, and unrelated citations in the bank do not need to be checked.
+    using rows = this.db.prepare<QuestionRow, SQLQueryBindings[]>(
+      `SELECT ${QUESTION_COLS} FROM engram_questions q JOIN experiences e ON e.id = q.experience_id
+       WHERE q.status = 'open' AND q.surfaced_count < ${QUESTION_MAX_SURFACINGS} AND ${clauses.join(" AND ")}
+       ORDER BY q.asked_at ASC, q.id ASC`,
+    );
+    const listed: EngramQuestion[] = [];
+    for (const row of rows.iterate(...params)) {
+      if (input.allowEvidence && !admitsEvidence(input.allowEvidence, row.citations_json)) continue;
+      listed.push(questionFromRow(row));
+      if (listed.length === limit) break;
+    }
+    return listed;
   }
 
   surfaceQuestion(input: SurfaceQuestionInput): EngramQuestion | null {
     const w = this.writes;
     return this.writeTransaction((): EngramQuestion | null => {
-      if (this.questionWithin(input.questionId, input.sensitivityCeiling) === null) return null;
+      if (this.questionWithin(input.questionId, input.sensitivityCeiling, input) === null) return null;
       if (w.surfaceQuestion.run(input.questionId).changes === 0) return null;
-      return this.questionWithin(input.questionId, input.sensitivityCeiling);
+      const shown = this.questionWithin(input.questionId, input.sensitivityCeiling, input);
+      if (shown === null) throw new Error("unknown engram question");
+      return shown;
     })();
   }
 
@@ -2612,14 +3057,16 @@ export class ExperienceBank {
     const outcompeted = new Set<string>();
 
     const result = this.writeTransaction((): AnswerQuestionResult => {
-      const question = this.questionWithin(input.questionId, input.sensitivityCeiling);
+      const question = this.questionWithin(input.questionId, input.sensitivityCeiling, input);
       if (question === null) throw new Error("unknown engram question");
       if (question.status !== "open") throw new Error(`engram question is ${question.status}`);
       const source = this.reads.getByIdFull.get(question.experienceId)!;
       this.markLivedHour(source.scope_key, at);
       const closeAndReload = (status: EngramQuestionStatus, v: EngramAnswerVerdict | null, includeSuperseded = false): EngramQuestion => {
         w.closeQuestion.run(status, at, v, question.id);
-        return this.questionWithin(question.id, input.sensitivityCeiling, { includeSuperseded })!;
+        const closed = this.questionWithin(question.id, input.sensitivityCeiling, { includeSuperseded, allowEvidence: input.allowEvidence });
+        if (closed === null) throw new Error("unknown engram question");
+        return closed;
       };
 
       if (verdict === "skip") return { question: closeAndReload("skipped", "skip") };
@@ -2647,13 +3094,15 @@ export class ExperienceBank {
             ? source.condition
             : boundedText(input.replacement.condition, "replacement.condition") || source.condition;
         const replacement = this.insertDerivedInTx(source, condition, recommendation, false, at);
-        w.supersede.run(at, source.id);
+        this.invalidateMembership(source, at, input.sensitivityCeiling, input.allowEvidence);
+        if (w.supersede.run(at, source.id).changes !== 1) throw new Error("experience changed during correction");
         this.upsertLinkInTx(replacement.id, source.id, "contradicts", ANSWER_LINK_WEIGHT, at, "answer");
         changedText = true;
         return { question: closeAndReload("answered", verdict, true), replacement, supersededId: source.id };
       }
       if (verdict === "no_longer_true") {
-        w.supersede.run(at, source.id);
+        this.invalidateMembership(source, at, input.sensitivityCeiling, input.allowEvidence);
+        if (w.supersede.run(at, source.id).changes !== 1) throw new Error("experience changed during correction");
         changedText = true;
         return { question: closeAndReload("answered", verdict, true), supersededId: source.id };
       }
@@ -2666,6 +3115,9 @@ export class ExperienceBank {
   }
 
   briefing(input: EngramBriefingInput): EngramBriefing {
+    if (!this.db.inTransaction) {
+      return this.db.transaction(() => this.briefing(input)).deferred();
+    }
     const ceiling = requireSensitivity(input.sensitivityCeiling);
     const maxChars = input.maxChars ?? BRIEFING_DEFAULT_CHARS;
     if (!Number.isSafeInteger(maxChars) || maxChars < BRIEFING_MIN_CHARS || maxChars > BRIEFING_MAX_CHARS) {
@@ -2678,11 +3130,13 @@ export class ExperienceBank {
     const clockOf = this.livedClocks();
     const domain = input.domain?.trim() ?? "";
     const scopeKey = input.scopeKey?.trim() ?? "";
-    const { clauses, params: filterParams } = buildExperienceFilter("e", {
+    const { clauses, params: filterParams } = buildExperienceFilter(this.db, "e", {
       sensitivityCeiling: ceiling,
       excludeSuperseded: true,
       domain,
       scopeKey,
+      allowEvidence: input.allowEvidence,
+      allowSupport: input.allow,
     });
     const where = clauses.join(" AND ");
     const rowsFor = (innerSql: string, limit: number): ExperienceHitRow[] =>
@@ -2698,10 +3152,10 @@ export class ExperienceBank {
         scopeKey: row.scope_key,
         sensitivity: safeSensitivity(row.sensitivity),
         outcome: row.outcome as ExperienceOutcome,
-        condition: row.condition,
+        condition: row.scope_key === "sim-harnesses" ? recalled(row).condition : row.condition,
         recommendation: row.recommendation,
         touchedAt: touchedAt(row),
-        state: projectFacts(factsFromRow(row), clockOf(row.scope_key), nowMs, this.engramParams).state,
+        state: projectFacts(this.admittedFacts(row.id, factsFromRow(row), input.allowEvidence), clockOf(row.scope_key), nowMs, this.engramParams).state,
       });
     const newestFirst = (a: ExperienceHitRow, b: ExperienceHitRow, key: (r: ExperienceHitRow) => string) =>
       key(b).localeCompare(key(a)) || compareIds(a.id, b.id);
@@ -2746,6 +3200,7 @@ export class ExperienceBank {
         sensitivityCeiling: ceiling,
         scopeKey: scopeKey || undefined,
         domain: domain || undefined,
+        allowEvidence: input.allowEvidence,
         limit: allow === undefined ? 1 : MAX_OPEN_QUESTIONS,
       }),
     );
@@ -2769,7 +3224,7 @@ export class ExperienceBank {
   private questionWithin(
     questionId: string,
     ceiling: MemtSensitivity,
-    opts?: { readonly includeSuperseded?: boolean },
+    opts?: { readonly includeSuperseded?: boolean; readonly allowEvidence?: EvidenceCheck | undefined },
   ): EngramQuestion | null {
     requireSensitivity(ceiling);
     if (!this.engramSchema) return null;
@@ -2778,10 +3233,11 @@ export class ExperienceBank {
     const row = this.db
       .query<QuestionRow, SQLQueryBindings[]>(
         `SELECT ${QUESTION_COLS} FROM engram_questions q JOIN experiences e ON e.id = q.experience_id
-         WHERE q.id = ? ${supersededClause}AND e.sensitivity IN (${sqlPlaceholders(allowed.length)})`,
+         WHERE q.id = ? ${supersededClause}AND ${ordinaryDomainSql("e")} AND e.sensitivity IN (${sqlPlaceholders(allowed.length)})`,
       )
       .get(questionId, ...allowed);
-    return row === null ? null : questionFromRow(row);
+    return row === null || (opts?.allowEvidence && !admitsEvidence(opts.allowEvidence, row.citations_json))
+      ? null : questionFromRow(row);
   }
 
   private insertDerivedInTx(
@@ -2818,7 +3274,12 @@ export class ExperienceBank {
   }
 
   getUninternalizedExperiences(filter: UninternalizedExperiencesFilter = {}): ExperienceRecord[] {
-    const { clauses, params } = buildExperienceFilter("e", omitUndefined({ sensitivityCeiling: filter.sensitivityCeiling, domain: filter.domain ?? null }));
+    if (filter.allowEvidence && !this.db.inTransaction) {
+      return this.db.transaction(() => this.getUninternalizedExperiences(filter)).deferred();
+    }
+    const { clauses, params } = buildExperienceFilter(this.db, "e", omitUndefined({
+      sensitivityCeiling: filter.sensitivityCeiling, domain: filter.domain ?? null, allowEvidence: filter.allowEvidence,
+    }));
     clauses.unshift("e.internalized_in_snapshot IS NULL", "e.outcome IN ('verified', 'observed')");
     if (filter.minConfidence !== undefined) {
       clauses.push("e.confidence >= ?");
@@ -2851,29 +3312,30 @@ export class ExperienceBank {
     const targets = expandSourceRefTargets(sourceRefs, true);
     if (targets.length === 0) return { purgedIds: [], purgedCount: 0 };
 
-    const toPurgeSet = new Set<string>();
-    if (this.hasSourcesTable()) {
-      for (const slice of chunked(targets)) {
-        for (const row of this.db
-          .query<{ experience_id: string }, string[]>(
-            `SELECT DISTINCT experience_id FROM experience_sources WHERE source_ref IN (${sqlPlaceholders(slice.length)})`,
-          )
-          .all(...slice)) {
-          toPurgeSet.add(row.experience_id);
+    const lookup = () => {
+      const toPurgeSet = new Set<string>();
+      if (this.hasSourcesTable()) {
+        for (const slice of chunked(targets)) {
+          for (const row of this.db
+            .query<{ experience_id: string }, string[]>(
+              `SELECT DISTINCT experience_id FROM experience_sources WHERE source_ref IN (${sqlPlaceholders(slice.length)})`,
+            )
+            .all(...slice)) {
+            toPurgeSet.add(row.experience_id);
+          }
+        }
+      } else {
+        const targetSet = new Set(targets);
+        for (const row of this.db.query<{ id: string; citations_json: string }, []>(
+          "SELECT id, citations_json FROM experiences WHERE citations_json != '[]'",
+        ).all()) {
+          if (parseStringArrayJson(row.citations_json).some((c) => normalizeSourceRefVariants(c).some((v) => targetSet.has(v)))) {
+            toPurgeSet.add(row.id);
+          }
         }
       }
-    } else {
-      const targetSet = new Set(targets);
-      for (const row of this.db.query<{ id: string; citations_json: string }, []>(
-        "SELECT id, citations_json FROM experiences WHERE citations_json != '[]'",
-      ).all()) {
-        if (parseStringArrayJson(row.citations_json).some((c) => normalizeSourceRefVariants(c).some((v) => targetSet.has(v)))) {
-          toPurgeSet.add(row.id);
-        }
-      }
-    }
-    if (toPurgeSet.size === 0) return { purgedIds: [], purgedCount: 0 };
-
+      return toPurgeSet;
+    };
     const w = this.writes;
     const prevSecureDelete = this.db.query<{ secure_delete: number }, []>("PRAGMA secure_delete").get()?.secure_delete ?? 0;
     this.db.exec("PRAGMA secure_delete = ON");
@@ -2883,12 +3345,17 @@ export class ExperienceBank {
     let toPurge: string[];
     try {
       toPurge = this.writeTransaction((): string[] => {
+        const toPurgeSet = lookup();
+        if (toPurgeSet.size === 0) return [];
+        const dependents = erasureDependents(this.db);
         const ids = [...toPurgeSet];
         for (let i = 0; i < ids.length; i += 1) {
-          for (const lesson of w.lessonsOf.all(ids[i]!)) {
-            if (!toPurgeSet.has(lesson.id)) {
-              toPurgeSet.add(lesson.id);
-              ids.push(lesson.id);
+          const current = ids[i]!;
+          const copied = w.lessonsOf.all(current).map(row => row.id);
+          for (const child of copied.concat(dependents(current))) {
+            if (!toPurgeSet.has(child)) {
+              toPurgeSet.add(child);
+              ids.push(child);
             }
           }
         }
@@ -2903,7 +3370,15 @@ export class ExperienceBank {
           for (const row of w.neighbours.all(id, id)) neighbours.add(row.id);
           if (this.engramSchema) for (const row of w.outcompetedBy.all(id)) neighbours.add(row.id);
           w.deleteExp.run(id);
-          w.deleteFts.run(id);
+        }
+        // FTS ids aren't indexed. Delete one set instead of scanning the
+        // entire posting store once per derivative. Bun's change count also
+        // includes FK cascades, so verify the actual postcondition.
+        const removed = JSON.stringify(ids);
+        this.db.query("DELETE FROM experiences_fts WHERE id IN (SELECT value FROM json_each(?))").run(removed);
+        if (this.db.query(`SELECT 1 FROM experiences WHERE id IN (SELECT value FROM json_each(?1))
+            UNION ALL SELECT 1 FROM experiences_fts WHERE id IN (SELECT value FROM json_each(?1)) LIMIT 1`).get(removed)) {
+          throw new Error("experience purge did not remove the record");
         }
         if (this.engramSchema) {
           const dropHours = this.db.query<unknown, [string]>(
@@ -2916,7 +3391,7 @@ export class ExperienceBank {
         return ids;
       })();
     } finally {
-      if (prevSecureDelete === 0) this.db.exec("PRAGMA secure_delete = OFF");
+      if (prevSecureDelete !== 1) this.db.exec(prevSecureDelete ? "PRAGMA secure_delete = FAST" : "PRAGMA secure_delete = OFF");
     }
 
     for (const id of toPurge) {
@@ -2938,8 +3413,28 @@ export class ExperienceBank {
     return row === null ? null : metaRowToExperience(row);
   }
 
-  listExperiences(filter: { readonly domain?: string; readonly sensitivityCeiling?: MemtSensitivity; readonly limit?: number } = {}): ExperienceRecord[] {
-    const { clauses, params } = buildExperienceFilter("e", omitUndefined({ sensitivityCeiling: filter.sensitivityCeiling, domain: filter.domain ?? null }));
+  listExperienceDomains(filter: Pick<SearchExperiencesInput, "allowEvidence" | "sensitivityCeiling" | "limit">): string[] {
+    if (filter.allowEvidence && !this.db.inTransaction) {
+      return this.db.transaction(() => this.listExperienceDomains(filter)).deferred();
+    }
+    const { clauses, params } = buildExperienceFilter(this.db, "e", {
+      sensitivityCeiling: filter.sensitivityCeiling, allowEvidence: filter.allowEvidence,
+    });
+    return this.db.query<{ domain: string }, SQLQueryBindings[]>(
+      `SELECT DISTINCT e.domain FROM experiences e WHERE ${clauses.join(" AND ")} ORDER BY e.domain LIMIT ?`,
+    ).all(...params, clampInt(filter.limit, 64, 1, 1000)).map(row => row.domain);
+  }
+
+  listExperiences(filter: Partial<Pick<SearchExperiencesInput,
+    "allowEvidence" | "domain" | "sensitivityCeiling" | "outcomes" | "limit"
+  >> = {}): ExperienceRecord[] {
+    if (filter.allowEvidence && !this.db.inTransaction) {
+      return this.db.transaction(() => this.listExperiences(filter)).deferred();
+    }
+    const { clauses, params } = buildExperienceFilter(this.db, "e", omitUndefined({
+      sensitivityCeiling: filter.sensitivityCeiling, domain: filter.domain ?? null,
+      allowEvidence: filter.allowEvidence, outcomes: filter.outcomes,
+    }));
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     return this.db
       .query<ExperienceMetaRow, SQLQueryBindings[]>(
@@ -2949,8 +3444,17 @@ export class ExperienceBank {
       .map(metaRowToExperience);
   }
 
-  countExperiences(filter: { readonly sensitivityCeiling?: MemtSensitivity } = {}): ExperienceCountStats {
-    const { clauses, params } = buildExperienceFilter("e", omitUndefined({ sensitivityCeiling: filter.sensitivityCeiling }));
+  countExperiences(filter: {
+    readonly sensitivityCeiling?: MemtSensitivity;
+    readonly allowEvidence?: EvidenceCheck;
+  } = {}): ExperienceCountStats {
+    if (filter.allowEvidence && !this.db.inTransaction) {
+      return this.db.transaction(() => this.countExperiences(filter)).deferred();
+    }
+    const { clauses, params } = buildExperienceFilter(this.db, "e", omitUndefined({
+      sensitivityCeiling: filter.sensitivityCeiling, allowEvidence: filter.allowEvidence,
+      excludeSuperseded: filter.allowEvidence !== undefined,
+    }));
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const row = this.db
       .query<{ total: number; verified: number | null; observed: number | null; failed: number | null; uninternalized: number | null }, SQLQueryBindings[]>(

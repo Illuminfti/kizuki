@@ -5,21 +5,24 @@ import { OWNER } from "../agents";
 import { authorize, sensitivity, SENSITIVITY_ORDER } from "../agents";
 import type { AuditDenial, AuditItem, Grant, Sensitivity, Servable } from "../agents";
 import type { IdentityLink } from "../claims/identity";
-import { getClaim } from "../claims/store";
+import { getClaim, liveClaimFacts, type ClaimReadFacts } from "../claims/store";
+import { raiseSensitivity } from "../contracts/event";
+import type { SourceGrantLookup } from "../ledger/source-grants";
+import type { ServeContext } from "./types";
 import { classesOfEvents } from "../ledger/event-classes";
 import { claimReadSql } from "../claims/read-scope";
 import type { Claim } from "../contracts/proposal";
 import { isAuthorityTier } from "../contracts/proposal";
 import { isRfc3339 } from "../util/time";
 import { asTaint } from "./canon";
-import { eventDecision, readServableEvents } from "./ledger";
+import { eventDecision, readServableEvents, readSourceFloorsBatch } from "./ledger";
 import type { ServableEvent } from "./ledger";
 
 // Match the public proposal evidence budget; imported rows fail closed too.
 const MAX_EVIDENCE_IDS = 64;
 const MAX_EVIDENCE_ID_CHARS = 128;
 
-function validLifecycle(claim: Claim): boolean {
+function validLifecycle(claim: ClaimReadFacts): boolean {
   if (claim.status === "live") {
     return claim.retracted_at === null && claim.superseded_by === null;
   }
@@ -35,6 +38,87 @@ export function claimPublicationFingerprint(claim: Claim): string {
 }
 
 export interface ClaimPublication { id: string; fingerprint: string; sensitivity: Sensitivity }
+
+// A derived claim may have been explicitly declassified. Check total live
+// provenance, not permission to read the underlying source text.
+function claimDenial(
+  claim: ClaimReadFacts,
+  grant: Grant,
+  label: Sensitivity | null,
+  classes: readonly string[],
+  event: (id: string) => ServableEvent | null,
+): AuditDenial["reason"] | undefined {
+  const type = claim.frontmatter["type"];
+  const item: Servable = {
+    id: claim.claim_id,
+    sensitivity: label,
+    ...(typeof type === "string" ? { type } : {}),
+    subjects: claim.subject === null ? claim.subjects : [claim.subject],
+    occurred_at: claim.valid_from,
+    // A claim carries the classes of the events it cites.
+    classes,
+  };
+  const decision = authorize(grant, item);
+
+  let reason = decision.allow ? undefined : decision.reason;
+  if (reason === undefined && asTaint(claim.taint) === null) reason = "missing_taint";
+  if (reason === undefined && (!isAuthorityTier(claim.authority) ||
+      !Number.isFinite(claim.confidence) || !validLifecycle(claim))) reason = "held";
+  if (reason === undefined && (claim.provenance.length === 0 || claim.provenance.length > MAX_EVIDENCE_IDS ||
+      !claim.provenance.every((id) => {
+        if (id.length > MAX_EVIDENCE_ID_CHARS) return false;
+        const source = event(id);
+        return source !== null && sensitivity(source.sensitivity) !== null;
+      }))) reason = "held";
+  return reason;
+}
+
+/** Count only after SQL scope and the same residual checks as canRead.
+ * All memoization is bounded to one batch and one current read transaction.
+ * The cap applies to admitted claims, never to the first N candidates. */
+export function countReadableLiveClaims(ctx: ServeContext, limit: number, grantOf: SourceGrantLookup): number {
+  if (!Number.isSafeInteger(limit) || limit < 1 || !ctx.db.inTransaction) throw new TypeError("expected bounded claim snapshot");
+  const grant = ctx.principal.grant;
+  const source = { owner: ctx.principal.kind === "owner", purpose: ctx.sourcePurpose ?? "recall", grantOf };
+  const scope = { grant, source, ...(ctx.selection === undefined ? {} : { selection: ctx.selection }) };
+  let count = 0;
+  let references = 0;
+  const batch: ClaimReadFacts[] = [];
+  function flush() {
+    if (batch.length === 0) return;
+    const ids = [...new Set(batch.flatMap(claim => claim.provenance))];
+    const events = readServableEvents(ctx.db, ids);
+    const floors = readSourceFloorsBatch(ctx, ids, grantOf);
+    const event = (id: string) => events.get(id) ?? null;
+    for (const claim of batch) {
+      let label = sensitivity(claim.sensitivity);
+      if (label === null) continue;
+      const classes: string[] = [];
+      for (const id of claim.provenance) {
+        const floor = floors.get(id);
+        const facts = event(id);
+        if (floor === undefined || facts === null || facts.event_id !== id) {
+          label = null;
+          break;
+        }
+        label = raiseSensitivity(label, floor);
+        if (facts.classes !== undefined) classes.push(...facts.classes);
+      }
+      if (label === null || claimDenial(claim, grant, label, classes, event) !== undefined) continue;
+      if (++count === limit) break;
+    }
+    batch.length = 0;
+    references = 0;
+  }
+  for (const claim of liveClaimFacts(ctx.db, scope)) {
+    batch.push(claim);
+    references += claim.provenance.length;
+    if (batch.length >= Math.min(256, limit - count) || references >= 2_000) flush();
+    if (count === limit) return count;
+  }
+  flush();
+  return count;
+}
 
 /** One call's policy snapshot. Neither source text nor denied names escape. */
 export function claimReader(db: Database, grant: Grant, sourceScope: SourceReadScope = { owner: grant === OWNER.grant, purpose: "recall" }, selection?: EvidenceSelection) {
@@ -70,30 +154,10 @@ export function claimReader(db: Database, grant: Grant, sourceScope: SourceReadS
     ).get(claim.claim_id);
     // Storage's legacy null-to-private decode is not permission to serve an
     // unstamped row, even to the owner.
-    const type = claim.frontmatter["type"];
-    const item: Servable = {
-      id: claim.claim_id,
-      sensitivity: raw?.sensitivity === "public" || raw?.sensitivity === "personal" || raw?.sensitivity === "private" ? sourceSensitivity(db, claim.provenance, raw.sensitivity) : raw?.sensitivity,
-      ...(typeof type === "string" ? { type } : {}),
-      subjects: claim.subject === null ? claim.subjects : [claim.subject],
-      occurred_at: claim.valid_from,
-      // A claim carries the classes of the events it cites.
-      classes: classesOfEvents(db, claim.provenance),
-    };
-    const decision = authorize(grant, item);
-    if (item.sensitivity === "public" || item.sensitivity === "personal" || item.sensitivity === "private") claim.sensitivity = item.sensitivity;
-    let reason = decision.allow ? undefined : decision.reason;
-    if (reason === undefined && asTaint(claim.taint) === null) reason = "missing_taint";
-    if (reason === undefined && (!isAuthorityTier(claim.authority) ||
-        !Number.isFinite(claim.confidence) || !validLifecycle(claim))) reason = "held";
-    if (reason === undefined && (claim.provenance.length === 0 || claim.provenance.length > MAX_EVIDENCE_IDS ||
-        !claim.provenance.every((id) => {
-          const source = event(id);
-          return source !== null && sensitivity(source.sensitivity) !== null;
-        }))) reason = "held";
-    // A derived claim may be explicitly declassified by owner correction.
-    // Validate total live provenance, but do not require permission to read
-    // the source text: it is not part of this projection.
+    const stored = sensitivity(raw?.sensitivity);
+    const label = stored === null ? null : sourceSensitivity(db, claim.provenance, stored);
+    if (label !== null) claim.sensitivity = label;
+    const reason = claimDenial(claim, grant, label, classesOfEvents(db, claim.provenance), event);
     if (reason !== undefined) denied.set(claim.claim_id, { id: claim.claim_id, reason });
     decisions.set(claim.claim_id, reason === undefined);
     if (reason === undefined) readableClaims.set(claim.claim_id, claim);

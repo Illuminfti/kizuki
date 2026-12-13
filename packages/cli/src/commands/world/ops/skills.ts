@@ -1,7 +1,7 @@
-import { isWorldWireToken, type ProcedureCard, type SkillCard, type FrameworkCard, type OutcomeCard } from "@kizuki/core/world";
+import type { ProcedureCard, SkillCard, FrameworkCard, OutcomeCard } from "@kizuki/core/world";
 import { clean } from "../../../output";
 import { relationLines } from "./relation-render";
-import { KNOWN_OPTIONS, KNOWN_BOUNDS, temporalInput, coverageLine, CURRENT } from "./shared";
+import { isWorldWireToken, KNOWN_OPTIONS, KNOWN_BOUNDS, temporalInput, coverageLine, CURRENT } from "./shared";
 import { findQuestionsCli } from "./question";
 import type { WorldCliOp } from "./types";
 function objectInput(kind: string): Pick<WorldCliOp, "usage" | "options" | "bounds" | "buildInput"> {

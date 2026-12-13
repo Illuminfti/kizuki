@@ -7,11 +7,12 @@ import { randomUUID } from 'node:crypto';
 import { ServeError, SourceGrantError, UndoError, WorldViewError, CanonRecoveryError, getCanonReceipt, inspectCanonRecovery, OWNER, getClaimsEpoch, sourcePolicyEpoch, getCheckpoint, inspectCheckpoints, initAgents, inspectSourceGrant, installServeService, queryServeService, readServeIntent, readVaultId, listCanonReceipts, listConnections, loadConfiguredRetrieval, loadEmbeddingSelection, resumeSourceRevocation, revokeSourceGrant, runBackfill, runSync, runRail, serveSearch, setSourceGrant, undoReceipt, withDeadline } from '@kizuki/core';
 import type { Checkpoint, Connector, SourceGrantPolicy, ServeContext } from '@kizuki/core';
 import { activeWorldOps, worldOpInputKeys, serveWorldView } from '@kizuki/core/world';
-import { ExperienceBank, HARNESS_EXPERIMENT_DOMAIN, SnapshotCustodyRegistry, allowedSensitivitiesForCeiling, loadMemtConfig, isMemtSensitivity, EXPERIENCE_OUTCOMES, type EngramTrace, type ExperienceOutcome, type ExperienceRecord, type MemtSensitivity } from '@kizuki/memt';
+import { createEngramEvidenceAuthorizer } from '@kizuki/core/internal';
+import { ExperienceBank, SnapshotCustodyRegistry, registryIdentity, withReadOnlyBank, loadMemtConfig, isMemtSensitivity, EXPERIENCE_OUTCOMES, type EngramTrace, type ExperienceOutcome, type ExperienceRecord, type MemtSensitivity } from '@kizuki/memt';
 import { createGmailConnector, inspectGmailState, assertSameGmailIdentity } from '@kizuki/connector-gmail';
 import { createGoogleCalendarConnector, inspectGoogleCalendarState, assertSameGoogleCalendarIdentity } from '@kizuki/connector-google-calendar';
 import { inspectXApiState } from '@kizuki/connectors';
-import { withReadVault, withVault, resolveVault } from '../context';
+import { withReadVault, withVault, resolveVault, type ReadVaultContext } from '../context';
 import { configPath, readConfig } from '../config';
 import { closeHostConnector, DuplicateSourceError, enrollHostConnection, enrollSignedInConnection, listHostConnections, loadConnector, selectConnection } from '../connections';
 import { gmailClient, gmailFields, gmailRequiredFields, openGmailBrowser, type GmailFactory } from '../gmail';
@@ -144,30 +145,6 @@ function optionalFilterText(value: unknown, max: number): string {
     if (typeof value !== 'string' || value.length > max || /[\x00-\x1f\x7f]/.test(value)) throw new AppFailure('invalid_request');
     return value.trim();
 }
-function parseMemtCitations(raw: string): string[] {
-    if (raw === '[]' || raw.length === 0) return [];
-    try {
-        const parsed: unknown = JSON.parse(raw);
-        if (Array.isArray(parsed)) return parsed.filter((item): item is string => typeof item === 'string');
-    } catch { /* Treat malformed citation JSON as empty rather than crashing read inspection. */ }
-    return [];
-}
-interface MemtExperienceSqlRow {
-    id: string;
-    domain: string;
-    scope_key: string;
-    sensitivity: string;
-    condition: string;
-    recommendation: string;
-    verification: string;
-    outcome: string;
-    citations_json: string;
-    confidence: number;
-    use_count: number;
-    internalized_in_snapshot: string | null;
-    has_embedding: number;
-    updated_at: string;
-}
 function projectEngramTrace(trace: EngramTrace): AppMemtEngramTrace {
     return {
         state: trace.state,
@@ -181,11 +158,7 @@ function projectEngramTrace(trace: EngramTrace): AppMemtEngramTrace {
         link_count: trace.linkCount,
     };
 }
-function traceOf(bank: ExperienceBank, id: string): { trace?: AppMemtEngramTrace } {
-    const trace = bank.getTrace(id);
-    return trace === null ? {} : { trace: projectEngramTrace(trace) };
-}
-function projectMemtExperience(record: ExperienceRecord, score: number, trace: EngramTrace): AppMemtExperienceItem {
+function projectMemtExperience(record: ExperienceRecord, trace: EngramTrace | null, score?: number): AppMemtExperienceItem {
     return {
         id: record.id,
         domain: record.domain,
@@ -201,8 +174,8 @@ function projectMemtExperience(record: ExperienceRecord, score: number, trace: E
         internalized_in_snapshot: record.internalized_in_snapshot,
         has_embedding: record.has_embedding,
         updated_at: record.updated_at,
-        ...(Number.isFinite(score) ? { score } : {}),
-        trace: projectEngramTrace(trace),
+        ...(score !== undefined && Number.isFinite(score) ? { score } : {}),
+        ...(trace === null ? {} : { trace: projectEngramTrace(trace) }),
     };
 }
 /** Strictly read-only, zero-network MemT status projection; never creates registry.sqlite or discloses paths/URLs/keys. */
@@ -261,87 +234,37 @@ function inspectAppMemtStatus(vaultPath: string, env: Record<string, string | un
 }
 /** Strictly read-only, zero-network MemT experience list and search; never creates registry.sqlite. */
 function inspectAppMemtExperiences(
-    vaultPath: string,
+    { db, vaultPath }: ReadVaultContext,
     env: Record<string, string | undefined>,
     input: { query: string; domain: string; outcome: 'all' | ExperienceOutcome; ceiling: MemtSensitivity; limit: number },
 ): AppMemtExperiencesResponse {
-    let config: ReturnType<typeof loadMemtConfig>;
-    try { config = loadMemtConfig(vaultPath, env); }
-    catch { throw new AppFailure('unavailable'); }
-    const mode: 'list' | 'search' = input.query.length > 0 ? 'search' : 'list';
-    if (!existsSync(config.registryPath)) {
-        return { experiences: [], domains: [], truncated: false, mode };
-    }
-    const outcomes: readonly ExperienceOutcome[] = input.outcome === 'all' ? EXPERIENCE_OUTCOMES : [input.outcome];
-    let db: Database | null = null;
+    const mode: AppMemtExperiencesResponse['mode'] = input.query ? 'search' : 'list';
     try {
-        db = new Database(config.registryPath, { readonly: true });
-        const allowed = allowedSensitivitiesForCeiling(input.ceiling);
-        const domains = db.query<{ domain: string }, string[]>(
-            `SELECT DISTINCT domain FROM experiences WHERE domain <> ? AND sensitivity IN (${allowed.map(() => '?').join(', ')}) ORDER BY domain ASC LIMIT 64`,
-        ).all(HARNESS_EXPERIMENT_DOMAIN, ...allowed).map(row => row.domain);
-        const bank = new ExperienceBank({ db });
-        if (mode === 'search') {
-            const hits = bank.searchExperiences({
-                query: input.query,
-                sensitivityCeiling: input.ceiling,
+        const { registryPath } = loadMemtConfig(vaultPath, env);
+        if (registryIdentity(registryPath) === null) return { experiences: [], domains: [], truncated: false, mode };
+        return db.transaction(() => withReadOnlyBank(registryPath, bank => {
+            const allowEvidence = createEngramEvidenceAuthorizer({ db, vaultPath, principal: OWNER, sourcePurpose: 'recall' });
+            const visibility = { sensitivityCeiling: input.ceiling, allowEvidence };
+            const domains = bank.listExperienceDomains({ ...visibility, limit: 64 });
+            const filter = {
+                ...visibility,
                 ...(input.domain ? { domain: input.domain } : {}),
-                outcomes,
+                outcomes: input.outcome === 'all' ? EXPERIENCE_OUTCOMES : [input.outcome],
                 limit: input.limit + 1,
-            });
+            };
+            const hits = mode === 'search'
+                ? bank.searchExperiences({ ...filter, query: input.query })
+                : bank.listExperiences(filter).map(experience => ({
+                    experience, trace: bank.getTrace(experience.id, undefined, allowEvidence), score: undefined,
+                }));
             return {
-                experiences: hits.slice(0, input.limit).map(hit => projectMemtExperience(hit.experience, hit.score, hit.trace)),
+                experiences: hits.slice(0, input.limit).map(hit => projectMemtExperience(hit.experience, hit.trace, hit.score)),
                 domains,
                 truncated: hits.length > input.limit,
                 mode,
             };
-        }
-        const clauses: string[] = [
-            'e.domain <> ?',
-            `e.sensitivity IN (${allowed.map(() => '?').join(', ')})`,
-            `e.outcome IN (${outcomes.map(() => '?').join(', ')})`,
-        ];
-        const params: (string | number)[] = [HARNESS_EXPERIMENT_DOMAIN, ...allowed, ...outcomes];
-        if (input.domain) {
-            clauses.push('e.domain = ?');
-            params.push(input.domain);
-        }
-        const rows = db.query<MemtExperienceSqlRow, (string | number)[]>(
-            `SELECT e.id, e.domain, e.scope_key, e.sensitivity, e.condition, e.recommendation,
-                    e.verification, e.outcome, e.citations_json, e.confidence, e.use_count,
-                    e.internalized_in_snapshot,
-                    (e.embedding IS NOT NULL AND length(e.embedding) > 0) AS has_embedding,
-                    e.updated_at
-             FROM experiences e
-             WHERE ${clauses.join(' AND ')}
-             ORDER BY e.updated_at DESC
-             LIMIT ?`,
-        ).all(...params, input.limit + 1);
-        return {
-            experiences: rows.slice(0, input.limit).map(row => ({
-                id: row.id,
-                domain: row.domain,
-                scope_key: row.scope_key,
-                sensitivity: isMemtSensitivity(row.sensitivity) ? row.sensitivity : 'private',
-                condition: row.condition,
-                recommendation: row.recommendation,
-                verification: row.verification,
-                outcome: row.outcome as ExperienceOutcome,
-                confidence: row.confidence,
-                use_count: row.use_count,
-                citations: parseMemtCitations(row.citations_json),
-                internalized_in_snapshot: row.internalized_in_snapshot,
-                has_embedding: row.has_embedding !== 0,
-                updated_at: row.updated_at,
-                ...traceOf(bank, row.id),
-            })),
-            domains,
-            truncated: rows.length > input.limit,
-            mode,
-        };
-    } catch {
-        throw new AppFailure('unavailable');
-    } finally { db?.close(); }
+        })).deferred();
+    } catch { throw new AppFailure('unavailable'); }
 }
 const fullFields = ['text', 'subjects', 'metadata', 'attachments'];
 export function createAppHost(baseIo: CliIo, deps: AppHostDeps = {}, options: { noService?: boolean } = {}) {
@@ -578,7 +501,7 @@ export function createAppHost(baseIo: CliIo, deps: AppHostDeps = {}, options: { 
             const rawCeiling = input.ceiling === undefined ? 'private' : input.ceiling;
             if (!isMemtSensitivity(rawCeiling)) throw new AppFailure('invalid_request');
             const count = limit(input.limit);
-            return readContext(async ctx => inspectAppMemtExperiences(ctx.vaultPath, baseIo.env, {
+            return readContext(async ctx => inspectAppMemtExperiences(ctx, baseIo.env, {
                 query,
                 domain,
                 outcome: rawOutcome as 'all' | ExperienceOutcome,

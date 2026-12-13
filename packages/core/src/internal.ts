@@ -41,9 +41,11 @@ export { CANON_RECOVERY_RESOLUTIONS_PATH, readCanonRecoveryResolutions } from ".
 export type { CanonRecoveryResolutionRecord } from "./canon/stage-recovery";
 export { trimServingCaches } from "./serving/canon";
 export { packetTokens } from "./serving/packet-tokenizer";
-export { createEngramEvidenceAuthorizer } from "./serving/engram-auth";
+export { collectCanonSummaries, createEngramEvidenceAuthorizer } from "./serving/engram-auth";
 export type { EngramAuthCandidate } from "./serving/engram-auth";
-export type { MemtHealthSnapshot } from "./serving/types";
+export { guardLedgerRead } from "./serving/gate";
+export { observeRecallSearch } from "./serving/search";
+export { sameServingAuthority, type MemtHealthSnapshot } from "./serving/types";
 export {
   MemoryHistoryError,
   createMemorySnapshot,

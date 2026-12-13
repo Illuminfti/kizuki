@@ -91,7 +91,7 @@ describe("a command-line spec builds only the keys its core operation takes", ()
     ["--known-at", "2030-01-01T00:00:00.000Z"],
     ["--valid-at", "2030-01-01T00:00:00.000Z"],
   ]);
-  test("every key built is one the operation names, and every required key is built", () => {
+  test("every key built is one the operation names, and every required key is built", async () => {
     for (const entry of WORLD_CLI_OPS) {
       if (entry.cli === null) continue;
       const op = WORLD_OPS.find((candidate) => candidate.name === entry.name)!;
@@ -99,7 +99,7 @@ describe("a command-line spec builds only the keys its core operation takes", ()
       const options = new Map(entry.cli.options.filter(option => option !== "--snapshot").map((option) => [option, samples.get(option) ?? "x"]));
       if (entry.name === "observation") options.delete("--observation");
       if (entry.name === "diff") { options.set("--of-operation", "situation"); options.set("--prior-view", SAMPLE_TOKEN); }
-      const built = entry.cli.buildInput(options);
+      const built = await entry.cli.buildInput(options);
       expect(built, entry.name).not.toBeNull();
       const keys = Object.keys(built!);
       const allowed = worldOpInputKeys(op);

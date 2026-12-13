@@ -31,6 +31,22 @@ function storeSchemaCache(db: Database, sv: number, inTx: boolean): SchemaCache 
   return fresh;
 }
 
+// Health traverses the same source, class and support tables for every
+// admitted page. This only wraps pure synchronous reads in an already
+// pinned transaction. Never publish an inventory to another call, a
+// writer, a retry, or even a later projection on the same connection.
+const projections = new WeakMap<Database, Map<string, boolean>>();
+
+export function withTableSnapshot<T>(db: Database, project: () => T): T {
+  if (!db.inTransaction || projections.has(db)) return project();
+  projections.set(db, new Map());
+  try {
+    return project();
+  } finally {
+    projections.delete(db);
+  }
+}
+
 /**
  * Cached prepared lookup: one SQL string, used on the hot path. Runs directly
  * against SQLite's in-memory schema table (no connection-level `schema_version`
@@ -38,13 +54,18 @@ function storeSchemaCache(db: Database, sv: number, inTx: boolean): SchemaCache 
  * cache-miss query-count delta for a scoped reader.
  */
 export function tableExists(db: Database, name: string): boolean {
-  return (
+  const snapshot = projections.get(db);
+  const known = snapshot?.get(name);
+  if (known !== undefined) return known;
+  const found = (
     db
       .query<{ name: string }, [string]>(
         "SELECT name FROM pragma_table_list(?1) WHERE schema = 'main' AND name = ?1 AND type <> 'view' AND name <> 'sqlite_schema'",
       )
       .get(name) !== null
   );
+  snapshot?.set(name, found);
+  return found;
 }
 
 /** Prepare, read one row, finalize. Migrate/assert SQL must not fill Bun's query cache. */

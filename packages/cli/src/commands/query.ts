@@ -96,7 +96,10 @@ export const queryCommand: Command = {
           ? await contractTools!.serveV2(serve, "search", request, contract)
           : await useDaemon.searchV2(request, contract);
         if ("assertCurrent" in ctx) ctx.assertCurrent();
-        const served = (envelope.data as { degraded?: string[] } | null)?.degraded ?? [];
+        // V2 search exposes bounded gaps. Keep structured results on their
+        // existing wire contract and surface the same gaps to text callers.
+        const served = parsed.flags.has("--json") ? [] :
+          (envelope.data as { gaps?: readonly string[] } | null)?.gaps ?? [];
         const degraded = [...new Set([...(freshness?.degraded ?? []), ...served, ...extraDegraded])];
         if (degraded.length > 0) io.err(`degraded=${degraded.join(",")}`);
         if (parsed.flags.has("--json")) {

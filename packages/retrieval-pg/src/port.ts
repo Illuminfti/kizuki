@@ -36,8 +36,9 @@ import { WriterLease } from "./lease";
 import type { LeaseReceipt } from "./lease";
 import { removeOwnedGeneration, validateOwnedGeneration } from "./owned-generation";
 import { MAX_WALK_DEPTH, candidateFromDoc, finalizeRecipe, hitsFromCandidates, walkNeighbors } from "./rank";
-import { SqlStore, canonical } from "./sql-store";
+import { SqlStore, canonical, checkChunkLayout, chunkContentHash, chunkLayoutDigest, type IncomingDocument } from "./sql-store";
 import type { CandidateRow, PendingRow } from "./sql-store";
+import type { SqlExecutor } from "./worker-database";
 import { ChunkLimitError, chunkDocument, engineMismatch } from "./store";
 import type { EmbedCheckpoint, EngineJson } from "./store";
 import { assertNoStoreTransaction, runStoreTransaction } from "./txn";
@@ -55,6 +56,9 @@ const CORPUS_LIMITS = {
 };
 type CorpusSize = Record<keyof typeof CORPUS_LIMITS, number>;
 const CORPUS_RESOURCES = Object.keys(CORPUS_LIMITS) as ReadonlyArray<keyof CorpusSize>;
+class CapacityExceeded extends Error {
+  constructor(readonly actual: CorpusSize) { super("retrieval capacity exceeded"); }
+}
 const MIN_TEXT_BYTES = 1024 * 1024;
 const MAX_TEXT_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_EMBEDDING_BATCH_SIZE = 2;
@@ -68,6 +72,8 @@ interface PendingEmbedding {
   readonly key: string;
   readonly chunks: Chunk[];
 }
+
+type StagedVector = { chunk_id: string; doc_id: string; vector: Float32Array };
 
 export interface EmbeddedRetrievalOptions {
   readonly max_text_bytes?: number;
@@ -135,6 +141,139 @@ function lruGet<V>(map: Map<string, V>, key: string): V | undefined {
   return value;
 }
 
+// Proofs live for one successful generation on one FIFO/SQLite connection.
+// Digest order includes every authoritative byte plus the measured layout.
+// This never carries caller permissions, model output or document bodies.
+type ReplayStamp = {
+  generation: number;
+  schema_version: number;
+  changes: number;
+  staging: string | null;
+  unsafe: number;
+  documents: number;
+};
+
+type BatchProof = { digest: string; chunks: number };
+
+type PublishedReplay = {
+  stamp: ReplayStamp;
+  recipe: string;
+  digests: readonly BatchProof[];
+};
+
+async function replayStamp(tx: SqlExecutor, final = false): Promise<ReplayStamp> {
+  const { rows } = await tx.query<ReplayStamp>(`SELECT
+    (SELECT data_version FROM pragma_data_version) AS generation,
+    (SELECT schema_version FROM pragma_schema_version) AS schema_version,
+    (SELECT value FROM retrieval_meta WHERE key = 'rebuild_identity') AS staging,
+    -- First-time reads can populate these two connection-local singletons.
+    -- Each new row consumes a real change. Replacements still invalidate.
+    total_changes() - (SELECT count(*) FROM temp.capacity_space)
+                    - (SELECT count(*) FROM temp.capacity_totals) AS changes,
+    EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger') AS unsafe,
+    ${final ? "(SELECT count(*) FROM temp.incoming_rebuild_docs)" : "0"} AS documents`);
+  return rows[0]!;
+}
+
+function sameGeneration(a: ReplayStamp, b: ReplayStamp): boolean {
+  return a.unsafe === 0 && b.unsafe === 0 && Number.isSafeInteger(a.generation) &&
+    Number.isSafeInteger(a.schema_version) && Number.isSafeInteger(a.changes) && Number.isSafeInteger(b.changes) &&
+    a.generation === b.generation && a.schema_version === b.schema_version;
+}
+
+class ReplayAttempt {
+  private digests: BatchProof[] | null = [];
+  private prior?: readonly BatchProof[];
+  private omitted = 0;
+  private hits = 0;
+  private expectedChanges: number | undefined;
+  private staging: string | undefined;
+
+  constructor(
+    private readonly opening: ReplayStamp, private readonly recipe: string,
+    readonly deterministic: boolean, previous: PublishedReplay | undefined,
+  ) {
+    if (previous?.recipe === recipe && sameGeneration(previous.stamp, opening) &&
+        previous.stamp.changes === opening.changes) this.prior = previous.digests;
+  }
+
+  // A prior publication proved all active postings. The generation and
+  // same-handle write count are rechecked under the writer lock.
+  hasProvenIndex(): boolean {
+    return this.prior !== undefined;
+  }
+
+  canDefer(): boolean {
+    return this.deterministic && this.digests !== null && this.digests.length < Math.min(4096, this.prior?.length ?? 0);
+  }
+
+  inspect(entries: readonly IncomingDocument[]): { digest: string; prior?: BatchProof } {
+    if (this.digests === null || this.digests.length >= 4096) {
+      this.digests = null;
+      return { digest: "" };
+    }
+    const hash = new Bun.CryptoHasher("sha256");
+    for (const entry of entries) {
+      // The serialized document includes its id. Raw newlines are not
+      // legal in JSON strings. A custom counter must also re-prove layout.
+      hash.update(entry.doc).update("\n");
+      if (!this.deterministic) hash.update(JSON.stringify([entry.chunkCount,entry.layout])).update("\n");
+    }
+    const digest = hash.digest("hex");
+    const prior = this.prior?.[this.digests.length];
+    if (prior?.digest !== digest) return {digest};
+    this.hits++;
+    return {digest,prior};
+  }
+
+  remember(digest: string, chunks: number): void {
+    this.digests?.push({digest,chunks});
+  }
+
+  omitMatchingRows(count: number): void {
+    if (!this.deterministic || !this.complete()) throw new Error("incomplete replay");
+    this.omitted = count;
+  }
+
+  complete(): boolean {
+    return this.hits > 0 && this.digests?.length === this.hits && this.prior?.length === this.hits;
+  }
+
+  private async verifiedChanges(tx: SqlExecutor, expected?: number): Promise<number> {
+    const now = await replayStamp(tx);
+    if (now.generation !== this.opening.generation || now.schema_version !== this.opening.schema_version ||
+        (this.staging !== undefined && now.staging !== this.staging) ||
+        (expected !== undefined && now.changes !== expected)) {
+      throw new PortError("unavailable", "retrieval generation changed during rebuild", true);
+    }
+    return now.changes;
+  }
+
+  async verifyBeforeWrite(tx: SqlExecutor, count: number): Promise<void> {
+    // Staging emits one TEMP upsert per input row. Once durable staging
+    // begins, only a known number of vector inserts/updates may intervene.
+    await this.verifiedChanges(tx, this.expectedChanges ?? this.opening.changes + count - this.omitted);
+  }
+
+  async staged(tx: SqlExecutor, identity: string): Promise<void> {
+    this.staging = JSON.stringify(identity);
+    this.expectedChanges = await this.verifiedChanges(tx);
+  }
+
+  vectors(count: number): void {
+    this.expectedChanges! += count;
+  }
+
+  async publish(tx: SqlExecutor, count: number): Promise<PublishedReplay | undefined> {
+    if (!this.digests || count === 0) return;
+    // FTS can update shadow rows at COMMIT. Sample afterwards, inside the
+    // same FIFO turn. A duplicate means an earlier batch was overwritten.
+    const stamp = await replayStamp(tx, true);
+    return stamp.documents + this.omitted === count && sameGeneration(this.opening, stamp)
+      ? { stamp, recipe: this.recipe, digests: this.digests } : undefined;
+  }
+}
+
 export class EmbeddedRetrievalPort implements RetrievalPort {
   static validateOwnedGeneration(ctx: PortContext): void { validateOwnedGeneration(ctx.vault_path, ctx.data_dir); }
   ownsGeneration(vaultPath: string): boolean {
@@ -151,12 +290,13 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
   private readonly ownedVaultPath: string;
   private closing: Promise<void> | undefined;
   private rebuilding = false;
+  private publishedReplay: PublishedReplay | undefined;
   private embeddingWork: Promise<EmbedProgress> | undefined;
   private watcher: RefreshWatcher | undefined;
   private selfWrites = new Map<string, string>();
   private checkpoint: EmbedCheckpoint | null = null;
   private readonly queryVectorCache = new Map<string, Float32Array>();
-  private queryCacheSpaceId: string | null = null;
+  private queryCacheRecipe: string | null = null;
   lastRefreshPass = 0;
 
   constructor(
@@ -178,7 +318,11 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
   private get embedding(): EmbeddingPort | undefined { return this.options.embedding; }
   private get tokens(): number { return this.options.chunk_tokens ?? this.embedding?.space().chunk.tokens ?? 800; }
   private get overlap(): number { return this.options.chunk_overlap ?? this.embedding?.space().chunk.overlap ?? 120; }
-  private get countTokens(): ((text: string) => number) | undefined { return this.embedding?.countTokens?.bind(this.embedding); }
+  private get countTokens(): ((text: string) => number) | undefined {
+    const embedding = this.embedding;
+    const count = embedding?.countTokens;
+    return count === Buffer.byteLength ? count : count?.bind(embedding);
+  }
   private get textBudget(): number { return this.options.max_text_bytes ?? EMBEDDED_ENGINE_MAX_TEXT_BYTES; }
   private chunkingId(): string { return `${this.embedding?.space().tokenizer_id ?? "whitespace"}:${this.tokens}:${this.overlap}`; }
 
@@ -196,19 +340,21 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
       : DEFAULT_EMBEDDING_BATCH_SIZE;
   }
 
-  private ensureQueryCacheSpace(spaceId: string): void {
-    if (this.queryCacheSpaceId !== spaceId) { this.queryVectorCache.clear(); this.queryCacheSpaceId = spaceId; }
+  private queryCache(space: EmbeddingSpace): Map<string, Float32Array> {
+    const recipe = canonical(space);
+    if (this.queryCacheRecipe !== recipe) {
+      this.queryVectorCache.clear();
+      this.queryCacheRecipe = recipe;
+    }
+    return this.queryVectorCache;
   }
-  private cachedQueryVector(spaceId: string, text: string): Float32Array | null {
-    this.ensureQueryCacheSpace(spaceId);
-    return lruGet(this.queryVectorCache, `${spaceId}\0${text}`) ?? null;
+  private checkQueryRecipe(space: EmbeddingSpace): void {
+    if (canonical(space) !== canonical(this.effectiveSpace())) {
+      throw new PortError("space_mismatch", "embedding-space-mismatch; lexical fallback is available", false);
+    }
   }
-  private cacheQueryVector(spaceId: string, text: string, vector: Float32Array): void {
-    this.ensureQueryCacheSpace(spaceId);
-    lruSet(this.queryVectorCache, `${spaceId}\0${text}`, vector, QUERY_VECTOR_CACHE_LIMIT);
-  }
-  private clearQueryVectorCache(): void { this.queryVectorCache.clear(); this.queryCacheSpaceId = null; }
-  private sealLocalState(): void { this.closed = true; this.clearQueryVectorCache(); this.watcher?.close(); }
+  private clearQueryVectorCache(): void { this.queryVectorCache.clear(); this.queryCacheRecipe = null; }
+  private sealLocalState(): void { this.closed = true; this.publishedReplay = undefined; this.clearQueryVectorCache(); this.watcher?.close(); }
 
   private assertOpen(): void { if (this.closed) throw new PortError("unavailable", "retrieval port is closed", false); }
   private assertReadable(): void { this.assertOpen(); if (!this.initialized) throw new PortError("unavailable", "retrieval engine is starting", true); }
@@ -260,12 +406,29 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
     }
   }
 
-  private countDocChunks(doc: RetrievalDoc, maxChunks: number): number {
+  /** The preflight bounds allocations. A preserved row can have more chunks
+   * than a fresh cut under this opener's settings. Check the actual committed
+   * shape too, and record a refusal only after rolling all writes back. */
+  private async writeWithinCapacity(work: (tx: SqlExecutor) => Promise<void>, beforeCommit?: () => void): Promise<void> {
+    try {
+      await this.store.transaction(async tx => {
+        await work(tx);
+        const actual = await this.store.retainedSize();
+        if (CORPUS_RESOURCES.some(key => actual[key] > this.corpusLimit(key))) throw new CapacityExceeded(actual);
+      }, beforeCommit);
+    } catch (error) {
+      if (error instanceof CapacityExceeded) await this.checkCapacity(error.actual);
+      throw error;
+    }
+  }
+
+  private countDocChunks(doc: RetrievalDoc, maxChunks: number, layout?: (digest: string) => void): number {
     try {
       const counter = this.countTokens;
-      return counter === undefined
-        ? countWhitespaceChunks(doc.text, this.tokens, this.overlap, maxChunks)
-        : chunkDocument(doc, this.tokens, this.overlap, counter, maxChunks).length;
+      if (counter === undefined && layout === undefined) return countWhitespaceChunks(doc.text, this.tokens, this.overlap, maxChunks);
+      const chunks = chunkDocument(doc, this.tokens, this.overlap, counter, maxChunks);
+      layout?.(chunkLayoutDigest(chunks.map(chunk => chunk.text)));
+      return chunks.length;
     } catch (error) {
       if (!(error instanceof ChunkLimitError)) throw error;
       return error.limit + 1;
@@ -280,6 +443,16 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
       chunks: this.countDocChunks(doc, this.corpusLimit("chunks")),
       links: doc.subjects.length,
     };
+  }
+
+  private async recordProgress(tx: SqlExecutor, docId: string, space: string): Promise<EmbedCheckpoint | null> {
+    const prefix = await this.store.completedPrefix(tx, docId);
+    if (this.checkpoint?.doc_id === docId && this.checkpoint.space === space && this.checkpoint.chunk_index === prefix) {
+      return this.checkpoint;
+    }
+    const next = prefix > 0 ? {doc_id: docId, space, chunk_index: prefix} : null;
+    if (next !== this.checkpoint) await this.store.setMeta("checkpoint", next, tx);
+    return next;
   }
 
   async upsert(docs: readonly RetrievalDoc[]): Promise<RetrievalMutationReport> {
@@ -298,11 +471,19 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
         await this.checkCapacity(sizes);
       }
       const empty = !(await this.store.hasAnyDocs());
-      await this.store.transaction(async (tx) => {
+      let progress = this.checkpoint;
+      await this.writeWithinCapacity(async (tx) => {
         if (validated.length > 0) await this.store.clearRebuildStaging();
-        for (const doc of validated) await this.store.writeDoc(tx, doc, this.tokens, this.overlap, this.countTokens);
+        const requested = this.embedding === undefined || empty ? null : this.effectiveSpace();
+        const reuse = requested !== null && (await this.store.meta("chunking")) === this.chunkingId() &&
+          canonical(await this.store.meta("space")) === canonical(requested) ? { preserveSpace: requested } : {};
+        for (const doc of validated) await this.store.writeDoc(tx, doc, this.tokens, this.overlap, this.countTokens, reuse);
+        if (progress && validated.some(doc => doc.doc_id === progress?.doc_id)) {
+          progress = await this.recordProgress(tx, progress.doc_id, progress.space);
+        }
         if (this.embedding !== undefined && empty) await this.store.setMeta("chunking", this.chunkingId(), tx);
       });
+      this.checkpoint = progress;
     });
     if (this.embedding !== undefined) await this.runEmbedding(undefined, validated.map((doc) => doc.doc_id));
     return { processed: docs.length };
@@ -327,8 +508,8 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
           degraded.push("embedding-space-mismatch");
           space = null;
         } else {
-          const cached = this.cachedQueryVector(space.id, q.text);
-          if (cached !== null) {
+          const cached = lruGet(this.queryCache(space), q.text);
+          if (cached !== undefined) {
             vector = cached;
           } else {
             assertNoStoreTransaction("embedQuery");
@@ -337,12 +518,14 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
                 this.embedding.embedQuery([q.text]),
                 Math.max(1, Math.floor((q.deadline_ms * 2) / 3) - (Date.now() - started)),
               );
-              vector = vectors[0] ?? null;
+              this.assertOpen();
+              vector = this.ownVector(vectors[0], space);
               this.validateVector(vector, space);
-              if (vector !== null) this.cacheQueryVector(space.id, q.text, vector);
+              this.checkQueryRecipe(space);
+              if (vector !== null) lruSet(this.queryCache(space), q.text, vector, QUERY_VECTOR_CACHE_LIMIT);
             } catch (error) {
               if (q.mode === "vector" || !(error instanceof PortError)) throw error;
-              degraded.push("vector-unavailable");
+              degraded.push(error.code === "space_mismatch" ? "embedding-space-mismatch" : "vector-unavailable");
               vector = null;
               space = null;
             }
@@ -355,7 +538,18 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
       this.assertOpen();
       await this.assertAvailable();
       const lexical = q.mode === "vector" ? [] : await this.store.lexical(q);
-      const vectors = vector !== null && space !== null ? await this.store.vector(q, vector, space) : [];
+      let vectors: CandidateRow[] = [];
+      if (vector !== null && space !== null) {
+        try {
+          this.checkQueryRecipe(space);
+          vectors = await this.store.vector(q, vector, space);
+        } catch (error) {
+          if (q.mode === "vector" || !(error instanceof PortError) || error.code !== "space_mismatch") throw error;
+          vector = null;
+          space = null;
+          degraded.push("embedding-space-mismatch");
+        }
+      }
       const docs = new Map<string, RetrievalDoc>();
       const laneScoresByDoc = new Map<string, Record<string, number>>();
       for (const row of lexical) {
@@ -407,13 +601,14 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
     await this.store.run(async () => {
       this.assertMutable();
       await this.assertAvailable();
-      await this.store.transaction(async (tx) => {
+      this.checkpoint = await this.store.transaction(async (tx) => {
         if (byProvenance) await this.store.removeByProvenanceCore(ids);
         else await this.store.removeByIds(ids);
         if (this.checkpoint !== null && !(await this.store.hasDoc(this.checkpoint.doc_id))) {
-          this.checkpoint = null;
           await this.store.setMeta("checkpoint", null, tx);
+          return null;
         }
+        return this.checkpoint;
       });
       if (byProvenance) await this.store.sealErasedEvidence();
     });
@@ -465,9 +660,8 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
       }
       const counts = await this.store.healthCounts();
       if (counts.phantoms > 0) return { status: "unavailable", reason: "phantom embeddings are present; rebuild --layer vector" };
-      const stored = await this.store.meta("space");
       const detail = { ...counts, max_text_bytes: this.textBudget, queue_depth: this.queueDepth(), checkpoint: this.checkpoint };
-      if (stored !== null && this.embedding !== undefined && (await this.store.spaceMismatch(this.effectiveSpace()))) {
+      if (this.embedding !== undefined && (await this.store.spaceMismatch(this.effectiveSpace()))) {
         return { status: "degraded", degraded: ["embedding-space-mismatch"], detail };
       }
       return { status: "ready", detail };
@@ -544,14 +738,23 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
     return work;
   }
 
-  private async recutChunkDoc(docId: string): Promise<void> {
+  private async recutChunkDoc(docId: string, space: EmbeddingSpace): Promise<void> {
     await this.store.run(async () => {
       const doc = await this.store.getDoc(docId);
       if (doc === null) return;
       const size = await this.store.retainedSize([doc.doc_id]);
       addCorpusSize(size, this.documentSize(doc));
       await this.checkCapacity(size);
-      await this.store.transaction((tx) => this.store.writeChunks(tx, doc, this.tokens, this.overlap, this.countTokens));
+      let progress = this.checkpoint;
+      await this.writeWithinCapacity(async tx => {
+        if (canonical(space) !== canonical(this.effectiveSpace()) ||
+            (await this.store.meta("chunking")) !== this.chunkingId()) {
+          throw new PortError("space_mismatch", "embedding recipe changed before retry", false);
+        }
+        await this.store.writeChunks(tx, doc, this.tokens, this.overlap, this.countTokens, space);
+        if (progress?.doc_id === docId) progress = await this.recordProgress(tx, docId, space.id);
+      });
+      this.checkpoint = progress;
     });
   }
 
@@ -577,8 +780,11 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
       const pending = await this.store.run(() => this.store.pending(remaining, only));
       if (pending.length === 0 || this.closed) break;
 
+      if (pending.some(item => item.content_hash !== chunkContentHash(item.body, item.title))) {
+        throw new PortError("unavailable", "pending chunk digest changed; rebuild from authoritative documents", false);
+      }
       const cachedMap = await this.store.run(() =>
-        this.store.lookupCachedVectorsBatch(space.id, space.dims, pending.map((i) => i.content_hash)),
+        this.store.lookupCachedVectorsBatch(space.id, space.dims, pending.map((i) => i.content_hash), space),
       );
       const cachedItems: PendingRow[] = [];
       const cachedVectors: Float32Array[] = [];
@@ -591,27 +797,44 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
       if (cachedItems.length > 0) chunks += await this.persistEmbeddingBatch(cachedItems, cachedVectors, space, documents);
       if (toEmbed.length === 0 || this.closed) continue;
 
-      assertNoStoreTransaction("embedDocs");
+      // Only a tagged title and body determine a document embedding. Preserve
+      // the original per-chunk revisions when fanning verified results back out.
+      const groups = new Map<string, PendingRow[]>();
+      for (const row of toEmbed) {
+        const entries = groups.get(row.content_hash);
+        if (entries) entries.push(row);
+        else groups.set(row.content_hash, [row]);
+      }
+      const unique = [...groups.values()];
+      const processBatch = async (batch: PendingRow[][]): Promise<number> => {
+        assertNoStoreTransaction("embedDocs");
+        const vectors = await embedding.embedDocs(batch.map(rows => this.toEmbedChunk(rows[0]!)));
+        if (vectors.length !== batch.length) {
+          throw new PortError("space_mismatch", "embedding server returned an unexpected vector count", false);
+        }
+        // Persist in cursor order, even for interleaved duplicate inputs.
+        const byHash = new Map(batch.map((rows,i) => [rows[0]!.content_hash, this.ownVector(vectors[i], space)]));
+        const items = batch === unique ? toEmbed : toEmbed.filter(row => byHash.has(row.content_hash));
+        return this.persistEmbeddingBatch(items, items.map(item => byHash.get(item.content_hash)!), space, documents);
+      };
       try {
-        const vectors = await embedding.embedDocs(toEmbed.map((i) => this.toEmbedChunk(i)));
-        chunks += await this.persistEmbeddingBatch(toEmbed, vectors, space, documents);
+        chunks += await processBatch(unique);
       } catch (error) {
         if (!(error instanceof PortError) || error.code !== "budget_exhausted") throw error;
-        for (const item of toEmbed) {
-          if (toEmbed.length === 1) {
-            if (recut.has(item.doc_id)) throw error;
-            recut.add(item.doc_id);
-            await this.recutChunkDoc(item.doc_id);
-            break;
+        for (const rows of unique) {
+          if (unique.length !== 1) {
+            try { chunks += await processBatch([rows]); continue; }
+            catch (itemError) {
+              if (!(itemError instanceof PortError) || itemError.code !== "budget_exhausted") throw itemError;
+            }
           }
-          try {
-            const vectors = await embedding.embedDocs([this.toEmbedChunk(item)]);
-            chunks += await this.persistEmbeddingBatch([item], vectors, space, documents);
-          } catch (itemError) {
-            if (!(itemError instanceof PortError) || itemError.code !== "budget_exhausted" || recut.has(item.doc_id)) throw itemError;
-            recut.add(item.doc_id);
-            await this.recutChunkDoc(item.doc_id);
+          for (const id of new Set(rows.map(item => item.doc_id))) {
+            if (recut.has(id)) throw error;
+            recut.add(id);
+            await this.recutChunkDoc(id, space);
           }
+          // Recutting replaces pending revisions. Load a fresh batch.
+          break;
         }
       }
     }
@@ -633,26 +856,25 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
     const items = pending.map((item, idx) => ({
       chunk_id: item.chunk_id, revision: item.revision, content_hash: item.content_hash, vector: vectors[idx]!,
     }));
-    return this.store.run(() =>
-      this.store.transaction(async (tx) => {
+    return this.store.run(async () => {
+      const result = await this.store.transaction(async (tx) => {
+        if (canonical(space) !== canonical(this.effectiveSpace())) {
+          throw new PortError("space_mismatch", "embedding configuration changed during indexing", false);
+        }
         const updated = await this.store.persistEmbeddings(items, space, now);
-        if (updated.length === 0) return 0;
+        if (!updated.length) return null;
         const updatedIds = new Set(updated);
-        let written = 0;
-        let lastCheckpoint: EmbedCheckpoint | null = null;
-        for (const item of pending) {
-          if (!updatedIds.has(item.chunk_id)) continue;
-          lastCheckpoint = { doc_id: item.doc_id, chunk_index: item.chunk_index + 1, space: space.id };
-          written += 1;
-          documents.add(item.doc_id);
-        }
-        if (lastCheckpoint !== null) {
-          this.checkpoint = lastCheckpoint;
-          await this.store.setMeta("checkpoint", this.checkpoint, tx);
-        }
-        return written;
-      }),
-    );
+        const written = pending.filter(item => updatedIds.has(item.chunk_id));
+        const last = written.at(-1);
+        if (!last) return null;
+        const progress = await this.recordProgress(tx, last.doc_id, space.id);
+        return { written, progress };
+      });
+      if (!result) return 0;
+      this.checkpoint = result.progress;
+      for (const item of result.written) documents.add(item.doc_id);
+      return result.written.length;
+    });
   }
 
   private async ensureChunking(): Promise<void> {
@@ -679,8 +901,17 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
     await this.store.setMeta("chunking", wanted);
   }
 
+  // A provider can recycle its buffers as soon as the caller yields.
+  // Validate and queue only the same owned bytes, also on the query path.
+  private ownVector(vector: Float32Array | undefined, space: EmbeddingSpace): Float32Array {
+    if (!(vector instanceof Float32Array) || vector.length !== space.dims) {
+      throw new PortError("space_mismatch", "embedding-space-mismatch; lexical fallback is available", false);
+    }
+    return new Float32Array(vector);
+  }
+
   private validateVector(vector: Float32Array | null, space: EmbeddingSpace): void {
-    if (vector === null || vector.length !== space.dims) {
+    if (!(vector instanceof Float32Array) || vector.length !== space.dims) {
       throw new PortError("space_mismatch", "embedding-space-mismatch; lexical fallback is available", false);
     }
     for (let i = 0; i < vector.length; i += 1) {
@@ -695,8 +926,11 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
   }
 
   async injectPhantom(docId: string): Promise<void> {
-    this.assertOpen();
-    await this.store.run(() => this.store.injectPhantom(docId, this.ctx.clock()));
+    this.assertMutable();
+    await this.store.run(() => {
+      this.assertMutable();
+      return this.store.injectPhantom(docId, this.ctx.clock());
+    });
   }
 
   async rebuildLayer(layer: "search" | "vector" | "graph" | "entities" | "all"): Promise<void> {
@@ -737,11 +971,11 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
     return this.rebuildDocuments(docs, true, options);
   }
 
-  private async deleteRemovedDocsAgainst(sourceTable: "incoming_rebuild_docs" | "rebuild_docs"): Promise<void> {
+  private async deleteRemovedDocs(): Promise<void> {
     for (let last = ""; ; ) {
       const { rows } = await this.store.db.query<{ doc_id: string }>(
         `SELECT d.doc_id FROM retrieval_docs d
-         WHERE d.doc_id > ? AND NOT EXISTS (SELECT 1 FROM ${sourceTable} s WHERE s.doc_id = d.doc_id)
+         WHERE d.doc_id > ? AND NOT EXISTS (SELECT 1 FROM incoming_rebuild_docs s WHERE s.doc_id = d.doc_id)
          ORDER BY d.doc_id ASC LIMIT ?`,
         [last, REBUILD_DELETE_BATCH_SIZE],
       );
@@ -756,15 +990,60 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
     docs: AsyncIterable<RetrievalDoc> | Iterable<RetrievalDoc>,
     requiresEmbedding: boolean,
     check: () => void,
+    replay: ReplayAttempt,
+    reuseSpace?: Pick<EmbeddingSpace, "id" | "dims"> | null,
   ): Promise<number> {
-    await this.store.run(() => this.store.prepareIncomingRebuildTable());
     const limits = this.corpusLimits();
     const size: CorpusSize = { text_bytes: 0, payload_bytes: 0, documents: 0, chunks: 0, links: 0 };
-    const stagedBatch: Array<{ doc_id: string; doc: string }> = [];
+    const stagedBatch: IncomingDocument[] = [];
+    let batchBytes = 0;
+    let deferred = replay.canDefer();
+    // A replay of already-published, distinct ids needs no TEMP rows.
+    // Buffer a bounded prefix of just ids until we see a mismatch or EOF.
+    const pending: {doc_id:string}[] = [];
+    let pendingBytes = 0;
+    const flushPending = async (): Promise<void> => {
+      if (!pending.length) return;
+      await this.store.run(() => this.store.stageRetainedRebuildBatch(pending));
+      pending.length = 0;
+      pendingBytes = 0;
+    };
+    const counted = (doc: RetrievalDoc, serialized: string): IncomingDocument => {
+      let layout: string | undefined;
+      const chunkCount = this.countDocChunks(doc,limits.chunks,digest => { layout = digest; });
+      size.chunks += chunkCount;
+      return {doc_id:doc.doc_id,doc:serialized,chunkCount,...(layout === undefined ? {} : {layout})};
+    };
     const flushStaged = async (): Promise<void> => {
       if (stagedBatch.length === 0) return;
       const batch = stagedBatch.splice(0);
-      await this.store.run(() => this.store.stageIncomingRebuildBatch(batch));
+      batchBytes = 0;
+      const { digest, prior } = replay.inspect(batch);
+      if (deferred && prior) {
+        size.chunks += prior.chunks;
+        if (size.chunks > limits.chunks) await this.store.run(() => this.checkCapacity(size));
+        for (const {doc_id} of batch) {
+          pending.push({doc_id});
+          pendingBytes += 48 + 2 * doc_id.length;
+        }
+        if (pendingBytes >= 2 * 1024 * 1024) await flushPending();
+        replay.remember(digest,prior.chunks);
+      } else {
+        // Materialize a previously matched prefix before the first change.
+        // On a miss use owned bytes, never references retained across yield.
+        await flushPending();
+        if (deferred) {
+          for (let i=0; i<batch.length; i++) {
+            const bytes=batch[i]!.doc;
+            batch[i]=counted(JSON.parse(bytes) as RetrievalDoc,bytes);
+            if (size.chunks > limits.chunks) await this.store.run(() => this.checkCapacity(size));
+          }
+        }
+        replay.remember(digest,batch.reduce((n,row) => n+(row.chunkCount ?? 0),0));
+        await this.store.run(() => prior ? this.store.stageRetainedRebuildBatch(batch) :
+          this.store.stageIncomingRebuildBatch(batch, reuseSpace));
+      }
+      deferred = replay.canDefer();
     };
 
     for await (const raw of docs) {
@@ -783,7 +1062,7 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
       size.text_bytes += bytes;
       size.payload_bytes += payload;
       size.documents += 1;
-      size.chunks += this.countDocChunks(doc, limits.chunks);
+      const entry = deferred ? {doc_id:doc.doc_id,doc:serialized} : counted(doc,serialized);
       size.links += doc.subjects.length;
       if (
         size.text_bytes > limits.text_bytes || size.payload_bytes > limits.payload_bytes ||
@@ -791,29 +1070,32 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
       ) {
         await this.store.run(() => this.checkCapacity(size));
       }
-      stagedBatch.push({ doc_id: doc.doc_id, doc: serialized });
-      if (stagedBatch.length >= REBUILD_STAGE_BATCH_SIZE) await flushStaged();
+      stagedBatch.push(entry);
+      batchBytes += payload;
+      if (stagedBatch.length >= REBUILD_STAGE_BATCH_SIZE || batchBytes >= 4 * 1024 * 1024) await flushStaged();
     }
     await flushStaged();
+    if (pending.length && replay.complete()) replay.omitMatchingRows(pending.length);
+    else await flushPending();
     return size.documents;
   }
 
   private async embedRebuildStaging(
     space: EmbeddingSpace,
-    sameSpace: boolean,
-    usingReusedTemp: boolean,
+    differential: boolean,
     check: () => void,
+    stage: (entries: StagedVector[]) => Promise<void>,
     signal?: AbortSignal,
   ): Promise<void> {
     const batchSize = this.embeddingBatchSize();
     const embedded = new Map<string, Float32Array>();
     let batch: PendingEmbedding[] = [];
-    const dupEntries: Array<{ chunk_id: string; doc_id: string; vector: Float32Array }> = [];
+    let pendingDestinations = 0;
+    const dupEntries: StagedVector[] = [];
 
     const flushDupVectors = async (): Promise<void> => {
       if (dupEntries.length === 0) return;
-      const slice = dupEntries.splice(0);
-      await this.store.run(() => this.store.transaction(async () => { await this.store.insertRebuildVectors(slice); }));
+      await stage(dupEntries.splice(0));
     };
 
     const flush = async (): Promise<void> => {
@@ -823,76 +1105,93 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
       assertNoStoreTransaction("embedDocs");
       const current = batch;
       batch = [];
-      const vectors = await withAbortSignal(this.embedding!.embedDocs(current.map((e) => e.chunks[0]!)), signal);
-      if (vectors.length !== current.length) {
+      pendingDestinations = 0;
+      // A prefix insertion shifts positions while preserving exact model
+      // inputs. Resolve at most one batch against the still-active recipe.
+      const reusable = differential ? await this.store.run(() =>
+        this.store.lookupCachedVectorsBatch(space.id, space.dims, current.map(e => e.key), space),
+      ) : null;
+      const missing = reusable ? current.filter(e => reusable[e.key] === undefined) : current;
+      check();
+      const generated = missing.length ? await withAbortSignal(
+        this.embedding!.embedDocs(missing.map(e => e.chunks[0]!)), signal,
+      ) : [];
+      if (generated.length !== missing.length) {
         throw new PortError("space_mismatch", "embedding server returned an unexpected vector count", false);
       }
+      let next = 0;
+      const vectors = current.map(e => reusable?.[e.key] ?? this.ownVector(generated[next++], space));
       for (const v of vectors) this.validateVector(v, space);
       check();
-      const toStage: Array<{ chunk_id: string; doc_id: string; vector: Float32Array }> = [];
+      const toStage: StagedVector[] = [];
       for (const [at, entry] of current.entries()) {
         for (const chunk of entry.chunks) toStage.push({ chunk_id: chunk.chunk_id, doc_id: chunk.doc_id, vector: vectors[at]! });
       }
-      await this.store.run(() => this.store.transaction(async () => { await this.store.insertRebuildVectors(toStage); }));
+      await stage(toStage);
       for (const [at, entry] of current.entries()) lruSet(embedded, entry.key, vectors[at]!, REBUILD_EMBEDDED_CACHE_LIMIT);
     };
 
     for (let last = ""; ; ) {
       check();
-      const pageDocs = usingReusedTemp
-        ? await this.store.run(async () => {
-            const { rows } = await this.store.db.query<{ doc: string }>(
-              `SELECT r.doc FROM rebuild_docs r
-               WHERE r.doc_id > ? AND NOT EXISTS (SELECT 1 FROM reused_rebuild_docs u WHERE u.doc_id = r.doc_id)
-               ORDER BY r.doc_id ASC LIMIT ?`,
-              [last, REBUILD_STAGE_BATCH_SIZE],
-            );
-            return rows.map((row) => JSON.parse(row.doc) as RetrievalDoc);
-          })
-        : await this.store.run(() => this.store.listRebuildDocsPage(last, REBUILD_STAGE_BATCH_SIZE));
-      if (pageDocs.length === 0) break;
+      const page = await this.store.run(() =>
+        this.store.incomingRebuildPage(last, REBUILD_STAGE_BATCH_SIZE, space.dims));
+      if (page.length === 0) break;
+      const pageChunks = page.map(({ doc: bytes, layout }) => {
+        const doc = JSON.parse(bytes) as RetrievalDoc;
+        const chunks = chunkDocument(doc, this.tokens, this.overlap, this.countTokens);
+        checkChunkLayout(chunks, layout);
+        return { doc, chunks };
+      });
+      const completed = await this.store.run(() => this.store.getRebuildVectorsForDocs(pageChunks.map(({ doc }) => doc.doc_id), space.dims));
 
-      const completed = await this.store.run(() => this.store.getRebuildVectorsForDocs(pageDocs.map((d) => d.doc_id)));
-      const pageChunks = pageDocs.map((doc) => ({ doc, chunks: chunkDocument(doc, this.tokens, this.overlap, this.countTokens) }));
-
-      let reusedIds: Set<string> | null = null;
-      if (sameSpace && !usingReusedTemp) {
-        reusedIds = await this.store.run(() =>
-          this.store.transaction(async () => {
-            const matched = new Set<string>();
-            for (const { doc, chunks } of pageChunks) {
-              if (await this.store.reuseVectors(doc.doc_id, doc.title, chunks)) matched.add(doc.doc_id);
-            }
-            return matched;
-          }),
-        );
-      }
-
+      const retained = differential ? await this.store.run(() =>
+        this.store.retainedRebuildChunks(pageChunks.map(({ doc, chunks }) => ({
+          doc_id: doc.doc_id, title: doc.title, chunks,
+        })), space),
+      ) : null;
       for (const { doc, chunks } of pageChunks) {
         check();
-        if (!reusedIds?.has(doc.doc_id)) {
-          for (const chunk of chunks) {
-            check();
-            const staged: Chunk = { chunk_id: chunk.chunk_id, doc_id: doc.doc_id, title: doc.title, text: chunk.text, index: chunk.index };
-            const key = sha256Text(JSON.stringify([staged.title, staged.text]));
-            const saved = completed.get(staged.chunk_id);
-            if (saved !== undefined) { this.validateVector(saved, space); lruSet(embedded, key, saved, REBUILD_EMBEDDED_CACHE_LIMIT); continue; }
-            const vector = lruGet(embedded, key);
-            if (vector !== undefined) {
-              dupEntries.push({ chunk_id: staged.chunk_id, doc_id: staged.doc_id, vector });
-              if (dupEntries.length >= REBUILD_STAGE_BATCH_SIZE) await flushDupVectors();
-              continue;
-            }
-            const duplicate = batch.find((entry) => entry.key === key);
-            if (duplicate !== undefined) duplicate.chunks.push(staged);
-            else batch.push({ key, chunks: [staged] });
-            if (batch.length === batchSize) await flush();
+        for (const chunk of chunks) {
+          if (retained?.has(chunk.chunk_id)) continue;
+          check();
+          const staged: Chunk = { chunk_id: chunk.chunk_id, doc_id: doc.doc_id, title: doc.title, text: chunk.text, index: chunk.index };
+          const key = chunkContentHash(staged.text, doc.title);
+          const saved = completed.get(staged.chunk_id);
+          if (saved !== undefined) { this.validateVector(saved, space); lruSet(embedded, key, saved, REBUILD_EMBEDDED_CACHE_LIMIT); continue; }
+          const vector = lruGet(embedded, key);
+          if (vector !== undefined) {
+            dupEntries.push({ chunk_id: staged.chunk_id, doc_id: staged.doc_id, vector });
+            if (dupEntries.length >= REBUILD_STAGE_BATCH_SIZE) await flushDupVectors();
+            continue;
           }
+          const duplicate = batch.find((entry) => entry.key === key);
+          if (duplicate !== undefined) duplicate.chunks.push(staged);
+          else batch.push({ key, chunks: [staged] });
+          // A corpus of identical chunks never fills a distinct-input batch.
+          pendingDestinations++;
+          if (batch.length === batchSize || pendingDestinations >= REBUILD_STAGE_BATCH_SIZE) await flush();
         }
         last = doc.doc_id;
       }
     }
     await flush();
+  }
+
+  /** A provider may mutate its counting rules when it embeds another
+   * document. Check every retained and newly written layout against the
+   * last counter, without loading the complete store into the host. */
+  private async checkPublishedLayouts(check: () => void): Promise<void> {
+    for (let last = ""; ; ) {
+      const rows = await this.store.incomingRebuildPage(last, REBUILD_STAGE_BATCH_SIZE, "check");
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        check();
+        const doc = JSON.parse(row.doc) as RetrievalDoc;
+        const chunks = chunkDocument(doc, this.tokens, this.overlap, this.countTokens, this.corpusLimit("chunks"));
+        checkChunkLayout(chunks, row.layout);
+        last = row.doc_id;
+      }
+    }
   }
 
   private async rebuildDocuments(
@@ -905,9 +1204,37 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
     this.assertMutable();
     if (this.embeddingWork !== undefined) throw new PortError("unavailable", "embedding work is active; retry rebuild", true);
     const space = this.embedding === undefined ? null : this.effectiveSpace();
+    const recipe = canonical(space);
+    const chunking = this.chunkingId();
+    const counter = this.embedding?.countTokens;
+    // effectiveSpace owns a fresh, two-number chunk object. For the other
+    // scalar fields, exact own-key equality proves the same recipe without
+    // sorting and serializing it for every chunk. Extensions with nested
+    // values still need to match the original immutable bytes.
+    const fields = space === null ? [] : Object.keys(space) as (keyof EmbeddingSpace)[];
+    const scalar = space !== null && Number.isSafeInteger(space.chunk.tokens) && Number.isSafeInteger(space.chunk.overlap) &&
+      fields.every(key => key === "chunk" || typeof space[key] === "string" || typeof space[key] === "number");
+    const recipeMatches = (): boolean => {
+      const current = this.embedding === undefined ? null : this.effectiveSpace();
+      if (scalar && space && current && current.chunk.tokens === space.chunk.tokens &&
+          current.chunk.overlap === space.chunk.overlap && Object.keys(current).length === fields.length &&
+          fields.every(key => key === "chunk" || (Object.hasOwn(current, key) && current[key] === space[key]))) return true;
+      return recipe === canonical(current);
+    };
+    const assertRecipe = (): void => {
+      if (counter !== this.embedding?.countTokens || chunking !== this.chunkingId() || !recipeMatches()) {
+        throw new PortError("space_mismatch", "embedding configuration changed during rebuild", false);
+      }
+    };
     this.rebuilding = true;
+    const previous = this.publishedReplay;
+    this.publishedReplay = undefined;
+    let published: PublishedReplay | undefined;
     try {
-      const { storedSpace, storedChunking, hasExisting, migrationRequired } = await this.store.run(async () => ({
+      // Capture the generation before reading the active recipe and metadata.
+      const { generation, opening, storedSpace, storedChunking, hasExisting, migrationRequired } = await this.store.run(async () => ({
+        generation: await this.store.prepareIncomingRebuildTable(),
+        opening: await replayStamp(this.store.db),
         storedSpace: await this.store.meta("space"),
         storedChunking: await this.store.meta("chunking"),
         hasExisting: await this.store.hasAnyDocs(),
@@ -918,114 +1245,116 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
         throw new PortError("config_invalid", "embedding dimensions must be 1..2000", false);
       }
 
-      const docCount = await this.stageIncomingDocs(docs, requiresEmbedding, check);
-      // Release caller-supplied iterable reference immediately so large in-memory
-      // snapshots are eligible for GC during embedding and commit.
-      docs = [];
       const sameSpace = reuseVectors && space !== null && storedSpace !== null && canonical(storedSpace) === canonical(space);
-      const canDifferential =
-        hasExisting && !migrationRequired && docCount > 0 &&
-        ((space === null && !requiresEmbedding) || (sameSpace && storedChunking === this.chunkingId() && this.countTokens === undefined));
-
-      let commitMode: "zero-embed" | "differential" | "full" = "full";
-      if (canDifferential) {
-        const needsEmbed =
-          space !== null &&
-          (await this.store.run(async () => {
-            const { rows } = await this.store.db.query<{ needed: number }>(
-              `SELECT EXISTS(
-                 SELECT 1 FROM incoming_rebuild_docs i LEFT JOIN retrieval_docs d ON d.doc_id = i.doc_id
-                 WHERE d.doc_id IS NULL OR d.title != json_extract(i.doc, '$.title') OR d.body != json_extract(i.doc, '$.text')
-                    OR NOT EXISTS (SELECT 1 FROM retrieval_chunks c WHERE c.doc_id = d.doc_id)
-                    OR EXISTS (SELECT 1 FROM retrieval_chunks c WHERE c.doc_id = d.doc_id
-                      AND (c.embedding IS NULL OR c.dims IS NULL OR c.dims != ? OR c.space != ? OR c.embedded_at IS NULL))
-               ) AS needed`,
-              [space.dims, space.id],
-            );
-            return rows[0]?.needed === 1;
-          }));
-        commitMode = needsEmbed ? "differential" : "zero-embed";
-      }
-
-      if (commitMode !== "zero-embed") {
-        const identity = await this.store.run(() =>
-          this.store.computeIncomingRebuildIdentity(this.chunkingId(), options.snapshot_id ?? null, space),
+      const canDifferential = hasExisting && !migrationRequired && storedChunking === this.chunkingId() &&
+        ((space === null && !requiresEmbedding) || sameSpace);
+      const reuseSpace = !canDifferential ? undefined : space === null ? null : { id: space.id, dims: space.dims };
+      const kind = counter === undefined ? "words" : counter === Buffer.byteLength ? "bytes" : "custom";
+      const replay = new ReplayAttempt(opening, JSON.stringify([recipe, chunking, kind, options.snapshot_id ?? null]), kind !== "custom",
+        canDifferential && reuseVectors && opening.generation === generation ? previous : undefined);
+      const count = await this.stageIncomingDocs(docs, requiresEmbedding, check, replay, reuseSpace);
+      const complete = replay.complete();
+      assertRecipe();
+      docs = [];
+      const differential = canDifferential && count > 0;
+      // The writer lease excludes other port writers. Also detect an out-of-band
+      // SQLite commit after staging began, before trusting any retained bytes.
+      const current = async (tx: SqlExecutor) => {
+        assertRecipe();
+        if (!Number.isSafeInteger(generation) || opening.generation !== generation) {
+          throw new PortError("unavailable", "retrieval generation changed during rebuild", true);
+        }
+        await replay.verifyBeforeWrite(tx, count);
+      };
+      const needsStaging = !differential || (!complete && space !== null && await this.store.run(async () => {
+        const { rows } = await this.store.db.query(
+          "SELECT 1 FROM incoming_rebuild_docs WHERE needs_vectors = 1 LIMIT 1",
         );
-        await this.store.run(() => this.store.transaction(async () => { await this.store.commitIncomingRebuildStagingIfChanged(identity); }));
-
+        return rows.length !== 0;
+      }));
+      if (needsStaging) {
+        const identity = await this.store.run(() =>
+          this.store.computeIncomingRebuildIdentity(chunking, options.snapshot_id ?? null, space),
+        );
+        await this.store.run(() => this.store.transaction(async tx => {
+          await current(tx);
+          await this.store.commitIncomingRebuildStagingIfChanged(identity);
+          await replay.staged(tx, identity);
+        }));
         if (space !== null) {
-          if (commitMode === "differential") {
-            await this.store.run(() =>
-              this.store.transaction(async (tx) => {
-                await tx.exec("CREATE TEMP TABLE IF NOT EXISTS reused_rebuild_docs (doc_id TEXT PRIMARY KEY); DELETE FROM reused_rebuild_docs;");
-                await tx.query(
-                  `INSERT INTO reused_rebuild_docs(doc_id)
-                   SELECT r.doc_id FROM rebuild_docs r JOIN retrieval_docs d ON d.doc_id = r.doc_id
-                   WHERE d.title = json_extract(r.doc, '$.title') AND d.body = json_extract(r.doc, '$.text')
-                     AND EXISTS (SELECT 1 FROM retrieval_chunks c WHERE c.doc_id = d.doc_id)
-                     AND NOT EXISTS (SELECT 1 FROM retrieval_chunks c WHERE c.doc_id = d.doc_id
-                       AND (c.embedding IS NULL OR c.dims IS NULL OR c.dims != ? OR c.space != ? OR c.embedded_at IS NULL))`,
-                  [space.dims, space.id],
-                );
-              }),
-            );
-          }
-          await this.embedRebuildStaging(space, sameSpace, commitMode === "differential", check, options.signal);
+          // A replacement stage may reuse the same chunk IDs. Guard each
+          // batch under the write lock so a rejected attempt cannot poison a retry.
+          const stage = async (entries: StagedVector[]) => {
+            await this.store.run(() => this.store.transaction(async tx => {
+              await current(tx);
+              await this.store.insertRebuildVectors(entries);
+            }));
+            replay.vectors(entries.length);
+          };
+          await this.embedRebuildStaging(space, differential, () => { check(); assertRecipe(); }, stage, options.signal);
         }
       }
 
       await this.store.run(async () => {
         check();
         options.assertCurrent?.();
-        await this.store.transaction(async (tx) => {
-          if (commitMode === "full") {
+        await this.writeWithinCapacity(async (tx) => {
+          await current(tx);
+          if (!differential) {
             await this.store.clearActiveDocs();
-            for (let last = ""; ; ) {
-              const pageDocs = await this.store.listRebuildDocsPage(last, REBUILD_STAGE_BATCH_SIZE);
-              if (pageDocs.length === 0) break;
-              for (const doc of pageDocs) {
-                check();
-                await this.store.writeDoc(tx, doc, this.tokens, this.overlap, this.countTokens, true);
-                last = doc.doc_id;
-              }
-            }
           } else {
-            const source = commitMode === "zero-embed" ? "incoming_rebuild_docs" : "rebuild_docs";
-            const extraFilter = commitMode === "differential" ? " OR NOT EXISTS (SELECT 1 FROM reused_rebuild_docs u WHERE u.doc_id = s.doc_id)" : "";
-            await this.deleteRemovedDocsAgainst(source);
-            for (let last = ""; ; ) {
-              const { rows } = await tx.query<{ doc_id: string; doc: string }>(
-                `SELECT s.doc_id, s.doc FROM ${source} s LEFT JOIN retrieval_docs d ON d.doc_id = s.doc_id
-                 WHERE s.doc_id > ? AND (d.doc_id IS NULL OR d.doc != s.doc${extraFilter})
-                 ORDER BY s.doc_id ASC LIMIT ?`,
-                [last, REBUILD_STAGE_BATCH_SIZE],
-              );
-              if (rows.length === 0) break;
-              for (const row of rows) {
-                check();
-                await this.store.writeDoc(tx, JSON.parse(row.doc) as RetrievalDoc, this.tokens, this.overlap, this.countTokens, false);
-                last = row.doc_id;
-              }
+            if (!replay.hasProvenIndex()) await this.store.verifyRebuildSearch();
+            if (!complete) await this.deleteRemovedDocs();
+          }
+          for (let last = ""; !complete; ) {
+            const rows = await this.store.incomingRebuildPage(last, REBUILD_STAGE_BATCH_SIZE, null);
+            if (rows.length === 0) break;
+            for (const row of rows) {
+              check();
+              await this.store.writeDoc(tx, JSON.parse(row.doc) as RetrievalDoc,
+                this.tokens, this.overlap, this.countTokens, {
+                  knownEmpty: !differential, rewriteChunks: row.needs_vectors === 1, layout: row.layout,
+                  ...(differential && space !== null ? { preserveSpace: space } : {}),
+                });
+              last = row.doc_id;
             }
-            await this.store.deleteMetaKeys(["checkpoint", "refusal"]);
           }
+          if (differential) await this.store.deleteMetaKeys(["checkpoint", "refusal"]);
           if (space !== null) {
-            if (commitMode !== "zero-embed") await this.store.applyRebuildVectorsToChunks(space, this.ctx.clock());
-            await this.store.setMeta("space", space, tx);
+            if (needsStaging) {
+              const fresh = !hasExisting && storedSpace === null && storedChunking === null &&
+                !migrationRequired && opening.unsafe === 0;
+              await this.store.applyRebuildVectorsToChunks(space, this.ctx.clock(), fresh);
+            }
+            if (!differential) await this.store.setMeta("space", space, tx);
           }
-          await this.store.setMeta("chunking", this.chunkingId(), tx);
+          await this.store.setMeta("chunking", chunking, tx);
           await this.store.setMeta("rebuilt", this.ctx.clock(), tx);
           await this.store.setMeta("migration_required", false, tx);
           if (space !== null && (await this.store.hasPending())) {
             throw new PortError("unavailable", "rebuild staging is incomplete", true);
           }
-          await this.store.clearRebuildStaging();
+          await this.store.clearRebuildStaging(space?.id ?? null);
+          check();
+          if (counter !== undefined && counter !== Buffer.byteLength) {
+            // Validate before invoking a custom tokenizer again. Built-in
+            // layouts have no callbacks between activation and capacity.
+            options.assertCurrent?.();
+            assertRecipe();
+            await this.checkPublishedLayouts(check);
+          }
+        }, () => {
+          // No asynchronous validation between the final check and the SQL
+          // commit (or the worker commit message). The writer is still held.
           check();
           options.assertCurrent?.();
+          check();
+          assertRecipe();
         });
         this.checkpoint = null;
         this.clearQueryVectorCache();
         await this.syncEngineMetadata();
+        if (reuseVectors && generation === opening.generation) published = await replay.publish(this.store.db, count);
       });
 
       for (const name of ["docs.json", "graph.json", "embed-checkpoint.json", "self-writes.json"]) {
@@ -1038,6 +1367,7 @@ export class EmbeddedRetrievalPort implements RetrievalPort {
         this.rebuilding = false;
       }
     }
+    if (!this.closed) this.publishedReplay = published;
   }
 
   private async syncEngineMetadata(): Promise<void> {

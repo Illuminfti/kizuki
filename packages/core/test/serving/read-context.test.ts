@@ -6,7 +6,8 @@ import { hardenLedgerFile } from "../../src/vault/init";
 import { openLedgerRead } from "../../src/ledger/read-context";
 import { openLedgerDirectory } from "../../src/vault/canon-files";
 import { gate, gateAsync } from "../../src/serving/gate";
-import { listAudit, revokeAgent } from "../../src/agents";
+import { ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA, ServeError } from "../../src/serving/types";
+import { listAudit, revokeAgent, setGrant } from "../../src/agents";
 import { serveFixture, type Fixture } from "./helpers";
 
 // These tests spawn real processes; bound them for a loaded host.
@@ -108,6 +109,81 @@ test("audited owner callback is query-only while its exact ledger receives one a
   expect(listAudit(f.db, "owner").length).toBe(before + 1);
   read.close();
   expect(() => gate(ctx, "search", {}, empty)).toThrow();
+});
+
+test("bound reads refuse a pinned cursor before projection, including during admission", async () => {
+  const { ctx } = await setup();
+  const statement = ctx.db.prepare("SELECT event_id FROM events");
+  let calls = 0;
+  const run = () => { calls++; return empty(); };
+  try {
+    const pin = () => { for (const _ of statement) break; };
+    const args = new Proxy({}, { ownKeys() { pin(); return []; } });
+    expect(() => gate(ctx, "timeline", args, run)).toThrow("not settled");
+    await expect(gateAsync(ctx, "search", {}, async () => run())).rejects.toThrow("not settled");
+    expect(calls).toBe(0);
+    statement.get();
+    ctx.db.transaction(() => {
+      expect(() => gate(ctx, "timeline", {}, run)).toThrow("not settled");
+    }).deferred();
+    expect(calls).toBe(0);
+    gate(ctx, "timeline", {}, run);
+    expect(calls).toBe(1);
+  } finally { statement.finalize(); }
+});
+
+test("bound reads refuse an unsettled projection or recheck and audit each admission once", async () => {
+  const { fixture: f, ctx } = await setup();
+  const statement = ctx.db.prepare("SELECT event_id FROM events");
+  const pin = () => { for (const _ of statement) break; return empty(); };
+  try {
+    for (const contract of [ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA] as const) {
+      expect(() => gate(ctx, "timeline", {}, pin, contract)).toThrow("not settled");
+      statement.get();
+      const pending = gateAsync(ctx, "search", {}, async () => empty(), contract);
+      pin();
+      await expect(pending).rejects.toThrow("not settled");
+      statement.get();
+    }
+    expect(() => gate(ctx, "timeline", {}, empty, ENVELOPE_SCHEMA, pin)).toThrow("not settled");
+    const rows = listAudit(f.db, "owner", { kind: "access" });
+    expect(rows).toHaveLength(5);
+    for (const row of rows) expect(row.denied).toEqual([{ id: `tool:${row.tool}`, reason: "held" }]);
+  } finally { statement.finalize(); }
+});
+
+test("a cursor stepped while sealing rolls back tentative success to a single audited refusal", async () => {
+  const { fixture: f, ctx } = await setup();
+  const statement = ctx.db.prepare("SELECT event_id FROM events");
+  try {
+    const data = { toJSON() { for (const _ of statement) break; return "synthetic result"; } };
+    expect(() => gate(ctx, "timeline", {}, () => ({ ...empty(), data }))).toThrow("not settled");
+    const rows = listAudit(f.db, "owner", { kind: "access" });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.denied).toEqual([{ id: "tool:timeline", reason: "held" }]);
+    expect(ctx.db.inTransaction).toBe(false);
+  } finally { statement.finalize(); }
+});
+
+test("bound publication rechecks the grant and overlapping calls retain separate audit outcomes", async () => {
+  const { fixture: f, read } = await setup();
+  const ctx = { ...f.agent("reader-private"), db: read.db };
+  if (ctx.principal.kind !== "agent") throw new Error("expected scoped fixture");
+  const epoch = ctx.principal.grant_epoch;
+  const cancelled = gateAsync(ctx, "search", { request: 1 }, async () => {
+    await Promise.resolve();
+    throw new ServeError("held", "cancelled");
+  });
+  const successful = gateAsync(ctx, "search", { request: 2 }, async () => empty());
+  await expect(cancelled).rejects.toThrow("cancelled");
+  expect((await successful).tool).toBe("search");
+  expect(() => gate(ctx, "timeline", { request: 3 }, () => {
+    setGrant(f.db, "reader-private", { tools: [] });
+    return empty();
+  })).toThrow("authority changed");
+  const rows = listAudit(f.db, "reader-private", { kind: "access" });
+  expect(rows.map(row => [row.query_shape.request, row.grant_epoch, row.denied.map(item => item.reason)]).sort())
+    .toEqual([[1, epoch, ["held"]], [2, epoch, []], [3, epoch, ["error"]]]);
 });
 
 test("inspection has no implicit audit writer and reserve failure withholds the callback", async () => {

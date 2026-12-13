@@ -1,14 +1,17 @@
 import type { EmbeddingSpace, RetrievalDoc, RetrievalQuery, Sensitivity } from "@kizuki/core";
 import { PortError } from "@kizuki/core";
 import { chunkContentHash } from "../../core/src/retrieval/chunker";
-import { canonicalJson } from "../../core/src/retrieval/native-store";
+import { canonicalJson, chunkLayoutDigest, COMPLETED_PREFIX_SQL } from "../../core/src/retrieval/native-store";
 import type {
+  IncomingDocument,
+  IncomingPageRow,
   NativeCandidateRow,
   NativeCorpusSize,
   NativeHealthCounts,
   NativePendingRow,
   NativeStoredEdge,
   PrecomputedChunk,
+  RebuildChunkSet,
 } from "../../core/src/retrieval/native-store";
 import { chunkDocument } from "./store";
 import type { StoredEdge } from "./store";
@@ -20,6 +23,14 @@ import {
   type SqlDatabase,
   type SqlExecutor,
 } from "./worker-database";
+
+export { chunkContentHash, chunkLayoutDigest, type IncomingDocument };
+
+export function checkChunkLayout(chunks: readonly { readonly text: string }[], expected: string | null | undefined): void {
+  if (expected != null && chunkLayoutDigest(chunks.map(chunk => chunk.text)) !== expected) {
+    throw new PortError("space_mismatch", "tokenizer changed during retrieval rebuild", false);
+  }
+}
 
 export interface CandidateRow {
   doc: RetrievalDoc;
@@ -106,8 +117,8 @@ export class SqlStore {
     void this.backend.call<void>("invalidateSpaceCache").catch(() => {});
   }
 
-  transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
-    return this.db.transaction((tx) => runStoreTransaction(() => fn(tx)));
+  transaction<T>(fn: (tx: SqlExecutor) => Promise<T>, beforeCommit?: () => void): Promise<T> {
+    return this.db.transaction((tx) => runStoreTransaction(() => fn(tx)), beforeCommit);
   }
 
   /** Stops queued/future callbacks. Already active work is explicitly not contained. */
@@ -140,6 +151,13 @@ export class SqlStore {
 
   getDoc(docId: string): Promise<RetrievalDoc | null> {
     return this.backend.call<RetrievalDoc | null>("getDoc", docId);
+  }
+
+  /** A duplicate input can fill positions on either side of a gap. The
+   * pending index and the unique document order each need one seek. */
+  async completedPrefix(tx: SqlExecutor, docId: string): Promise<number> {
+    const { rows } = await tx.query<{ prefix: number }>(COMPLETED_PREFIX_SQL, [docId,docId]);
+    return rows[0]!.prefix;
   }
 
   hasDoc(docId: string): Promise<boolean> {
@@ -186,38 +204,32 @@ export class SqlStore {
     tokens: number,
     overlap: number,
     countTokens?: (text: string) => number,
-    knownEmpty = false,
-    cacheSpace: EmbeddingSpace | null = null,
-    now?: string,
+    options: {
+      readonly knownEmpty?: boolean; readonly rewriteChunks?: boolean; readonly layout?: string | null;
+      readonly preserveSpace?: EmbeddingSpace;
+    } = {},
   ): Promise<void> {
     const precomputed = this.precomputeChunks(doc, tokens, overlap, countTokens);
-    await this.backend.call(
-      "writeDoc",
-      doc,
-      { tokens, overlap, mode: "plain", precomputed },
-      {
-        knownEmpty,
-        cacheSpace,
-        ...(now === undefined ? {} : { now }),
-      },
-    );
+    const { layout, ...write } = options;
+    checkChunkLayout(precomputed, layout);
+    await this.backend.call("writeDoc", doc, { tokens, overlap, mode: "plain", precomputed }, write);
   }
 
-  /** Replaces the document's chunks; their vectors are gone until embedded again. */
+  /** Recut only the failed or changed positions when the recipe is proven. */
   async writeChunks(
     _tx: SqlExecutor,
     doc: RetrievalDoc,
     tokens: number,
     overlap: number,
     countTokens?: (text: string) => number,
-    knownEmpty = false,
+    preserveSpace?: EmbeddingSpace,
   ): Promise<void> {
     const precomputed = this.precomputeChunks(doc, tokens, overlap, countTokens);
     await this.backend.call(
       "writeChunks",
       doc,
       { tokens, overlap, mode: "plain", precomputed },
-      { knownEmpty },
+      preserveSpace === undefined ? {} : { preserveSpace },
     );
   }
 
@@ -242,12 +254,14 @@ export class SqlStore {
     spaceId: string,
     dims: number,
     contentHashes: readonly string[],
+    expected?: EmbeddingSpace,
   ): Promise<Record<string, Float32Array>> {
     return this.backend.call<Record<string, Float32Array>>(
       "lookupCachedVectorsBatch",
       spaceId,
       dims,
       contentHashes,
+      expected,
     );
   }
 
@@ -259,22 +273,30 @@ export class SqlStore {
     return this.backend.call<void>("clearActiveDocs");
   }
 
-  clearRebuildStaging(): Promise<void> {
-    return this.backend.call<void>("clearRebuildStaging");
+  clearRebuildStaging(publishedSpace?: string | null): Promise<void> {
+    return this.backend.call<void>("clearRebuildStaging", publishedSpace);
   }
 
-  prepareIncomingRebuildTable(): Promise<void> {
-    return this.backend.call<void>("prepareIncomingRebuildTable");
+  prepareIncomingRebuildTable(): Promise<number> {
+    return this.backend.call<number>("prepareIncomingRebuildTable");
   }
 
   dropIncomingRebuildTable(): Promise<void> {
     return this.backend.call<void>("dropIncomingRebuildTable");
   }
 
+  // A verified, previously published batch needs only membership for the
+  // final anti-join and any later duplicate. Do not copy bodies to the worker.
+  stageRetainedRebuildBatch(entries: readonly Omit<IncomingDocument, 'doc'>[]): Promise<void> {
+    return this.backend.call<void>("stageIncomingRebuildBatch",
+      entries.map(({ doc_id, layout, chunkCount }) => ({ doc_id, doc: null, layout, chunkCount })));
+  }
+
   stageIncomingRebuildBatch(
-    entries: readonly { readonly doc_id: string; readonly doc: string }[],
+    entries: readonly IncomingDocument[],
+    reuseSpace?: Pick<EmbeddingSpace, "id" | "dims"> | null,
   ): Promise<void> {
-    return this.backend.call<void>("stageIncomingRebuildBatch", entries);
+    return this.backend.call<void>("stageIncomingRebuildBatch", entries, reuseSpace);
   }
 
   computeIncomingRebuildIdentity(
@@ -294,12 +316,12 @@ export class SqlStore {
     return this.backend.call<boolean>("commitIncomingRebuildStagingIfChanged", identity);
   }
 
-  listRebuildDocsPage(afterDocId: string, limit: number): Promise<RetrievalDoc[]> {
-    return this.backend.call<RetrievalDoc[]>("listRebuildDocsPage", afterDocId, limit);
+  incomingRebuildPage(after: string, limit: number, vectorDims: number | null | "check"): Promise<IncomingPageRow[]> {
+    return this.backend.call<IncomingPageRow[]>("incomingRebuildPage", after, limit, vectorDims);
   }
 
-  getRebuildVectorsForDocs(docIds: readonly string[]): Promise<Map<string, Float32Array>> {
-    return this.backend.call<Map<string, Float32Array>>("getRebuildVectorsForDocs", docIds);
+  getRebuildVectorsForDocs(docIds: readonly string[], dims: number): Promise<Map<string, Float32Array>> {
+    return this.backend.call<Map<string, Float32Array>>("getRebuildVectorsForDocs", docIds, dims);
   }
 
   insertRebuildVectors(
@@ -312,8 +334,12 @@ export class SqlStore {
     return this.backend.call<void>("insertRebuildVectors", entries);
   }
 
-  applyRebuildVectorsToChunks(space: EmbeddingSpace, now: string): Promise<void> {
-    return this.backend.call<void>("applyRebuildVectorsToChunks", space, now);
+  applyRebuildVectorsToChunks(space: EmbeddingSpace, now: string, fresh = false): Promise<void> {
+    return this.backend.call<void>("applyRebuildVectorsToChunks", space, now, fresh);
+  }
+
+  verifyRebuildSearch(): Promise<void> {
+    return this.backend.call<void>("verifyRebuildSearch");
   }
 
   rebuildFtsIndex(): Promise<void> {
@@ -380,12 +406,8 @@ export class SqlStore {
     return this.backend.call<NativePendingRow[]>("pending", limit, only);
   }
 
-  reuseVectors(
-    docId: string,
-    title: string,
-    chunks: readonly { chunk_id: string; index: number; text: string }[],
-  ): Promise<boolean> {
-    return this.backend.call<boolean>("reuseVectorsForRebuild", docId, title, chunks);
+  retainedRebuildChunks(entries: readonly RebuildChunkSet[], space: EmbeddingSpace): Promise<Set<string>> {
+    return this.backend.call<Set<string>>("retainedRebuildChunks", entries, space);
   }
 
   pendingCount(query?: RetrievalQuery): Promise<number> {

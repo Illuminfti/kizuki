@@ -1,7 +1,6 @@
-import { isWorldWireToken } from "@kizuki/core/world";
 import type { WorldData } from "@kizuki/core/world";
 import { clean } from "../../../output";
-import { KNOWN_OPTIONS, KNOWN_BOUNDS, temporalInput, coverageLine } from "./shared";
+import { isWorldWireToken, KNOWN_OPTIONS, KNOWN_BOUNDS, temporalInput, coverageLine } from "./shared";
 import type { WorldCliOp } from "./types";
 import { relationLines } from "./relation-render";
 

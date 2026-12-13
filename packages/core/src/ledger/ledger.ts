@@ -20,7 +20,7 @@ import { canonicalizeRfc3339Utc, isRfc3339 } from "../util/time";
 import { isUlid, ulid } from "../util/ulid";
 import { WORLD_MIGRATION_VERSIONS } from "../world/tables/versions";
 import { getConnection } from "./connections";
-import { EventRecordError, eventFromRow as fromRow, type EventRow } from "./event-record";
+import { EventRecordError, evidenceEventFromRow, eventFromRow as fromRow, type EventRow } from "./event-record";
 import { ABSENT_BYTE_HASH, EventOriginError, classifyNewEventOrigin } from "./event-origin";
 import { computeOriginBinding, nativeRequestDigest } from "./event-origin-binding";
 import { runImmediate } from "./busy";
@@ -286,9 +286,11 @@ function isPrimaryKeyConflict(error: unknown): boolean {
   return code === "SQLITE_CONSTRAINT_PRIMARYKEY" || code === "SQLITE_CONSTRAINT_UNIQUE";
 }
 
-function decodeStored(row: EventRow, db: Database): CaptureEvent {
+function decodeStored<T = CaptureEvent>(
+  row: EventRow, db: Database, decode: (row: EventRow, db: Database) => T,
+): T {
   try {
-    return fromRow(row, db);
+    return decode(row, db);
   } catch (error) {
     if (error instanceof EventRecordError || error instanceof EventOriginError) {
       throw new LedgerStoreError("corrupt", error.message, { cause: error });
@@ -665,7 +667,7 @@ function pageFromRows(
 ): LedgerPage {
   const last = rows.at(-1);
   return {
-    events: rows.map((row) => decodeStored(row, db)),
+    events: rows.map((row) => decodeStored(row, db, fromRow)),
     cursor:
       last === undefined
         ? previous
@@ -679,15 +681,24 @@ export function readEvent(db: Database, eventId: string): CaptureEvent | null {
   const row = db.query<EventRow, [string]>(
     `SELECT ${EVENT_COLUMNS} FROM events WHERE event_id = ?`,
   ).get(eventId);
-  return row === null ? null : decodeStored(row, db);
+  return row === null ? null : decodeStored(row, db, fromRow);
+}
+
+function liveEventRow(db: Database, eventId: string) {
+  return db.query<EventRow, [string]>(
+    `SELECT ${EVENT_COLUMNS} FROM events WHERE event_id=? AND ${LIVE_PREDICATE}`,
+  ).get(eventId);
 }
 
 /** Bounded current evidence lookup, sharing replay's source-tombstone ordering. */
 export function readLiveEvent(db: Database, eventId: string): CaptureEvent | null {
-  const row = db.query<EventRow, [string]>(
-    `SELECT ${EVENT_COLUMNS} FROM events WHERE event_id=? AND ${LIVE_PREDICATE}`,
-  ).get(eventId);
-  return row === null ? null : decodeStored(row, db);
+  const row = liveEventRow(db, eventId);
+  return row === null ? null : decodeStored(row, db, fromRow);
+}
+
+export function isLiveExternalEvent(db: Database, eventId: string): boolean {
+  const row = liveEventRow(db, eventId);
+  return row !== null && decodeStored(row, db, evidenceEventFromRow).origin === "external";
 }
 
 /** Metadata-only batches use the same accepted-at/event-id order as live replay. */
@@ -945,7 +956,7 @@ function* replayPages(
         `,
       )
       .all(...where.bindings, REPLAY_PAGE_SIZE);
-    for (const row of rows) yield decodeStored(row, db);
+    for (const row of rows) yield decodeStored(row, db, fromRow);
     const last = rows.at(-1);
     if (last === undefined || rows.length < REPLAY_PAGE_SIZE) return;
     cursor = { accepted_at: last.accepted_at, event_id: last.event_id };

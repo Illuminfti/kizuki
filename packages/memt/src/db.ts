@@ -1,6 +1,6 @@
 import { constants, Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** Extends Kizuki's lattice (`public < personal < private`) with `work` between `public` and `personal`. */
@@ -37,12 +37,13 @@ export function defaultMemtSnapshotDir(vaultPath: string): string {
   return join(vaultPath, ".kizuki", "memt", "snapshots");
 }
 
+// Match Core's engram evidence authorizer. Older indexes stored "evt:" verbatim.
+const EVENT_REF_PREFIXES = ["event:", "evt:"];
+
 export function canonicalSourceRef(ref: string): string {
   const trimmed = ref.trim();
-  if (trimmed.length === 0) return "";
-  if (trimmed.startsWith("event:")) {
-    const raw = trimmed.slice("event:".length);
-    if (raw.length > 0) return raw;
+  for (const prefix of EVENT_REF_PREFIXES) {
+    if (trimmed.startsWith(prefix) && trimmed.length > prefix.length) return trimmed.slice(prefix.length);
   }
   return trimmed;
 }
@@ -50,12 +51,10 @@ export function canonicalSourceRef(ref: string): string {
 export function normalizeSourceRefVariants(ref: string): string[] {
   const trimmed = ref.trim();
   if (trimmed.length === 0) return [];
-  const variants = new Set<string>([trimmed]);
-  if (trimmed.startsWith("event:")) {
-    const raw = trimmed.slice("event:".length);
-    if (raw.length > 0) variants.add(raw);
-  } else if (!trimmed.includes(":")) {
-    variants.add(`event:${trimmed}`);
+  const canonical = canonicalSourceRef(trimmed);
+  const variants = new Set([trimmed, canonical]);
+  if (!canonical.includes(":")) {
+    for (const prefix of EVENT_REF_PREFIXES) variants.add(prefix + canonical);
   }
   return [...variants];
 }
@@ -498,7 +497,9 @@ export function openMemtRegistryDb(dbPath: string, options: OpenMemtRegistryOpti
   const isFile = dbPath !== ":memory:" && dbPath !== "";
   if (isFile) mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
 
-  const db = new Database(dbPath);
+  const db = isFile
+    ? new Database(dbPath, constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE | constants.SQLITE_OPEN_NOFOLLOW)
+    : new Database(dbPath);
   try {
     if (process.platform === "darwin" && isFile) db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
     db.exec(
@@ -517,6 +518,65 @@ export function openMemtRegistryDb(dbPath: string, options: OpenMemtRegistryOpti
     backfillExperienceSourcesIfNeeded(db);
     enforceFileMode0600(dbPath);
     return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/** Memory-backed engines have no file binding. File-backed engines
+ * must not keep accepting operations after replacement or reconfiguration. */
+export function registryIdentity(path: string): string | null {
+  if (path === ":memory:" || path === "") return "memory";
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (stat === undefined) return null;
+  // A read must never repair permissions, even when a writer would.
+  if (!stat.isFile() || stat.nlink !== 1n || (stat.mode & 0o077n) !== 0n ||
+      (process.geteuid !== undefined && stat.uid !== BigInt(process.geteuid()))) {
+    throw new Error("invalid memory registry");
+  }
+  return `${path}\0${stat.dev}:${stat.ino}`;
+}
+
+/** Bind a SQLite handle to the selected registry. A directory can be
+ * replaced while the old handle remains usable, including its WAL files. */
+export function assertRegistryBinding(db: Database, path: string, identity: string): void {
+  if (identity === "memory") return;
+  if (registryIdentity(path) !== identity) throw new Error("memory registry changed");
+  // The Unix VFS can compare its actual descriptor with the pathname.
+  // This also checks the open-to-stat interval for a newly created file.
+  if (process.platform === "linux" || process.platform === "darwin") {
+    const moved = new Int32Array([-1]);
+    if (db.fileControl("main", constants.SQLITE_FCNTL_HAS_MOVED, moved) !== 0 || moved[0] !== 0) {
+      throw new Error("memory registry changed");
+    }
+  }
+}
+
+export function openBoundRegistry(path: string, readOnly: boolean): { db: Database; identity: string } {
+  if (readOnly) return openReadOnlyRegistry(path);
+  const prior = registryIdentity(path);
+  const db = openMemtRegistryDb(path);
+  try {
+    const identity = prior ?? registryIdentity(path);
+    if (identity === null) throw new Error("memory registry changed");
+    assertRegistryBinding(db, path, identity);
+    return { db, identity };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/** No migration, file repair, or registry creation on a read path. */
+export function openReadOnlyRegistry(path: string): { db: Database; identity: string } {
+  const identity = registryIdentity(path);
+  if (identity === null || identity === "memory") throw new Error("invalid disk registry");
+  const db = new Database(path, constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_NOFOLLOW);
+  try {
+    db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=150");
+    assertRegistryBinding(db, path, identity);
+    return { db, identity };
   } catch (error) {
     db.close();
     throw error;

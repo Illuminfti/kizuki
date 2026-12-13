@@ -1,5 +1,5 @@
 import type { ClaimV2Semantic, ClaimMeaning } from "../contracts/claim-v2";
-import { validateClaimV2Semantic, claimMeaning, validateClaimMeaning } from "../contracts/claim-v2";
+import { CLAIM_MEANING_SCHEMA, validateClaimV2Semantic, claimMeaning, validateClaimMeaning } from "../contracts/claim-v2";
 import { canonicalJson } from "../util/hash";
 import { semanticKey } from "./claim-v2-keys";
 
@@ -105,8 +105,13 @@ export function fromClaimV2SemanticRow(
   } catch {
     return INVALID;
   }
-  const meaning = validateClaimMeaning(parsed);
-  if (meaning !== null) return {ok:true,value:meaning};
+  // This is a private result of JSON.parse. The two closed schemas are
+  // disjoint. Only the matching validator needs to snapshot the tree.
+  if (typeof parsed === "object" && parsed !== null && "schema" in parsed &&
+      parsed.schema === CLAIM_MEANING_SCHEMA) {
+    const meaning = validateClaimMeaning(parsed);
+    return meaning === null ? INVALID : { ok: true, value: meaning };
+  }
   const validated = validateClaimV2Semantic(parsed);
   if (!validated.ok) return INVALID;
   return { ok: true, value: validated.value };

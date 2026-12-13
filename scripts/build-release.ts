@@ -414,6 +414,11 @@ if (import.meta.main) {
       const outfile = resolve(staging, binary.name);
       const result = await Bun.build({
         entrypoints: [resolve(root, binary.entrypoint)],
+        // Keep lazy commands and the SQL worker lazy in the single executable.
+        // No companion JS files or runtime imports from the checkout.
+        format: "esm",
+        splitting: true,
+        minify: { whitespace: true, identifiers: true },
         compile: {
           target,
           outfile,

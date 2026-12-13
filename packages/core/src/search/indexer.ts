@@ -16,7 +16,7 @@ import {
 } from "../vault/pages";
 import type { CanonPage, SkippedPage } from "../vault/pages";
 import { isDeterministicBrief, projectablePageEvidence, type WalkEvidence } from "../vault/provenance";
-import { initSearch } from "./schema";
+import { hasSearchDocumentIds, initSearch } from "./schema";
 
 export type DocScope = "canon" | "ledger";
 
@@ -412,6 +412,16 @@ function stampSearch(
   };
 }
 
+// A full repair has just regenerated every companion row. Compare every
+// field without TEXT affinity (+), including NULLs and non-text FTS values.
+// Unique rowids plus equal counts rule out both missing and extra rows.
+const EXACT_FTS_CONTENT = `SELECT 1 WHERE
+  (SELECT count(*) FROM main.search_docs_content) = (SELECT count(*) FROM search_documents)
+  AND NOT EXISTS (
+    SELECT 1 FROM search_docs f LEFT JOIN search_documents d ON d.rowid=f.rowid
+    WHERE d.rowid IS NULL OR ${DOCUMENT_COLUMNS.split(/,\s*/).map(name => `+f.${name} IS NOT +d.${name}`).join(" OR ")}
+  )`;
+
 function projectSearchDocsInternal(
   db: Database,
   pages: readonly CanonPage[],
@@ -437,11 +447,20 @@ function projectSearchDocsInternal(
     insert.run(...documentBindings(pageDocument(page, admitted.revision.authority)));
     pageCount += 1;
   }
-  db.exec("DELETE FROM search_docs");
-  db.exec(
-    `INSERT INTO search_docs (rowid, ${DOCUMENT_COLUMNS})
-     SELECT rowid, ${DOCUMENT_COLUMNS} FROM search_documents`,
-  );
+  const fullFtsRepair = !clearExistingCanon && hasSearchDocumentIds(db);
+  const reuseContent = fullFtsRepair && db.query(EXACT_FTS_CONTENT).get() !== null;
+  if (fullFtsRepair) {
+    // DELETE can only see stored rows. Reset postings and sizes first,
+    // including any orphans left behind by missing or damaged content.
+    db.exec("INSERT INTO search_docs(search_docs) VALUES ('rebuild')");
+  }
+  if (!reuseContent) {
+    db.exec("DELETE FROM search_docs");
+    db.exec(
+      `INSERT INTO search_docs (rowid, ${DOCUMENT_COLUMNS})
+       SELECT rowid, ${DOCUMENT_COLUMNS} FROM search_documents`,
+    );
+  }
   // A schema-only recovery has no canon snapshot. Preserve ledger search and
   // require a canon rebuild instead of trusting the old companion payload.
   if (clearExistingCanon && pages.length === 0) withheld = Math.max(withheld, prior);

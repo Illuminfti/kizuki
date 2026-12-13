@@ -6,7 +6,7 @@ import { getClaim } from "../../claims/store";
 import { eligible, loadCanon, pageDecision } from "../canon";
 import { claimReader, claimPublicationFingerprint } from "../claims";
 import type { Served } from "../gate";
-import { currentQuotedSource, eventDecision } from "../ledger";
+import { currentQuotedSource, eventDecision, readServableEvents } from "../ledger";
 import { ServeError } from "../types";
 import type { ServeContext } from "../types";
 
@@ -49,6 +49,17 @@ export function validatePublication(ctx: ServeContext, tool: Tool, served: Serve
       if (page === undefined || !eligible(page) || (pageHashes.has(id) && pageHashes.get(id) !== page.contentHash)) refuse();
       const decision = pageDecision(index, ctx.principal.grant, page);
       if (!decision.allow || underLabeled(pageLabels.get(id), decision.sensitivity)) refuse();
+    }
+  }
+  // Reflex publishes event metadata, even for oversized evidence. Reuse
+  // its bounded fact lookup. An event ID is never a claim identifier.
+  if (served.audit_events?.length) {
+    const facts = readServableEvents(ctx.db, served.audit_events.map(item => item.id));
+    for (const item of served.audit_events) {
+      const current = facts.get(item.id);
+      if (!current) refuse();
+      const decision = eventDecision(ctx.principal.grant, current, ctx);
+      if (!decision.allow || item.sensitivity !== decision.sensitivity) refuse();
     }
   }
   const claims = served.audit_served ?? [];

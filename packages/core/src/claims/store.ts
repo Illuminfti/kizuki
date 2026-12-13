@@ -524,6 +524,37 @@ export function getClaim(db: Database, claimId: string): Claim | null {
   return row === null ? null : rowToClaim(row);
 }
 
+/** The serving checks need neither bodies nor object values to count claims.
+ * Preserve SQL scope before materialization, raw labels and all residual checks.
+ * These records cannot be published or used as full claims. */
+export type ClaimReadFacts = Pick<Claim, "claim_id" | "frontmatter" | "subjects" | "subject" |
+  "valid_from" | "taint" | "authority" | "status" | "confidence" | "provenance" |
+  "retracted_at" | "superseded_by"> & { sensitivity: string | null };
+
+export function* liveClaimFacts(db: Database, scope: ClaimReadScope): Generator<ClaimReadFacts> {
+  if (!tableExists(db, "claims")) return;
+  const permitted = claimReadSql(db, scope, "claims", true);
+  const statement = db.prepare<Pick<ClaimRow, keyof ClaimReadFacts>, (string | number)[]>(
+    `SELECT claim_id, frontmatter, subjects, subject, valid_from, taint, authority,
+            status, confidence, provenance, retracted_at, superseded_by, sensitivity
+       FROM claims WHERE status = 'live' AND (${permitted.sql})
+       ORDER BY created_at, claim_id`,
+  );
+  try {
+    for (const row of statement.iterate(...permitted.bindings)) {
+      yield {
+        ...row,
+        status: row.status as ClaimStatus,
+        authority: row.authority as AuthorityTier,
+        taint: row.taint as ClaimTaint,
+        frontmatter: parseJsonObject(row.frontmatter),
+        subjects: parseStringArray(row.subjects, "subjects"),
+        provenance: parseStringArray(row.provenance, "provenance"),
+      };
+    }
+  } finally { statement.finalize(); }
+}
+
 export function listClaims(
   db: Database,
   opts: { status?: ClaimStatus; claim_key?: string; subject?: string; keyed?: boolean; limit?: number; filter?: (claim: Claim) => boolean; visibility?: ClaimVisibility; scope?: ClaimReadScope } = {},

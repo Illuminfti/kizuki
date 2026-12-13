@@ -2,7 +2,7 @@ import { TOOLS, type Tool } from "../../core/src/agents/types";
 import { trimServingCaches } from "../../core/src/serving/canon";
 import { negotiateServeContract } from "../../core/src/serving/contract";
 import { ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA } from "../../core/src/serving/types";
-import type { ServeContext } from "../../core/src/serving/types";
+import type { ResponseContract, ServeContext } from "../../core/src/serving/types";
 import {
   INSTRUCTIONS, emptyMemtHealthSnapshot, peekLightMemtConfig, refusedResult, servedResult,
   type ToolPayload, type ToolResult,
@@ -94,13 +94,15 @@ function canFastHandleCall(tool: string, rawArgs: unknown, vaultPath: string, sc
   }
 }
 
-const FAST_V1_HANDLERS: Partial<Record<Tool, (ctx: ServeContext, args: Record<string, unknown>) => Promise<ToolPayload>>> = {
-  search: async (ctx, a) => (await import("../../core/src/serving/search")).serveSearch(ctx, a as never),
-  get_page: async (ctx, a) => (await import("../../core/src/serving/page")).serveGetPage(ctx, a as never),
-  query_entities: async (ctx, a) => (await import("../../core/src/serving/entities")).serveEntities(ctx, a as never),
-  timeline: async (ctx, a) => (await import("../../core/src/serving/timeline")).serveTimeline(ctx, a as never),
-  graph_neighbors: async (ctx, a) => (await import("../../core/src/serving/graph")).serveGraph(ctx, a as never),
-  system_health: async (ctx) => (await import("../../core/src/serving/health")).serveHealth(ctx),
+// Use the very same serving functions and the contract negotiated below.
+// A scoped first read need not load the write and world dispatch graph.
+const FAST_READ_HANDLERS: Partial<Record<Tool, (ctx: ServeContext, args: Record<string, unknown>, contract: ResponseContract) => Promise<ToolPayload>>> = {
+  search: async (ctx, a, contract) => (await import("../../core/src/serving/search")).serveSearch(ctx, a as never, contract),
+  get_page: async (ctx, a, contract) => (await import("../../core/src/serving/page")).serveGetPage(ctx, a as never, contract),
+  query_entities: async (ctx, a, contract) => (await import("../../core/src/serving/entities")).serveEntities(ctx, a as never, contract),
+  timeline: async (ctx, a, contract) => (await import("../../core/src/serving/timeline")).serveTimeline(ctx, a as never, contract),
+  graph_neighbors: async (ctx, a, contract) => (await import("../../core/src/serving/graph")).serveGraph(ctx, a as never, contract),
+  system_health: async (ctx, _, contract) => (await import("../../core/src/serving/health")).serveHealth(ctx, contract),
   context_packet: async (ctx, a) => (await import("../../core/src/serving/packet")).serveContextPacket(ctx, a as never),
 };
 
@@ -125,10 +127,10 @@ async function dispatchFastRead(ctx: ServeContext, tool: Tool, rawArgs: Record<s
         ? { operation: "describe", valid: { kind: "all" }, knownAt: { kind: "current" } }
         : { operation: args["operation"], label: args["label"] ?? "", valid: { kind: "all" }, knownAt: { kind: "current" } };
       envelope = serveWorldView(liveCtx, worldArgs);
-    } else if (resolvedContract !== ENVELOPE_SCHEMA || FAST_V1_HANDLERS[tool] === undefined) {
+    } else if ((tool === "context_packet" && resolvedContract !== ENVELOPE_SCHEMA) || FAST_READ_HANDLERS[tool] === undefined) {
       envelope = await (await import("../../core/src/serving/dispatch")).dispatchServeTool(liveCtx, tool, args, { response_contract: effectiveContract });
     } else {
-      envelope = await FAST_V1_HANDLERS[tool]!(liveCtx, args);
+      envelope = await FAST_READ_HANDLERS[tool]!(liveCtx, args, resolvedContract);
     }
     return servedResult(envelope, performance.now() - started, !scoped && tool !== "system_health");
   } catch (error) {

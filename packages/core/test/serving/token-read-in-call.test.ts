@@ -55,6 +55,7 @@ function subjectScene() {
   const capture = (
     subjects: readonly string[],
     sensitivity: "public" | "private" = "public",
+    sourceKey = source,
   ): string => {
     const id = ulid();
     const stored = accept(
@@ -68,7 +69,7 @@ function subjectScene() {
         sensitivity_hint: sensitivity,
         subjects: subjects.map((subject_id) => ({ subject_id, role: "about" })),
       },
-      { source: { source_key: source, expected_revision: 1 } },
+      { source: { source_key: sourceKey, expected_revision: 1 } },
     );
     if (stored.status !== "stored")
       throw new Error(`capture: ${stored.status}`);
@@ -158,7 +159,7 @@ test("issuing a projection's subjects ahead, per source, equals issuing each sub
           text.includes("INSERT OR IGNORE INTO world_wire_raw_subject_members"),
         ).length;
         probes = sql.filter((text) =>
-          text.startsWith("SELECT 1 FROM events WHERE events.connector_id=?"),
+          text.startsWith("SELECT 1 FROM ") && text.includes("WHERE events.connector_id=?"),
         ).length;
         return answers;
       })
@@ -251,7 +252,7 @@ test("a token packet issues each source's subjects with one membership write per
         ).length,
       ).toBeLessThanOrEqual(3);
       expect(
-        sql.filter((text) => text.startsWith("SELECT 1 FROM events WHERE events.connector_id=?"))
+        sql.filter((text) => text.startsWith("SELECT 1 FROM ") && text.includes("WHERE events.connector_id=?"))
           .length,
       ).toBe(0);
     } finally {
@@ -473,4 +474,41 @@ test("a v2 packet projects its served canon chunks against one canon load per tr
     // Without an index each chunk would walk and load the vault again.
     expect(project.mock.calls.every(call => call[2] !== undefined)).toBe(true);
   } finally { project.mockRestore(); live.dispose(); }
+});
+
+test("subject membership starts at the selected source, even on a shared connector", () => {
+  const f = subjectScene();
+  try {
+    const target=f.capture(["topic:a","topic:b"]);
+    const second=f.capture(["topic:b"]);
+    const privateId=f.capture(["topic:a"],"private");
+    const other=enrollSource(f.db,CONNECTOR,"public");
+    expect(other).not.toBe(f.source);
+    const foreign=f.capture(["topic:b"],"public",other);
+    for(const grouped of [false,true]) {
+      const reader=f.reader(grouped?"joined-many":"joined-one");
+      const spy=spyOn(f.db,"query");
+      const calls: string[]=[];
+      try {
+        f.db.transaction(()=>{
+          const scope=referenceScope(reader);
+          const items=[{eventId:target,ids:grouped?["topic:a","topic:b"]:["topic:b"]}];
+          prepareEventRawSubjects(scope,items);
+          expect(eventRawSubjectRefs(scope,target,items[0]!.ids).length).toBe(items[0]!.ids.length);
+        }).immediate();
+        calls.push(...spy.mock.calls.map(([sql])=>String(sql))
+          .filter(sql=>sql.includes("INSERT OR IGNORE INTO world_wire_raw_subject_members")));
+      } finally {spy.mockRestore();}
+      const written=issuedMembers(f.db,reader).rows.map(r=>r.event_id);
+      expect(written.sort()).toEqual((grouped?[target,target,second]:[target,second]).sort());
+      expect(written.includes(privateId)||written.includes(foreign)).toBe(false);
+      expect(calls).toHaveLength(1);
+      const query=calls[0]!;
+      using plan=f.db.prepare<{detail:string},null[]>(`EXPLAIN QUERY PLAN ${query}`);
+      const steps=plan.all(...Array((query.match(/\?/g)??[]).length).fill(null));
+      const first=steps.find(s=>/^(SCAN|SEARCH) /u.test(s.detail));
+      expect(first?.detail).toContain("source_event_bindings_source");
+      expect(steps.some(s=>s.detail.includes("events_connector_idx"))).toBe(false);
+    }
+  } finally {f.dispose();}
 });

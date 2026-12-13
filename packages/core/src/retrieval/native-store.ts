@@ -4,10 +4,14 @@
  * Combines bun:sqlite (WAL, foreign_keys=ON, secure_delete=ON, temp_store=FILE),
  * rowid-aligned FTS5 + B-tree title trigrams, pre-computed document-scope/v1 hashes,
  * NormalizedVectorSlab + streaming CompactInt8Slab for large corpora,
- * content-addressed chunk_embedding_cache, and cached CSR PPR graph transitions.
+ * indexed active vectors with a displaced-content cache, and cached CSR PPR graph transitions.
  */
 
 import { Database } from "bun:sqlite";
+import { manageDatabaseLifetime } from "../ledger/lifetime";
+import {
+  discardStaleCapacity, incompatibleEmbedding, initializeCapacity, nativeHealthCounts, remainingCapacity, validEmbeddingShape,
+} from "./native-capacity";
 import type { Statement } from "bun:sqlite";
 import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -24,7 +28,7 @@ import type {
 import { toFtsQuery } from "../search/query";
 import { sha256Hex } from "../util/hash";
 import {
-  ChunkEmbeddingCache,
+  chunkContentHash,
   chunkDocumentDeterministic,
   decodeFloat32Blob,
   encodeFloat32Blob,
@@ -40,6 +44,17 @@ export const NATIVE_RETRIEVAL_STORE_REL = "store/retrieval.db";
 export const TRIGRAM_SIMILARITY_THRESHOLD = 0.2;
 const LOOKUP_CHUNK = 500;
 const PAGE_STREAM_SIZE = 1_000;
+// A slot keeps at least 128 spills. Rotate only between upsert transactions
+// so even an edit larger than a slot can be undone in one subsequent batch.
+const UNDO_SPILLS = 128;
+type UndoWindow = { slot: 0 | 1; spills: number; space: string };
+
+export const COMPLETED_PREFIX_SQL = `SELECT coalesce(
+      (SELECT chunk_index FROM retrieval_chunks INDEXED BY retrieval_chunks_pending
+        WHERE doc_id=? AND embedding IS NULL ORDER BY chunk_index LIMIT 1),
+      (SELECT chunk_index+1 FROM retrieval_chunks WHERE doc_id=? ORDER BY chunk_index DESC LIMIT 1),
+      0) AS prefix`;
+
 /** Above 32 MiB of Float32 vectors (~21.8k chunks at 384d), keep Int8-only slab in RAM and re-rank shortlist from SQLite. */
 const DEFAULT_COMPACT_SLAB_BYTES = 32 * 1024 * 1024;
 const COMPACT_SHORTLIST_MULTIPLIER = 8;
@@ -73,6 +88,35 @@ export interface NativeStoredEdge {
   readonly provenance: readonly string[];
 }
 
+export interface IncomingPageRow {
+  readonly doc_id: string;
+  readonly doc: string;
+  readonly needs_vectors: number;
+  readonly layout: string | null;
+}
+
+export interface IncomingDocument {
+  readonly chunkCount?: number;
+  readonly doc_id: string;
+  readonly doc: string;
+  readonly layout?: string;
+}
+
+/** A custom tokenizer can change behavior without changing its name.
+ * Compare the exact ordered text boundaries, not just the chunk count. */
+export function chunkLayoutDigest(texts: readonly string[]): string {
+  // A long overlap can expand even a small input beyond the runtime's
+  // maximum string length. Keep the exact canonical array bytes.
+  const hash = new Bun.CryptoHasher("sha256").update("[");
+  let first = true;
+  for (const text of texts) {
+    if (!first) hash.update(",");
+    first = false;
+    hash.update(JSON.stringify(text));
+  }
+  return hash.update("]").digest("hex");
+}
+
 export interface NativeCorpusSize {
   text_bytes: number;
   payload_bytes: number;
@@ -93,6 +137,25 @@ export interface PrecomputedChunk {
   readonly index: number;
   readonly text: string;
   readonly content_hash: string;
+}
+
+type ChunkPosition = Pick<PrecomputedChunk, "chunk_id" | "index" | "text">;
+type ActiveChunk = {
+  chunk_id: string; chunk_index: number; body: string; content_hash: string; complete: number | null;
+};
+
+function finiteEmbedding(blob: Uint8Array, dims: number): boolean {
+  if (blob.byteLength !== dims * Float32Array.BYTES_PER_ELEMENT) return false;
+  const values = blob.byteOffset % Float32Array.BYTES_PER_ELEMENT === 0
+    ? new Float32Array(blob.buffer, blob.byteOffset, dims) : decodeFloat32Blob(blob, dims);
+  for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i])) return false;
+  return true;
+}
+
+export interface RebuildChunkSet {
+  readonly doc_id: string;
+  readonly title: string;
+  readonly chunks: readonly ChunkPosition[];
 }
 
 export interface NativeChunkingParams {
@@ -172,6 +235,17 @@ CREATE INDEX IF NOT EXISTS retrieval_chunks_content_hash ON retrieval_chunks(spa
 CREATE INDEX IF NOT EXISTS entity_edges_target ON entity_edges(target);
 CREATE INDEX IF NOT EXISTS rebuild_doc_provenance_doc ON rebuild_doc_provenance(doc_id);
 CREATE INDEX IF NOT EXISTS rebuild_vectors_doc ON rebuild_vectors(doc_id);
+CREATE TEMP TABLE IF NOT EXISTS undo_publication (id INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+CREATE TEMP TRIGGER IF NOT EXISTS invalidate_legacy_insert AFTER INSERT ON main.chunk_embedding_cache
+WHEN NEW.content_hash NOT GLOB 'u[01]:*' BEGIN
+  DELETE FROM undo_publication;
+END;
+-- Old writers duplicated active vectors under a bare hex hash. Retire
+-- those duplicates by key as their active rows leave, including cascades.
+CREATE TEMP TRIGGER IF NOT EXISTS retire_legacy_vector AFTER DELETE ON main.retrieval_chunks
+WHEN OLD.space IS NOT NULL BEGIN
+  DELETE FROM chunk_embedding_cache WHERE space = OLD.space AND content_hash = OLD.content_hash;
+END;
 `;
 
 export function canonicalJson(value: unknown): string {
@@ -482,10 +556,9 @@ export class NativeRetrievalDb {
   readonly db: Database;
   readonly dbPath: string;
   readonly migratedFromPglite: boolean;
-  private readonly stmts = new Map<string, Statement>();
-  private readonly embedCache = new ChunkEmbeddingCache(2_048);
   private closed = false;
-  private cleanSpaceKey: string | null = null;
+  private editing: UndoWindow | undefined;
+  private snapshotVersion: number | null = null;
   private vectorGeneration = 1;
   private graphGeneration = 1;
   private vectorSlab: NormalizedVectorSlab | null = null;
@@ -518,11 +591,14 @@ export class NativeRetrievalDb {
     }
     this.migratedFromPglite = migrated;
 
-    this.db = new Database(this.dbPath);
+    // The ledger's bounded owner also retires early iterators and finalizes
+    // statements outside Bun's query cache before releasing the WAL.
+    this.db = manageDatabaseLifetime(new Database(this.dbPath));
     try {
       this.db.exec(`
         PRAGMA busy_timeout = 0;
         PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 8388608;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
         PRAGMA secure_delete = ON;
@@ -547,23 +623,27 @@ export class NativeRetrievalDb {
       }
     }
     this.db.exec(SCHEMA_SQL);
+    initializeCapacity(this.db);
     this.db.transaction(() => {
       this.db.exec("INSERT OR IGNORE INTO schema_migrations(version) VALUES (1), (2), (3)");
       this.setMeta("schema", 3);
+      // Older writers saved the last success even beyond a missing chunk.
+      const saved = this.meta("checkpoint") as { doc_id: string; space: string; chunk_index: number } | null;
+      if (saved !== null) {
+        const active = this.meta("space") as EmbeddingSpace | null;
+        const prefix = typeof saved.doc_id === "string" && active !== null && active.id === saved.space
+          ? (this.stmt(COMPLETED_PREFIX_SQL).get(saved.doc_id, saved.doc_id) as { prefix: number }).prefix : 0;
+        if (prefix === 0 || prefix !== saved.chunk_index) {
+          this.setMeta("checkpoint", prefix ? { doc_id: saved.doc_id, space: saved.space, chunk_index: prefix } : null);
+        }
+      }
     }).immediate();
 
     const legacy = ["docs.json", "graph.json"].some((name) => existsSync(join(this.dataDir, "store", name)));
     if (legacy && this.meta("rebuilt") === null) this.setMeta("migration_required", true);
   }
 
-  private stmt(sql: string): Statement {
-    let compiled = this.stmts.get(sql);
-    if (compiled === undefined) {
-      compiled = this.db.query(sql);
-      this.stmts.set(sql, compiled);
-    }
-    return compiled;
-  }
+  private stmt(sql: string): Statement { return this.db.query(sql); }
 
   private disposeSlabs(): void {
     if (this.vectorSlab !== null) { this.vectorSlab.zeroOut(); this.vectorSlab = null; }
@@ -571,13 +651,18 @@ export class NativeRetrievalDb {
   }
 
   private resetAllCaches(): void {
-    this.cleanSpaceKey = null;
-    this.embedCache.clear();
     this.invalidateVectorSlab();
     this.invalidateGraphCache();
   }
 
-  invalidateSpaceCache(): void { this.cleanSpaceKey = null; }
+  invalidateSpaceCache(): void { this.db.exec("DELETE FROM temp.capacity_space"); }
+
+  private observeSnapshot(): number {
+    const current = this.db.query<{ data_version: number }, []>("PRAGMA main.data_version").get()!.data_version;
+    if (this.snapshotVersion !== null && this.snapshotVersion !== current) this.resetAllCaches();
+    this.snapshotVersion = current;
+    return current;
+  }
   invalidateVectorSlab(): void { this.vectorGeneration += 1; this.disposeSlabs(); }
   invalidateGraphCache(): void { this.graphGeneration += 1; if (this.graphCache.size > 0) this.graphCache.clear(); }
 
@@ -592,16 +677,19 @@ export class NativeRetrievalDb {
 
   execSql(sql: string): void {
     this.db.exec(sql);
-    this.cleanSpaceKey = null;
     if (/^\s*ROLLBACK\b/i.test(sql)) this.resetAllCaches();
   }
 
-  beginImmediate(): void { this.cleanSpaceKey = null; this.db.exec("BEGIN IMMEDIATE"); }
+  beginImmediate(): void { this.db.exec("BEGIN IMMEDIATE"); this.editing = undefined; }
   commit(): void { this.db.exec("COMMIT"); }
   rollback(): void {
     try { this.db.exec("ROLLBACK"); } finally { this.resetAllCaches(); }
   }
-  transaction<T>(fn: () => T): T { this.cleanSpaceKey = null; return this.db.transaction(fn).immediate(); }
+  transaction<T>(fn: () => T): T {
+    this.editing = undefined;
+    try { return this.db.transaction(fn).immediate(); }
+    catch (error) { this.resetAllCaches(); throw error; }
+  }
 
   meta(key: string): unknown {
     const row = this.stmt("SELECT value FROM retrieval_meta WHERE key = ?").get(key) as { value: string } | null;
@@ -609,14 +697,14 @@ export class NativeRetrievalDb {
   }
 
   setMeta(key: string, value: unknown): void {
-    if (key === "space") { this.cleanSpaceKey = null; this.invalidateVectorSlab(); }
+    if (key === "space") { this.invalidateVectorSlab(); }
     this.stmt("INSERT INTO retrieval_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
       .run(key, JSON.stringify(value));
   }
 
   deleteMetaKeys(keys: readonly string[]): void {
     if (keys.length === 0) return;
-    if (keys.includes("space")) { this.cleanSpaceKey = null; this.invalidateVectorSlab(); }
+    if (keys.includes("space")) { this.invalidateVectorSlab(); }
     const del = this.stmt("DELETE FROM retrieval_meta WHERE key = ?");
     for (const key of keys) del.run(key);
   }
@@ -630,60 +718,207 @@ export class NativeRetrievalDb {
     return this.stmt("SELECT 1 FROM retrieval_docs WHERE doc_id = ?").get(docId) !== null;
   }
 
-  prepareIncomingRebuildTable(): void {
+  prepareIncomingRebuildTable(): number {
     this.db.exec(`
-      CREATE TEMP TABLE IF NOT EXISTS incoming_rebuild_docs (doc_id TEXT PRIMARY KEY, doc TEXT NOT NULL);
-      DELETE FROM incoming_rebuild_docs;
-      DROP TABLE IF EXISTS reused_rebuild_docs;
+      CREATE TEMP TABLE IF NOT EXISTS incoming_rebuild_docs (
+        doc_id TEXT PRIMARY KEY, doc TEXT, needs_vectors INTEGER NOT NULL, layout TEXT, chunk_count INTEGER NOT NULL
+      ) WITHOUT ROWID
     `);
+    this.stmt("DELETE FROM incoming_rebuild_docs").run();
+    const version = this.db.query<{ data_version: number }, []>("PRAGMA main.data_version").get()!.data_version;
+    discardStaleCapacity(this.db, version);
+    return version;
   }
 
   dropIncomingRebuildTable(): void {
-    this.db.exec("DROP TABLE IF EXISTS incoming_rebuild_docs; DROP TABLE IF EXISTS reused_rebuild_docs;");
+    this.db.exec("DROP TABLE IF EXISTS incoming_rebuild_docs");
   }
 
-  stageIncomingRebuildBatch(entries: readonly { readonly doc_id: string; readonly doc: string }[]): void {
+  /** These lookups are part of the serving and erasure contracts. Compare
+   * membership in both directions. Cardinality alone can miss a replacement. */
+  private currentMemberships(doc: RetrievalDoc): boolean {
+    const subjects = new Set(doc.subjects);
+    const provenance = new Set(doc.provenance);
+    const rows = this.stmt(
+      "SELECT subject FROM retrieval_doc_subjects WHERE doc_id = ? LIMIT ?",
+    ).all(doc.doc_id, subjects.size + 1) as Array<{ subject: string }>;
+    if (rows.length !== subjects.size || rows.some(row => !subjects.has(row.subject))) return false;
+    const refs = this.stmt(
+      "SELECT prov FROM retrieval_doc_provenance WHERE doc_id = ? LIMIT ?",
+    ).all(doc.doc_id, provenance.size + 1) as Array<{ prov: string }>;
+    if (refs.length !== provenance.size || refs.some(row => !provenance.has(row.prov))) return false;
+    const edges = this.stmt(
+      "SELECT target, payload FROM entity_edges WHERE source = ? LIMIT ?",
+    ).all(doc.doc_id, subjects.size + 1) as Array<{ target: string; payload: string }>;
+    return edges.length === subjects.size && edges.every(row =>
+      subjects.has(row.target) && row.payload === JSON.stringify(makeSubjectEdge(doc, row.target)));
+  }
+
+  private activeChunks(
+    docId: string, space: Pick<EmbeddingSpace, "id" | "dims"> | null,
+  ): ActiveChunk[] {
+    // Lexical chunks must still be ready for a later embedding pass.
+    if (space === null) {
+      return this.stmt(`SELECT chunk_id, chunk_index, body, content_hash,
+          (embedding IS NULL AND embedded_at IS NULL AND dims IS NULL AND space IS NULL) AS complete
+          FROM retrieval_chunks WHERE doc_id = ? ORDER BY chunk_index`).all(docId) as ActiveChunk[];
+    }
+    const query = this.stmt(`SELECT chunk_id, chunk_index, body, content_hash, embedding,
+         (dims = ? AND space = ? AND embedded_at IS NOT NULL AND typeof(embedding) = 'blob'
+          AND length(embedding) = ?) AS complete
+         FROM retrieval_chunks WHERE doc_id = ? ORDER BY chunk_index`);
+    const args = [space.dims, space.id, space.dims * 4, docId] as const;
+    // Length alone cannot disqualify NaN or infinity. Inspect one BLOB at
+    // a time, keeping only the shape and text in the comparison buffer.
+    const rows: ActiveChunk[] = [];
+    for (const raw of query.iterate(...args)) {
+      const { embedding, ...row } = raw as ActiveChunk & { embedding: Uint8Array | null };
+      if (row.complete === 1 && (!embedding || !finiteEmbedding(embedding, space.dims))) row.complete = 0;
+      rows.push(row);
+    }
+    return rows;
+  }
+
+  /** Used both when deciding what the model should see and when committing
+   * the new generation. A different position, title or damaged row is a miss. */
+  private stablePositions(rows: readonly ActiveChunk[], title: string, chunks: readonly ChunkPosition[]): Set<string> {
+    const stable = new Set<string>();
+    for (const row of rows) {
+      const current = chunks[row.chunk_index];
+      if (row.complete === 1 && current !== undefined && current.index === row.chunk_index &&
+          current.chunk_id === row.chunk_id && current.text === row.body &&
+          chunkContentHash(row.body, title) === row.content_hash) stable.add(row.chunk_id);
+    }
+    return stable;
+  }
+
+  retainedRebuildChunks(entries: readonly RebuildChunkSet[], space: EmbeddingSpace): Set<string> {
+    const retained = new Set<string>();
+    if (!this.matchesActiveSpace(space.id, space.dims, space)) return retained;
+    const getTitle = this.stmt("SELECT title FROM retrieval_docs WHERE doc_id = ?");
+    for (const entry of entries) {
+      const prior = getTitle.get(entry.doc_id) as { title: string } | null;
+      if (prior?.title !== entry.title) continue;
+      const stable = this.stablePositions(this.activeChunks(entry.doc_id, space), entry.title, entry.chunks);
+      for (const id of stable) retained.add(id);
+    }
+    return retained;
+  }
+
+  private searchMatches(rowid: number, doc: RetrievalDoc): boolean {
+    // Match the exact FTS foreign identity as well as both searchable fields.
+    if (this.stmt("SELECT 1 FROM retrieval_fts WHERE rowid=? AND doc_id=? AND title=? AND body=?")
+        .get(rowid, doc.doc_id, doc.title, doc.text) === null) return false;
+    const expected = new Set(extractTrigrams(doc.title));
+    const actual = this.stmt("SELECT trigram FROM retrieval_title_trigrams WHERE doc_id=? LIMIT ?")
+      .all(doc.doc_id, expected.size+1) as Array<{trigram:string}>;
+    // The pair is a primary key, so exact cardinality and membership suffice.
+    return actual.length === expected.size && actual.every(t => expected.has(t.trigram));
+  }
+
+  /** A byte match by itself is insufficient. Verify materialized labels and
+   * the actual ordered chunks, including a tokenizer's current cuts. Never
+   * transfer a vector back to the caller just to prove that it is present. */
+  private compareActive(
+    entry: IncomingDocument, space: Pick<EmbeddingSpace, "id" | "dims"> | null,
+  ): "same" | "metadata" | "rewrite" {
+    const row = this.stmt(`SELECT rowid, doc = ? AS exact, title, body, sensitivity, kind, occurred_at_ms,
+                                 subjects, provenance, metadata_canonical, title_sha256, text_sha256, occurred_at, updated_at
+                            FROM retrieval_docs WHERE doc_id = ?`).get(entry.doc, entry.doc_id) as {
+      title_sha256: string; text_sha256: string; occurred_at: string | null; updated_at: string | null;
+      rowid: number; exact: number; title: string; body: string; sensitivity: number | null; kind: string; occurred_at_ms: number | null;
+      subjects: string; provenance: string; metadata_canonical: string;
+    } | null;
+    if (row === null) return "rewrite";
+    const doc = JSON.parse(entry.doc) as RetrievalDoc;
+    if (row.title !== doc.title || row.body !== doc.text) return "rewrite";
+    const chunks = this.activeChunks(entry.doc_id, space);
+    if (chunks.length === 0 || chunks.length !== entry.chunkCount || chunks.some((chunk, index) =>
+      chunk.complete !== 1 || chunk.chunk_index !== index || chunk.chunk_id !== `${entry.doc_id}#${index}` ||
+      chunk.content_hash !== chunkContentHash(chunk.body, row.title))) return "rewrite";
+    if (entry.layout !== undefined && entry.layout !== chunkLayoutDigest(chunks.map(chunk => chunk.body))) return "rewrite";
+    const instant = parseInstantMs(doc.occurred_at);
+    if (!row.exact || row.sensitivity !== (doc.sensitivity === null ? null : SENSITIVITY_ORDER[doc.sensitivity]) ||
+        row.kind !== doc.kind || row.occurred_at_ms !== (Number.isNaN(instant) ? null : instant) ||
+        row.subjects !== JSON.stringify(doc.subjects) || row.provenance !== JSON.stringify(doc.provenance) ||
+        row.occurred_at !== doc.occurred_at || row.updated_at !== doc.updated_at ||
+        row.title_sha256 !== sha256Hex(doc.title) || row.text_sha256 !== sha256Hex(doc.text) ||
+        row.metadata_canonical !== docMetadataCanonical(doc) || !this.currentMemberships(doc) ||
+        !this.searchMatches(row.rowid,doc)) return "metadata";
+    return "same";
+  }
+
+  /** Null doc is an exact, complete active record. It still participates in
+   * the deletion set and the snapshot identity. The port owns the writer
+   * lease and rechecks the SQLite generation before each publication. */
+  stageIncomingRebuildBatch(
+    entries: readonly (IncomingDocument | (Omit<IncomingDocument, "doc"> & {doc: null}))[],
+    reuseSpace?: Pick<EmbeddingSpace, "id" | "dims"> | null,
+  ): void {
     if (entries.length === 0) return;
     const stmt = this.stmt(
-      "INSERT INTO incoming_rebuild_docs(doc_id, doc) VALUES (?, ?) ON CONFLICT(doc_id) DO UPDATE SET doc = excluded.doc",
+      `INSERT INTO incoming_rebuild_docs(doc_id, doc, needs_vectors, layout, chunk_count) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(doc_id) DO UPDATE SET doc = excluded.doc, needs_vectors = excluded.needs_vectors,
+       layout = excluded.layout, chunk_count = excluded.chunk_count`,
     );
-    const writeAll = () => { for (const entry of entries) stmt.run(entry.doc_id, entry.doc); };
+    const writeAll = () => {
+      for (const entry of entries) {
+        const action = entry.doc === null ? "same" : reuseSpace === undefined ? "rewrite" : this.compareActive(entry, reuseSpace);
+        // A rewrite recuts chunks even when no embedding provider is bound.
+        stmt.run(entry.doc_id, action === "same" ? null : entry.doc,
+          action === "rewrite" ? 1 : 0, entry.layout ?? null, entry.chunkCount ?? 0);
+      }
+    };
     if (this.db.inTransaction) writeAll();
-    else this.db.transaction(writeAll).immediate();
+    else this.db.transaction(writeAll).deferred();
   }
 
   computeIncomingRebuildIdentity(chunkingId: string, snapshotId: string | null, space: EmbeddingSpace | null): string {
     const hasher = new Bun.CryptoHasher("sha256");
-    hasher.update(`{"chunking":${canonicalJson(chunkingId)},"docs":[`);
-    let last = "";
+    // Retained documents never consume a staged vector. Excluding their
+    // redundant layout keeps a resumed delta stable after a port restart.
+    hasher.update(`{"format":"delta-v2","chunking":${canonicalJson(chunkingId)},"docs":[`);
     let first = true;
-    const pageStmt = this.db.query<{ doc_id: string; doc: string }, [string, number]>(
-      "SELECT doc_id, doc FROM incoming_rebuild_docs WHERE doc_id > ? ORDER BY doc_id ASC LIMIT ?",
+    const pageStmt = this.db.prepare<{
+      doc_id: string; doc: string | null; retained: number; needs_vectors: number; layout: string | null;
+    }, []>(
+      `SELECT i.doc_id, CASE WHEN i.doc IS NULL THEN
+          (SELECT d.doc FROM retrieval_docs d WHERE d.doc_id = i.doc_id) ELSE i.doc END AS doc,
+         i.doc IS NULL AS retained, i.needs_vectors, CASE WHEN i.doc IS NOT NULL THEN i.layout END AS layout
+         FROM incoming_rebuild_docs i ORDER BY i.doc_id ASC`,
     );
-    for (;;) {
-      const rows = pageStmt.all(last, PAGE_STREAM_SIZE);
-      if (rows.length === 0) break;
-      for (const row of rows) {
+    try {
+      for (const row of pageStmt.iterate()) {
+        if (row.doc === null) throw new PortError("unavailable", "retrieval generation changed during rebuild", true);
         if (!first) hasher.update(",");
         first = false;
+        // A sparse staging identity still commits to *all* incoming document
+        // bytes and to which subset has vectors pending after interruption.
+        hasher.update(`[${row.retained},${row.needs_vectors},${JSON.stringify(row.layout)},`);
         hasher.update(canonicalRetrievalDoc(JSON.parse(row.doc) as RetrievalDoc));
-        last = row.doc_id;
+        hasher.update("]");
       }
-    }
+    } finally { pageStmt.finalize(); }
     hasher.update(`],"snapshot_id":${canonicalJson(snapshotId)},"space":${canonicalJson(space)}}`);
     return hasher.digest("hex");
   }
 
+  // A multi-statement exec can hide a non-final SQLite error. Each step
+  // must succeed before recording the stage identity or publishing it.
+  private resetRebuildRows(): void {
+    this.stmt("DELETE FROM rebuild_vectors").run();
+    this.stmt("DELETE FROM rebuild_doc_provenance").run();
+    this.stmt("DELETE FROM rebuild_docs").run();
+  }
+
   commitIncomingRebuildStagingIfChanged(identity: string): boolean {
     if (this.meta("rebuild_identity") === identity) return false;
-    this.db.exec(`
-      DELETE FROM rebuild_vectors;
-      DELETE FROM rebuild_doc_provenance;
-      DELETE FROM rebuild_docs;
-      INSERT INTO rebuild_docs(doc_id, doc) SELECT doc_id, doc FROM incoming_rebuild_docs;
-      INSERT OR IGNORE INTO rebuild_doc_provenance(prov, doc_id)
-      SELECT j.value, i.doc_id FROM incoming_rebuild_docs i, json_each(i.doc, '$.provenance') j;
-    `);
+    this.resetRebuildRows();
+    this.stmt(`INSERT INTO rebuild_docs(doc_id, doc)
+      SELECT doc_id, doc FROM incoming_rebuild_docs WHERE doc IS NOT NULL`).run();
+    this.stmt(`INSERT OR IGNORE INTO rebuild_doc_provenance(prov, doc_id)
+      SELECT j.value, i.doc_id FROM incoming_rebuild_docs i, json_each(i.doc, '$.provenance') j
+      WHERE i.doc IS NOT NULL`).run();
     this.setMeta("rebuild_identity", identity);
     return true;
   }
@@ -700,30 +935,11 @@ export class NativeRetrievalDb {
   }
 
   retainedSize(excludeIds: readonly string[] = []): NativeCorpusSize {
-    const filtered = excludeIds.length > 0;
-    const where = filtered ? " WHERE doc_id NOT IN (SELECT value FROM json_each(?))" : "";
-    const args = filtered ? [JSON.stringify(excludeIds)] : [];
-    const docRow = this.stmt(
-      `SELECT coalesce(sum(length(CAST(title AS BLOB)) + length(CAST(body AS BLOB))), 0) AS text_bytes,
-              coalesce(sum(length(CAST(doc AS BLOB))), 0) AS payload_bytes, count(*) AS documents
-       FROM retrieval_docs${where}`,
-    ).get(...args) as { text_bytes: number; payload_bytes: number; documents: number };
-    const links = (this.stmt(`SELECT count(*) AS n FROM retrieval_doc_subjects${where}`).get(...args) as { n: number }).n;
-    const chunks = (this.stmt(`SELECT count(*) AS n FROM retrieval_chunks${where}`).get(...args) as { n: number }).n;
-    return { text_bytes: docRow.text_bytes, payload_bytes: docRow.payload_bytes * 2, documents: docRow.documents, chunks, links };
+    return remainingCapacity(this.db, excludeIds);
   }
 
   healthCounts(): NativeHealthCounts {
-    const docRow = this.stmt(
-      `SELECT count(*) AS documents, coalesce(sum(length(CAST(title AS BLOB)) + length(CAST(body AS BLOB))), 0) AS text_bytes
-       FROM retrieval_docs`,
-    ).get() as { documents: number; text_bytes: number };
-    const chunkRow = this.stmt(
-      `SELECT coalesce(sum(CASE WHEN embedding IS NULL THEN 1 ELSE 0 END), 0) AS backlog_depth,
-              coalesce(sum(CASE WHEN embedding IS NULL AND embedded_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS phantoms
-       FROM retrieval_chunks`,
-    ).get() as { backlog_depth: number; phantoms: number };
-    return { ...docRow, ...chunkRow };
+    return nativeHealthCounts(this.db);
   }
 
   private insertTitleTrigrams(docId: string, title: string): void {
@@ -733,13 +949,24 @@ export class NativeRetrievalDb {
     for (const tri of trigrams) insertTri.run(tri, docId);
   }
 
-  /** Upsert one doc; metadata-only edits preserve FTS5 postings, trigrams, and chunk embeddings. */
+  private writeSearch(rowid: number, doc: RetrievalDoc, replace: boolean): void {
+    if (replace) {
+      this.stmt("DELETE FROM retrieval_fts WHERE rowid = ?").run(rowid);
+      this.stmt("DELETE FROM retrieval_title_trigrams WHERE doc_id = ?").run(doc.doc_id);
+    }
+    this.stmt("INSERT INTO retrieval_fts(rowid, doc_id, title, body) VALUES (?, ?, ?, ?)").run(rowid, doc.doc_id, doc.title, doc.text);
+    this.insertTitleTrigrams(doc.doc_id, doc.title);
+  }
+
+  /** Metadata-only edits preserve healthy search projections and chunk embeddings. */
   writeDoc(
     doc: RetrievalDoc,
     chunking: NativeChunkingParams,
-    options: { readonly knownEmpty?: boolean; readonly cacheSpace?: EmbeddingSpace | null; readonly now?: string } = {},
+    options: {
+      readonly knownEmpty?: boolean; readonly cacheSpace?: EmbeddingSpace | null; readonly now?: string;
+      readonly rewriteChunks?: boolean; readonly preserveSpace?: EmbeddingSpace;
+    } = {},
   ): { readonly chunksRewritten: boolean; readonly cacheHits: number } {
-    this.cleanSpaceKey = null;
     const knownEmpty = options.knownEmpty === true;
     const existing = knownEmpty
       ? null
@@ -757,14 +984,28 @@ export class NativeRetrievalDb {
     const metaCanonical = docMetadataCanonical(doc);
     const textUnchanged = existing !== null && existing.title === doc.title && existing.body === doc.text;
 
+    const writeOptions = {
+      knownEmpty: existing === null,
+      ...(options.cacheSpace === undefined ? {} : { cacheSpace: options.cacheSpace }),
+      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(existing === null || options.rewriteChunks ? {} : { displacedTitle: existing.title }),
+      ...(existing?.title !== doc.title || options.preserveSpace === undefined ? {} : { preserveSpace: options.preserveSpace }),
+    };
     let chunksRewritten = false;
     let cacheHits = 0;
 
     if (textUnchanged) {
       this.stmt(
         `UPDATE retrieval_docs SET doc = ?, metadata_canonical = ?, sensitivity = ?, kind = ?,
-         subjects = ?, provenance = ?, occurred_at = ?, occurred_at_ms = ?, updated_at = ? WHERE doc_id = ?`,
-      ).run(serialized, metaCanonical, sensitivityNum, doc.kind, subjectsJson, provenanceJson, doc.occurred_at, occurredMsSql, doc.updated_at, doc.doc_id);
+         subjects = ?, provenance = ?, occurred_at = ?, occurred_at_ms = ?, updated_at = ?,
+         title_sha256 = ?, text_sha256 = ? WHERE doc_id = ?`,
+      ).run(serialized, metaCanonical, sensitivityNum, doc.kind, subjectsJson, provenanceJson, doc.occurred_at,
+        occurredMsSql, doc.updated_at, sha256Hex(doc.title), sha256Hex(doc.text), doc.doc_id);
+      if (!this.searchMatches(existing.rowid, doc)) this.writeSearch(existing.rowid, doc, true);
+      if (options.rewriteChunks) {
+        cacheHits = this.writeChunks(doc, chunking, writeOptions);
+        chunksRewritten = true;
+      }
       if (existing.sensitivity !== sensitivityNum || existing.kind !== doc.kind || existing.occurred_at_ms !== occurredMsSql) {
         this.invalidateVectorSlab();
       }
@@ -773,8 +1014,6 @@ export class NativeRetrievalDb {
       const textSha = sha256Hex(doc.text);
       let rowid: number;
       if (existing !== null) {
-        this.stmt("DELETE FROM retrieval_fts WHERE rowid = ?").run(existing.rowid);
-        this.stmt("DELETE FROM retrieval_title_trigrams WHERE doc_id = ?").run(doc.doc_id);
         this.stmt(
           `UPDATE retrieval_docs SET doc = ?, title = ?, body = ?, title_sha256 = ?, text_sha256 = ?,
            metadata_canonical = ?, sensitivity = ?, kind = ?, subjects = ?, provenance = ?,
@@ -789,13 +1028,8 @@ export class NativeRetrievalDb {
         ).run(doc.doc_id, serialized, doc.title, doc.text, titleSha, textSha, metaCanonical, sensitivityNum, doc.kind, subjectsJson, provenanceJson, doc.occurred_at, occurredMsSql, doc.updated_at);
         rowid = Number(res.lastInsertRowid);
       }
-      this.stmt("INSERT INTO retrieval_fts(rowid, doc_id, title, body) VALUES (?, ?, ?, ?)").run(rowid, doc.doc_id, doc.title, doc.text);
-      this.insertTitleTrigrams(doc.doc_id, doc.title);
-      cacheHits = this.writeChunks(doc, chunking, {
-        knownEmpty,
-        ...(options.cacheSpace === undefined ? {} : { cacheSpace: options.cacheSpace }),
-        ...(options.now === undefined ? {} : { now: options.now }),
-      });
+      this.writeSearch(rowid, doc, existing !== null);
+      cacheHits = this.writeChunks(doc, chunking, writeOptions);
       chunksRewritten = true;
     }
 
@@ -828,11 +1062,12 @@ export class NativeRetrievalDb {
   writeChunks(
     doc: RetrievalDoc,
     chunking: NativeChunkingParams,
-    options: { readonly knownEmpty?: boolean; readonly cacheSpace?: EmbeddingSpace | null; readonly now?: string } = {},
+    options: {
+      readonly knownEmpty?: boolean; readonly cacheSpace?: EmbeddingSpace | null; readonly now?: string;
+      readonly displacedTitle?: string; readonly preserveSpace?: EmbeddingSpace;
+    } = {},
   ): number {
-    this.cleanSpaceKey = null;
     this.invalidateVectorSlab();
-    if (options.knownEmpty !== true) this.stmt("DELETE FROM retrieval_chunks WHERE doc_id = ?").run(doc.doc_id);
     const chunks: readonly PrecomputedChunk[] =
       chunking.precomputed ??
       chunkDocumentDeterministic(doc, {
@@ -841,6 +1076,23 @@ export class NativeRetrievalDb {
         mode: chunking.mode ?? "plain",
         ...(chunking.countTokens === undefined ? {} : { countTokens: chunking.countTokens }),
       });
+
+    let stable: Set<string> | undefined;
+    if (options.knownEmpty !== true) {
+      const preserve = options.preserveSpace;
+      if (preserve && !this.matchesActiveSpace(preserve.id, preserve.dims, preserve)) {
+        throw new PortError("space_mismatch", "embedding configuration changed before chunk replacement", false);
+      }
+      const rows = preserve === undefined ? undefined : this.activeChunks(doc.doc_id, preserve);
+      if (rows !== undefined) stable = this.stablePositions(rows, doc.title, chunks);
+      if (options.displacedTitle !== undefined) this.spillDisplaced(doc.doc_id, options.displacedTitle, rows, stable);
+      if (rows === undefined || !stable?.size) {
+        this.stmt("DELETE FROM retrieval_chunks WHERE doc_id = ?").run(doc.doc_id);
+      } else {
+        const remove = this.stmt("DELETE FROM retrieval_chunks WHERE chunk_id = ? AND doc_id = ?");
+        for (const row of rows) if (!stable.has(row.chunk_id)) remove.run(row.chunk_id, doc.doc_id);
+      }
+    }
 
     const space = options.cacheSpace ?? null;
     const now = options.now ?? null;
@@ -851,7 +1103,8 @@ export class NativeRetrievalDb {
 
     let cacheHits = 0;
     for (const chunk of chunks) {
-      const cached = space === null ? null : this.lookupCachedVector(space.id, space.dims, chunk.content_hash);
+      if (stable?.has(chunk.chunk_id)) continue;
+      const cached = space === null ? null : this.lookupCachedVector(space.id, space.dims, chunk.content_hash, space);
       if (cached !== null) cacheHits += 1;
       insertChunk.run(
         chunk.chunk_id, doc.doc_id, chunk.index, chunk.text, chunk.content_hash, crypto.randomUUID(),
@@ -864,33 +1117,127 @@ export class NativeRetrievalDb {
     return cacheHits;
   }
 
-  lookupCachedVector(spaceId: string, dims: number, contentHash: string): Float32Array | null {
-    const mem = this.embedCache.get(spaceId, contentHash);
-    if (mem !== undefined && mem.length === dims) return mem;
-    const row = this.stmt("SELECT embedding, dims FROM chunk_embedding_cache WHERE space = ? AND content_hash = ?")
-      .get(spaceId, contentHash) as { embedding: Uint8Array; dims: number } | null;
-    if (row === null || row.dims !== dims) return null;
-    const vec = decodeFloat32Blob(row.embedding, dims);
-    this.embedCache.set(spaceId, contentHash, vec);
-    return vec;
+  private undoWindow(): UndoWindow {
+    const saved = this.meta("undo_window") as UndoWindow | null;
+    return {
+      slot: saved?.slot === 1 ? 1 : 0,
+      spills: saved && Number.isSafeInteger(saved.spills) && saved.spills >= 0 ? saved.spills : 0,
+      space: typeof saved?.space === "string" ? saved.space : "",
+    };
   }
 
-  lookupCachedVectorsBatch(spaceId: string, dims: number, contentHashes: readonly string[]): Record<string, Float32Array> {
+  private reserveUndo(space: string): UndoWindow {
+    if (this.db.inTransaction && this.editing?.space === space) return this.editing;
+    const window = this.undoWindow();
+    if (window.space !== space) {
+      // Reset a prior recipe's remaining slots even when an older writer
+      // rebound the store between two interactive sessions.
+      if (window.space) this.stmt("DELETE FROM chunk_embedding_cache WHERE space = ? AND content_hash >= 'u0:' AND content_hash < 'u2:'")
+        .run(window.space);
+      window.space = space;
+      window.spills = 0;
+      window.slot = 0;
+    }
+    if (window.spills >= UNDO_SPILLS) {
+      window.slot = window.slot === 0 ? 1 : 0;
+      window.spills = 0;
+      this.stmt(`DELETE FROM chunk_embedding_cache WHERE space = ? AND content_hash >= ? AND content_hash < ?`)
+        .run(space, `u${window.slot}:`, `u${window.slot + 1}:`);
+    }
+    this.editing = window;
+    return window;
+  }
+
+  /** A rollback writer can publish and clear its checkpoint while leaving
+   * obsolete bare keys. Prove retirement on this handle, never on disk.
+   * The TEMP witness participates in the same commit or rollback. */
+  private publishEmbeddingCache(space: string | null): void {
+    if (space === null) {
+      this.clearEmbeddingCache();
+    } else {
+      const version = this.observeSnapshot();
+      if (this.stmt("SELECT 1 FROM temp.undo_publication WHERE id=1 AND version=?").get(version) === null) {
+        this.pruneOrphanedEmbeddingCache();
+        this.stmt("INSERT OR REPLACE INTO temp.undo_publication VALUES (1,?)").run(version);
+      } else {
+        this.stmt("DELETE FROM chunk_embedding_cache WHERE space = ? AND content_hash >= 'u0:' AND content_hash < 'u2:'")
+          .run(space);
+      }
+    }
+    this.stmt("DELETE FROM retrieval_meta WHERE key='undo_window'").run();
+    this.editing = undefined;
+  }
+
+  /** Preserve an incremental undo without doubling the entire active corpus.
+   * Rebuild and erasure never put retired evidence into this table. */
+  private spillDisplaced(
+    docId: string, previousTitle: string, existing?: readonly ActiveChunk[], stable?: ReadonlySet<string>,
+  ): void {
+    const space = this.meta("space") as EmbeddingSpace | null;
+    if (space === null) return;
+    const rows = existing ?? this.activeChunks(docId, space);
+    if (stable?.size === rows.length) return;
+    const move = this.stmt(`INSERT OR REPLACE INTO chunk_embedding_cache(space, content_hash, dims, embedding, created_at)
+      SELECT c.space, ? || c.content_hash, c.dims, c.embedding, c.embedded_at FROM retrieval_chunks c
+      WHERE c.chunk_id = ? AND NOT EXISTS (
+        SELECT 1 FROM retrieval_chunks sibling WHERE sibling.space = c.space
+        AND sibling.content_hash = c.content_hash AND sibling.embedding IS NOT NULL AND sibling.doc_id <> c.doc_id
+      )`);
+    const seen = new Set<string>();
+    if (stable?.size) {
+      for (const row of rows) if (stable.has(row.chunk_id)) seen.add(row.content_hash);
+    }
+    const recipe = sha256Hex(canonicalJson(space));
+    let window: UndoWindow | undefined;
+    for (const row of rows) {
+      if (row.complete !== 1 || seen.has(row.content_hash) || row.content_hash !== chunkContentHash(row.body, previousTitle)) continue;
+      seen.add(row.content_hash);
+      window ??= this.reserveUndo(space.id);
+      if (move.run(`u${window.slot}:${recipe}:`, row.chunk_id).changes > 0) window.spills += 1;
+    }
+    if (window) this.setMeta("undo_window", window);
+  }
+
+  private matchesActiveSpace(spaceId: string, dims: number, expected?: EmbeddingSpace): boolean {
+    const stored = this.meta("space") as EmbeddingSpace | null;
+    return stored !== null && stored.id === spaceId && stored.dims === dims &&
+      (expected === undefined || canonicalJson(stored) === canonicalJson(expected));
+  }
+
+  /** The partial (space, content_hash) index bounds copies even when a template
+   * appears in thousands of documents. Check the original framing before reuse. */
+  private findVector(spaceId: string, dims: number, contentHash: string, recipe: string): Float32Array | null {
+    const row = this.stmt(`SELECT c.embedding, c.body, d.title FROM retrieval_chunks c
+      JOIN retrieval_docs d ON d.doc_id = c.doc_id
+      WHERE c.space = ? AND c.content_hash = ? AND c.embedding IS NOT NULL AND c.embedded_at IS NOT NULL
+        AND c.dims = ? AND typeof(c.embedding) = 'blob' AND length(c.embedding) = ? LIMIT 1`)
+      .get(spaceId, contentHash, dims, dims * 4) as { embedding: Uint8Array; body: string; title: string } | null;
+    if (row !== null && contentHash === chunkContentHash(row.body, row.title) && finiteEmbedding(row.embedding, dims)) {
+      return decodeFloat32Blob(row.embedding, dims);
+    }
+    // Bare legacy rows are not evidence of the original model and prompt.
+    // A previous release can rebind the same id and width without clearing them.
+    const cached = this.stmt(`SELECT embedding FROM chunk_embedding_cache
+      WHERE space = ? AND content_hash IN ('u0:' || ?2, 'u1:' || ?2) AND dims = ? AND typeof(embedding) = 'blob' AND length(embedding) = ?`)
+      .get(spaceId, recipe + ":" + contentHash, dims, dims * 4) as { embedding: Uint8Array } | null;
+    return cached === null || !finiteEmbedding(cached.embedding, dims) ? null : decodeFloat32Blob(cached.embedding, dims);
+  }
+
+  lookupCachedVector(spaceId: string, dims: number, hash: string, expected?: EmbeddingSpace): Float32Array | null {
+    return this.matchesActiveSpace(spaceId, dims, expected) ? this.findVector(spaceId, dims, hash, sha256Hex(canonicalJson(expected ?? this.meta("space")))) : null;
+  }
+
+  lookupCachedVectorsBatch(
+    spaceId: string, dims: number, contentHashes: readonly string[], expected?: EmbeddingSpace,
+  ): Record<string, Float32Array> {
     const result: Record<string, Float32Array> = {};
-    for (const hash of contentHashes) {
-      if (hash in result) continue;
-      const vec = this.lookupCachedVector(spaceId, dims, hash);
+    if (!this.matchesActiveSpace(spaceId, dims, expected)) return result;
+    const recipe = sha256Hex(canonicalJson(expected ?? this.meta("space")));
+    for (const hash of new Set(contentHashes)) {
+      const vec = this.findVector(spaceId, dims, hash, recipe);
       if (vec !== null) result[hash] = vec;
     }
     return result;
-  }
-
-  putCachedVector(spaceId: string, contentHash: string, vector: Float32Array, now: string): void {
-    this.stmt(
-      `INSERT INTO chunk_embedding_cache(space, content_hash, dims, embedding, created_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(space, content_hash) DO UPDATE SET dims = excluded.dims, embedding = excluded.embedding, created_at = excluded.created_at`,
-    ).run(spaceId, contentHash, vector.length, encodeFloat32Blob(vector), now);
-    this.embedCache.set(spaceId, contentHash, vector);
   }
 
   pruneOrphanedEmbeddingCache(): void {
@@ -900,12 +1247,10 @@ export class NativeRetrievalDb {
          WHERE c.space = chunk_embedding_cache.space AND c.content_hash = chunk_embedding_cache.content_hash AND c.embedding IS NOT NULL
        )`,
     );
-    this.embedCache.clear();
   }
 
   clearEmbeddingCache(): void {
     this.db.exec("DELETE FROM chunk_embedding_cache");
-    this.embedCache.clear();
   }
 
   persistEmbeddings(
@@ -915,39 +1260,47 @@ export class NativeRetrievalDb {
   ): string[] {
     if (items.length === 0) return [];
     const updated: string[] = [];
+    if (!this.matchesActiveSpace(space.id, space.dims, space)) {
+      throw new PortError("space_mismatch", "embedding configuration changed before persistence", false);
+    }
     const updateStmt = this.stmt(
-      "UPDATE retrieval_chunks SET embedding = ?, dims = ?, space = ?, embedded_at = ? WHERE chunk_id = ? AND revision = ?",
+      `UPDATE retrieval_chunks SET embedding = ?, dims = ?, space = ?, embedded_at = ?
+       WHERE chunk_id = ? AND revision = ? AND content_hash = ?`,
     );
+    const cached = this.stmt("SELECT 1 FROM chunk_embedding_cache LIMIT 1").get() !== null;
+    const prefix = cached ? sha256Hex(canonicalJson(space)) + ":" : "";
+    const consume = !cached
+      ? null : this.stmt("DELETE FROM chunk_embedding_cache WHERE space = ? AND content_hash IN (?2, 'u0:' || ?3, 'u1:' || ?3)");
     for (const item of items) {
-      if (updateStmt.run(encodeFloat32Blob(item.vector), space.dims, space.id, now, item.chunk_id, item.revision).changes > 0) {
+      if (item.vector.length !== space.dims) {
+        throw new PortError("space_mismatch", "embedding dimensions do not match active space", false);
+      }
+      if (updateStmt.run(encodeFloat32Blob(item.vector), space.dims, space.id, now,
+        item.chunk_id, item.revision, item.content_hash).changes > 0) {
         updated.push(item.chunk_id);
-        this.putCachedVector(space.id, item.content_hash, item.vector, now);
+        consume?.run(space.id, item.content_hash, prefix + item.content_hash);
       }
     }
-    if (updated.length > 0) { this.cleanSpaceKey = null; this.invalidateVectorSlab(); }
+    if (updated.length > 0) { this.invalidateVectorSlab(); }
     return updated;
   }
 
   injectPhantom(docId: string, now: string): void {
-    this.cleanSpaceKey = null;
     this.invalidateVectorSlab();
     this.stmt("UPDATE retrieval_chunks SET embedding = NULL, dims = NULL, embedded_at = ? WHERE doc_id = ?").run(now, docId);
   }
 
   clearActiveDocs(): void {
-    this.cleanSpaceKey = null;
     this.invalidateVectorSlab();
     this.invalidateGraphCache();
-    this.db.exec(`
-      DELETE FROM retrieval_fts;
-      DELETE FROM retrieval_title_trigrams;
-      DELETE FROM retrieval_doc_subjects;
-      DELETE FROM retrieval_doc_provenance;
-      DELETE FROM retrieval_chunks;
-      DELETE FROM entity_edges;
-      DELETE FROM retrieval_docs;
-      DELETE FROM retrieval_meta WHERE key IN ('space', 'checkpoint', 'refusal');
-    `);
+    this.clearSearchIndex();
+    this.stmt("DELETE FROM retrieval_doc_subjects").run();
+    this.stmt("DELETE FROM retrieval_doc_provenance").run();
+    this.stmt("DELETE FROM retrieval_chunks").run();
+    this.stmt("DELETE FROM chunk_embedding_cache").run();
+    this.stmt("DELETE FROM entity_edges").run();
+    this.stmt("DELETE FROM retrieval_docs").run();
+    this.stmt("DELETE FROM retrieval_meta WHERE key IN ('space', 'checkpoint', 'refusal')").run();
   }
 
   resolveAllowedDocIds(query: RetrievalQuery): Set<string> | null {
@@ -1174,11 +1527,18 @@ export class NativeRetrievalDb {
     precomputedAllowed?: ReadonlySet<string> | null,
     includeVectors = false,
   ): { readonly rows: NativeCandidateRow[]; readonly evaluated: number; readonly usedInt8Prefilter: boolean } {
+    // The embedder can yield after the caller's first check. Bind the live
+    // recipe, visibility, candidate selection and body fetch to one snapshot.
+    if (!this.db.inTransaction) return this.db.transaction(() =>
+      this.vector(query, queryVector, space, precomputedAllowed, includeVectors)).deferred();
     if (!Number.isInteger(space.dims) || space.dims < 1 || space.dims > 4096) {
       throw new PortError("config_invalid", "invalid vector dimensions", false);
     }
     if (query.scope.kinds?.length === 0 || query.scope.subjects?.length === 0) {
       return { rows: [], evaluated: 0, usedInt8Prefilter: false };
+    }
+    if (this.spaceMismatch(space, query)) {
+      throw new PortError("space_mismatch", "embedding-space-mismatch; lexical fallback is available", false);
     }
     const allowed = precomputedAllowed === undefined ? this.resolveAllowedDocIds(query) : precomputedAllowed;
     if (allowed !== null && allowed.size === 0) return { rows: [], evaluated: 0, usedInt8Prefilter: false };
@@ -1269,18 +1629,15 @@ export class NativeRetrievalDb {
   }
 
   spaceMismatch(space: EmbeddingSpace, query?: RetrievalQuery): boolean {
-    const key = canonicalJson(space);
-    if (this.cleanSpaceKey === key) return false;
-    const mismatchRow = this.stmt(
-      `SELECT EXISTS(
-         SELECT 1 FROM retrieval_chunks
-         WHERE embedding IS NOT NULL AND (space IS NULL OR space != ? OR dims IS NULL OR dims != ? OR embedded_at IS NULL)
-       ) AS mismatch`,
-    ).get(space.id, space.dims) as { mismatch: number };
+    if (!this.db.inTransaction) return this.db.transaction(() => this.spaceMismatch(space, query)).deferred();
     const stored = this.meta("space");
-    const storedDiffers = stored !== null && canonicalJson(stored) !== key;
-
-    if (mismatchRow.mismatch === 0 && !storedDiffers) { this.cleanSpaceKey = key; return false; }
+    const version = this.observeSnapshot();
+    // An unbound store is usable only while there are no active vectors.
+    // Always compare the entire recipe, even when id and dimensions match.
+    const storedDiffers = stored === null
+      ? this.hasAnyEmbeddedChunks()
+      : canonicalJson(stored) !== canonicalJson(space);
+    if (!storedDiffers && validEmbeddingShape(this.db, space.id, space.dims, version)) return false;
     if (query === undefined) return true;
 
     const scope = this.buildSqlScope(query, this.resolveAllowedDocIds(query), "d");
@@ -1290,7 +1647,7 @@ export class NativeRetrievalDb {
         `SELECT
            EXISTS(SELECT 1 FROM retrieval_chunks c JOIN retrieval_docs d ON d.doc_id = c.doc_id WHERE ${scope.sql} AND c.embedding IS NOT NULL) AS vectors,
            EXISTS(SELECT 1 FROM retrieval_chunks c JOIN retrieval_docs d ON d.doc_id = c.doc_id WHERE ${scope.sql} AND c.embedding IS NOT NULL
-             AND (c.space IS NULL OR c.space != ? OR c.dims IS NULL OR c.dims != ? OR c.embedded_at IS NULL)) AS mismatch`,
+             AND ${incompatibleEmbedding("c")}) AS mismatch`,
       )
       .get(...scope.bindings, ...scope.bindings, space.id, space.dims)!;
     return scoped.mismatch === 1 || (scoped.vectors === 1 && storedDiffers);
@@ -1304,7 +1661,19 @@ export class NativeRetrievalDb {
     if (this.spaceMismatch(space) || (stored !== null && canonicalJson(stored) !== canonicalJson(space))) {
       throw new PortError("space_mismatch", "embedding-space-mismatch; lexical fallback is available", false);
     }
-    if (stored === null) this.setMeta("space", space);
+    if (stored === null) {
+      // A legacy lexical reset could leave cache bytes with only a short
+      // space ID, which cannot vouch for a model, prompt or tokenizer.
+      const bind = () => {
+        if (this.meta("space") !== null || this.hasAnyEmbeddedChunks()) {
+          throw new PortError("space_mismatch", "active vectors require an established recipe", false);
+        }
+        this.clearEmbeddingCache();
+        this.setMeta("space", space);
+      };
+      if (this.db.inTransaction) bind();
+      else this.transaction(bind);
+    }
   }
 
   pending(limit: number, only?: readonly string[]): NativePendingRow[] {
@@ -1350,83 +1719,163 @@ export class NativeRetrievalDb {
     );
   }
 
-  reuseVectorsForRebuild(
-    docId: string,
-    title: string,
-    chunks: readonly { readonly chunk_id: string; readonly index: number; readonly text: string }[],
-  ): boolean {
-    const existing = this.stmt("SELECT title FROM retrieval_docs WHERE doc_id = ?").get(docId) as { title: string } | null;
-    if (existing?.title !== title) return false;
-    const stored = this.stmt(
-      "SELECT chunk_id, chunk_index, body, embedding, dims FROM retrieval_chunks WHERE doc_id = ? ORDER BY chunk_index ASC",
-    ).all(docId) as Array<{ chunk_id: string; chunk_index: number; body: string; embedding: Uint8Array | null; dims: number | null }>;
-    if (
-      stored.length !== chunks.length ||
-      stored.some((row, at) => row.embedding === null || row.dims === null || row.chunk_index !== chunks[at]!.index || row.body !== chunks[at]!.text)
-    ) {
-      return false;
-    }
-    const insert = this.stmt("INSERT OR IGNORE INTO rebuild_vectors(chunk_id, doc_id, embedding, dims) VALUES (?, ?, ?, ?)");
-    for (const row of stored) insert.run(row.chunk_id, docId, row.embedding!, row.dims!);
-    return true;
+  clearRebuildStaging(publishedSpace?: string | null): void {
+    if (publishedSpace !== undefined) this.publishEmbeddingCache(publishedSpace);
+    this.resetRebuildRows();
+    this.stmt("DELETE FROM retrieval_meta WHERE key = 'rebuild_identity'").run();
   }
 
-  clearRebuildStaging(): void {
-    this.db.exec(`
-      DELETE FROM rebuild_vectors;
-      DELETE FROM rebuild_doc_provenance;
-      DELETE FROM rebuild_docs;
-      DELETE FROM retrieval_meta WHERE key = 'rebuild_identity';
-    `);
+  /** Page by projected work as well as row count. The byte estimate includes
+   * serialized input and potential resume vectors. It's a batching rule, not
+   * an RSS limit. A single oversized document always makes progress. */
+  incomingRebuildPage(after: string, limit: number, vectorDims: number | null | "check"): IncomingPageRow[] {
+    const rows: IncomingPageRow[] = [];
+    let remaining = 4 * 1024 * 1024;
+    const costPerChunk = 128 + (typeof vectorDims === "number" ? vectorDims : 0) * Float32Array.BYTES_PER_ELEMENT;
+    // An early break leaves a cached Bun SQLite iterator busy. Own the
+    // statement so every partial page releases its cursor immediately.
+    const sql = vectorDims === "check"
+      ? `SELECT i.doc_id, d.doc, i.needs_vectors, i.layout, i.chunk_count
+           FROM incoming_rebuild_docs i LEFT JOIN retrieval_docs d ON d.doc_id = i.doc_id
+          WHERE i.doc_id > ? ORDER BY i.doc_id LIMIT ?`
+      : `SELECT doc_id, doc, needs_vectors, layout, chunk_count FROM incoming_rebuild_docs
+          WHERE doc_id > ? AND doc IS NOT NULL AND needs_vectors >= ${vectorDims === null ? 0 : 1}
+          ORDER BY doc_id LIMIT ?`;
+    const stmt = this.db.prepare<IncomingPageRow & { chunk_count: number }, [string, number]>(sql);
+    try {
+      for (const row of stmt.iterate(after, limit)) {
+        if (row.doc === null || (vectorDims === "check" && row.layout === null)) {
+          throw new PortError("unavailable", "retrieval generation changed during rebuild", true);
+        }
+        const cost = 2 * Buffer.byteLength(row.doc) + row.chunk_count * costPerChunk;
+        if (rows.length > 0 && cost > remaining) break;
+        rows.push(row);
+        remaining -= cost;
+        if (remaining <= 0) break;
+      }
+    } finally { stmt.finalize(); }
+    return rows;
   }
 
-  listRebuildDocsPage(afterDocId: string, limit: number): RetrievalDoc[] {
-    return (this.stmt("SELECT doc FROM rebuild_docs WHERE doc_id > ? ORDER BY doc_id ASC LIMIT ?").all(afterDocId, limit) as DocRow[])
-      .map((row) => JSON.parse(row.doc) as RetrievalDoc);
-  }
-
-  getRebuildVectorsForDocs(docIds: readonly string[]): Map<string, Float32Array> {
+  getRebuildVectorsForDocs(docIds: readonly string[], dims: number): Map<string, Float32Array> {
     const out = new Map<string, Float32Array>();
     for (const group of chunkSlices(docIds, LOOKUP_CHUNK)) {
       const rows = this.db
-        .query<{ chunk_id: string; embedding: Uint8Array; dims: number }, string[]>(
-          `SELECT chunk_id, embedding, dims FROM rebuild_vectors WHERE doc_id IN (${placeholders(group.length)})`,
+        .query<{ chunk_id: string; doc_id: string; embedding: Uint8Array; dims: number }, string[]>(
+          `SELECT chunk_id, doc_id, embedding, dims FROM rebuild_vectors WHERE doc_id IN (${placeholders(group.length)})`,
         )
         .all(...group);
-      for (const row of rows) out.set(row.chunk_id, decodeFloat32Blob(row.embedding, row.dims));
+      for (const row of rows) {
+        // An interrupted rebuild may leave valid completed work beside one
+        // unreadable value. Only a verified destination can skip embedding.
+        if (row.dims === dims && row.embedding instanceof Uint8Array &&
+            row.doc_id === row.chunk_id.slice(0,row.chunk_id.lastIndexOf("#")) && finiteEmbedding(row.embedding,dims)) {
+          out.set(row.chunk_id, decodeFloat32Blob(row.embedding, dims));
+        }
+      }
     }
     return out;
   }
 
   insertRebuildVectors(entries: readonly { readonly chunk_id: string; readonly doc_id: string; readonly vector: Float32Array }[]): void {
     if (entries.length === 0) return;
-    const stmt = this.stmt("INSERT OR IGNORE INTO rebuild_vectors(chunk_id, doc_id, embedding, dims) VALUES (?, ?, ?, ?)");
+    const stmt = this.stmt(`INSERT INTO rebuild_vectors(chunk_id, doc_id, embedding, dims) VALUES (?, ?, ?, ?)
+      ON CONFLICT(chunk_id) DO UPDATE SET doc_id=excluded.doc_id, embedding=excluded.embedding, dims=excluded.dims`);
     for (const e of entries) stmt.run(e.chunk_id, e.doc_id, encodeFloat32Blob(e.vector), e.vector.length);
   }
 
-  applyRebuildVectorsToChunks(space: EmbeddingSpace, now: string): void {
+  applyRebuildVectorsToChunks(space: EmbeddingSpace, now: string, fresh = false): void {
     const hadCache = this.stmt("SELECT 1 FROM chunk_embedding_cache LIMIT 1").get() !== null;
-    this.stmt(
+    // The caller checks every destination before committing. For the first
+    // activation, let the next update reuse pages freed by the previous one.
+    // The full checkpoint survives rollback. Cache cleanup needs all rows.
+    const recycle = fresh && !hadCache && this.db.inTransaction;
+    // Keep the cheaper rowid range on fresh files. Stale ANALYZE stats
+    // can instead cause a full scan of pending chunks per batch, or a
+    // scan of a long document per vector. On analyzed files materialize
+    // just the next keys. typeof avoids matching the doc_id partial index.
+    const byKey = recycle && this.stmt("SELECT 1 FROM main.sqlite_schema WHERE name='sqlite_stat1' AND type='table'").get() !== null;
+    const window = !recycle ? "" : byKey
+      ? `AND retrieval_chunks.chunk_id IN (SELECT chunk_id FROM rebuild_vectors ORDER BY rowid LIMIT ${LOOKUP_CHUNK})`
+      : "AND v.rowid <= ?";
+    const empty = byKey ? "typeof(retrieval_chunks.embedding)='null'" : "retrieval_chunks.embedding IS NULL";
+    const update = this.stmt(
       `UPDATE retrieval_chunks SET embedding = v.embedding, dims = v.dims, space = ?, embedded_at = ?
-       FROM rebuild_vectors v WHERE v.chunk_id = retrieval_chunks.chunk_id`,
-    ).run(space.id, now);
-    this.stmt(
-      `INSERT OR REPLACE INTO chunk_embedding_cache(space, content_hash, dims, embedding, created_at)
-       SELECT c.space, c.content_hash, c.dims, c.embedding, c.embedded_at
-       FROM retrieval_chunks c JOIN rebuild_vectors v ON v.chunk_id = c.chunk_id
-       WHERE c.embedding IS NOT NULL AND c.space = ?`,
-    ).run(space.id);
-    if (hadCache) this.pruneOrphanedEmbeddingCache();
-    else this.embedCache.clear();
+       FROM rebuild_vectors v WHERE v.chunk_id = retrieval_chunks.chunk_id AND v.doc_id = retrieval_chunks.doc_id
+         AND ${empty} AND v.dims = ? AND typeof(v.embedding) = 'blob' AND length(v.embedding) = ?
+         ${window}`,
+    );
+    if (recycle) {
+      // A reopened stage can have sparse 64-bit rowids. Keep the SQL
+      // boundary lossless even when it exceeds Number.MAX_SAFE_INTEGER.
+      const bound = this.stmt(`SELECT CAST(max(id) AS TEXT) AS last FROM
+        (SELECT rowid AS id FROM rebuild_vectors ORDER BY rowid LIMIT ${LOOKUP_CHUNK})`);
+      const release = this.stmt("DELETE FROM rebuild_vectors WHERE rowid <= ?");
+      let previous: string | undefined;
+      for (;;) {
+        const { last } = bound.get() as { last: string | null };
+        if (last === null) break;
+        if (last === previous) throw new PortError("unavailable", "rebuild staging did not advance", true);
+        if (byKey) update.run(space.id, now, space.dims, space.dims * 4);
+        else update.run(space.id, now, space.dims, space.dims * 4, last);
+        release.run(last);
+        previous = last;
+      }
+    } else {
+      update.run(space.id, now, space.dims, space.dims * 4);
+    }
+    if (hadCache) {
+      // Consume matching undo entries and legacy duplicates only for the
+      // spans just activated. Keep untouched old stores readable in place.
+      this.stmt(`DELETE FROM chunk_embedding_cache WHERE space = ? AND content_hash IN (
+        SELECT c.content_hash FROM rebuild_vectors v CROSS JOIN retrieval_chunks c
+         WHERE c.chunk_id = v.chunk_id AND c.doc_id = v.doc_id AND c.space = ? AND c.embedding IS NOT NULL
+      )`).run(space.id, space.id);
+    }
     this.invalidateVectorSlab();
   }
 
+  private checkOrClearPostings(action: "verify" | "clear"): void {
+    const statement = this.stmt(action === "verify"
+      ? "INSERT INTO retrieval_fts(retrieval_fts,rank) VALUES('integrity-check',1)"
+      : "DELETE FROM retrieval_fts");
+    try {
+      statement.run();
+    } catch (error) {
+      // A stale docsize can also make DELETE fail. Only retry FTS5's own
+      // corruption result, inside the original activation transaction.
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_CORRUPT_VTAB" ||
+          !this.db.inTransaction) throw error;
+      this.stmt("INSERT INTO retrieval_fts(retrieval_fts) VALUES('rebuild')").run();
+      statement.run();
+    }
+  }
+
+  /** FTS content and postings are distinct. A row lookup cannot detect a
+   * dropped term or a phantom match. Verify once before trusting an existing
+   * generation, inside the same activation transaction as any repairs. */
+  verifyRebuildSearch(): void {
+    this.checkOrClearPostings("verify");
+    // A missing and an extra row can cancel out in a count. An orphan may
+    // also occupy the very next rowid the document table will allocate.
+    this.stmt("DELETE FROM retrieval_fts WHERE rowid NOT IN (SELECT rowid FROM retrieval_docs)").run();
+  }
+
+  private clearSearchIndex(): void {
+    this.checkOrClearPostings("clear");
+    // A successful DELETE can still leave orphan terms. Rebuild only
+    // from the empty content table before reusing the rowids.
+    if (this.stmt("SELECT 1 FROM retrieval_fts LIMIT 1").get() !== null) {
+      throw new Error("retrieval search index did not clear");
+    }
+    this.stmt("INSERT INTO retrieval_fts(retrieval_fts) VALUES('rebuild')").run();
+    this.stmt("DELETE FROM retrieval_title_trigrams").run();
+  }
+
   rebuildFtsIndex(): void {
-    this.db.exec(`
-      DELETE FROM retrieval_fts;
-      INSERT INTO retrieval_fts(rowid, doc_id, title, body) SELECT rowid, doc_id, title, body FROM retrieval_docs;
-      DELETE FROM retrieval_title_trigrams;
-    `);
+    this.clearSearchIndex();
+    this.stmt(`INSERT INTO retrieval_fts(rowid, doc_id, title, body)
+      SELECT rowid, doc_id, title, body FROM retrieval_docs`).run();
     let last = "";
     const pageStmt = this.stmt("SELECT doc_id, title FROM retrieval_docs WHERE doc_id > ? ORDER BY doc_id ASC LIMIT ?");
     for (;;) {
@@ -1466,7 +1915,6 @@ export class NativeRetrievalDb {
 
   removeByIds(ids: readonly string[]): void {
     if (ids.length === 0) return;
-    this.cleanSpaceKey = null;
     this.invalidateVectorSlab();
     this.invalidateGraphCache();
     this.deleteLiveDocs(ids);
@@ -1479,7 +1927,6 @@ export class NativeRetrievalDb {
 
   removeByProvenanceCore(eventIds: readonly string[]): void {
     if (eventIds.length === 0) return;
-    this.cleanSpaceKey = null;
     this.invalidateVectorSlab();
     this.invalidateGraphCache();
 
@@ -1587,6 +2034,7 @@ export class NativeRetrievalDb {
   }
 
   transitionMatrix(ceiling: Sensitivity, query?: RetrievalQuery): { readonly matrix: SparseTransition; readonly edgeCount: number } {
+    this.observeSnapshot();
     const hasCustomScope =
       query !== undefined &&
       (query.scope.documents !== undefined || query.scope.kinds !== undefined || query.scope.subjects !== undefined ||
@@ -1606,10 +2054,8 @@ export class NativeRetrievalDb {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.embedCache.clear();
     this.graphCache.clear();
     this.disposeSlabs();
-    this.stmts.clear();
     this.db.close();
   }
 }

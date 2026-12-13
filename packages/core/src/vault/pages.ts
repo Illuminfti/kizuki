@@ -248,8 +248,10 @@ interface ParsedFile {
   invalid: string | null;
   /** True when frontmatter status is "archived". */
   archived?: boolean;
-  /** False for lightweight archived stubs remembered during live-only walks. */
+  /** False for archived stubs or signatures from the separate admission walk. */
   full?: boolean;
+  /** A verification-local token catches repeated entries without a second file map. */
+  verifiedBy?: symbol;
 }
 
 const ARCHIVED_STUB_DATA: Record<string, unknown> = Object.freeze({ status: "archived" });
@@ -298,7 +300,7 @@ interface LastWalkSnapshot {
   pageCount: number;
   skippedKey: string;
   truncated: boolean;
-  /** True when every visited file was a settled cache entry in `cache.files`, enabling zero-allocation unchanged verification. */
+  /** True when every visited file was a settled cache entry in `cache.files`, enabling unchanged verification. */
   canFastVerify: boolean;
   /** Clean read-only CanonPage records referencing `cache.files` data (cloned before returning to mutable callers). */
   cleanPages: CanonPage[];
@@ -319,6 +321,13 @@ export interface CanonPageCache {
   unchanged: boolean;
   /** Internal metadata of the last completed walk for exact unchanged detection. */
   lastWalk?: LastWalkSnapshot | undefined;
+  /** A complete admission describes only this bounded map, never a page report. */
+  lastAdmission?: {
+    vaultPath: string;
+    limits: CanonLimits;
+    files: ReadonlyMap<string, ParsedFile>;
+    fileCount: number;
+  } | undefined;
 }
 
 export function createCanonPageCache(): CanonPageCache {
@@ -465,6 +474,8 @@ interface WalkState {
   newestChangeMs: number;
   /** Stat every file but read none: only `signatures` is meaningful. */
   statOnly: boolean;
+  /** Check syntax, path access, uniqueness and budgets without producing a page. */
+  admissionOnly: boolean;
   /** Optional Linux x64 libc lstat fast-path. */
   fastLstat: FastLstat | null;
   /** Remains true only while every visited file hits a settled cache entry with an identical stat. */
@@ -535,6 +546,7 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
   if (state.includeArchived && !reserveFile(state)) return;
 
   const remembered = state.cache?.files.get(path);
+  const remember = state.cache !== null && (state.includeBody || state.admissionOnly);
   let size = 0;
   let changedMs = 0;
   let signature: string | null = null;
@@ -633,17 +645,17 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
   // O(1) stat hit for unchanged archived files (normal or oversized) during live-only walks.
   if (!state.includeArchived && matchedRemembered && remembered !== undefined && remembered.archived === true) {
     if (!state.skipSignatures) state.signatures.delete(relPath);
-    if (state.cache !== null && state.includeBody) state.remembered.set(path, remembered);
+    if (remember) state.remembered.set(path, remembered);
     return;
   }
 
   if (size > MAX_CANON_PAGE_BYTES) {
     state.allCacheHits = false;
     if (!state.includeArchived) {
-      const readAtMs = state.cache !== null && state.includeBody ? Date.now() : 0;
+      const readAtMs = remember ? Date.now() : 0;
       if (hasArchivedHeader(path)) {
         if (!state.skipSignatures) state.signatures.delete(relPath);
-        if (state.cache !== null && state.includeBody && changedMs + RACY_WINDOW_MS <= readAtMs) {
+        if (remember && changedMs + RACY_WINDOW_MS <= readAtMs) {
           state.remembered.set(path, {
             signature: signature!,
             statKey,
@@ -678,12 +690,12 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
   }
 
   let file: ParsedFile;
-  if (matchedRemembered && remembered !== undefined && remembered.full !== false) {
+  if (matchedRemembered && remembered !== undefined && (state.admissionOnly || remembered.full !== false)) {
     file = remembered;
     if (state.includeArchived) state.bytes += size;
   } else {
     state.allCacheHits = false;
-    const readAtMs = state.cache !== null && state.includeBody ? Date.now() : 0;
+    const readAtMs = remember ? Date.now() : 0;
     try {
       const bytes = readFileSync(path);
       if (state.includeArchived) state.bytes += bytes.byteLength;
@@ -727,19 +739,31 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
       } else {
         const data = parseFrontmatterHeader(bytes);
         const isArchived = data["status"] === "archived";
-        if (!state.includeArchived && isArchived) {
-          if (!state.skipSignatures) state.signatures.delete(relPath);
-          return;
+        if (state.admissionOnly) {
+          // A malformed header still throws. Even a schema-invalid document
+          // can reserve an id, so use the same duplicate checks as a full read.
+          const id = data["id"];
+          const settled = changedMs + RACY_WINDOW_MS <= readAtMs && (typeof id !== "string" || id.length <= 1024);
+          file = {
+            signature: settled ? signature! : "", statKey, contentHash: "",
+            data: isArchived ? ARCHIVED_STUB_DATA : { id: typeof id === "string" ? id : null },
+            body: "", invalid: null, archived: isArchived, full: false,
+          };
+        } else {
+          if (!state.includeArchived && isArchived) {
+            if (!state.skipSignatures) state.signatures.delete(relPath);
+            return;
+          }
+          file = {
+            signature: "",
+            contentHash: hashBytes(bytes),
+            data,
+            body: "",
+            invalid: validatePage(data)[0] ?? null,
+            archived: isArchived,
+            full: true,
+          };
         }
-        file = {
-          signature: "",
-          contentHash: hashBytes(bytes),
-          data,
-          body: "",
-          invalid: validatePage(data)[0] ?? null,
-          archived: isArchived,
-          full: true,
-        };
       }
     } catch (error) {
       state.allSettledInCache = false;
@@ -758,7 +782,7 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
   if (!state.includeArchived) {
     if (file.data["status"] === "archived") {
       if (!state.skipSignatures) state.signatures.delete(relPath);
-      if (state.cache !== null && state.includeBody && file.signature !== "") {
+      if (remember && file.signature !== "") {
         state.remembered.set(path, {
           signature: file.signature,
           statKey: file.statKey,
@@ -793,7 +817,7 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
     ? file.data
     : cloneFrontmatter(file.data);
   const pageBody = state.includeBody ? file.body : "";
-  if (state.cache !== null && state.includeBody && file.signature !== "") {
+  if (remember && file.signature !== "") {
     state.remembered.set(path, file);
   } else {
     state.allSettledInCache = false;
@@ -811,6 +835,7 @@ function considerFile(state: WalkState, path: string, relPath: string): void {
     state.seen.set(id, relPath);
   }
 
+  if (state.admissionOnly) return;
   if (file.invalid !== null) {
     state.skipped.push(skip(relPath, "invalid", file.invalid));
     return;
@@ -864,10 +889,11 @@ function walk(state: WalkState, directory: string, relDirectory: string, depth: 
     const relPath = relPrefix === "" ? name : `${relPrefix}${name}`;
     if (state.excludedPaths.has(relPath)) continue;
     const target = `${dirPrefix}${name}`;
+    if (state.allSettledInCache && name.includes("\ufffd")) state.allSettledInCache = false;
     if (entry.isSymbolicLink()) {
+      state.allSettledInCache = false;
       if (isCanonPagePath(relPath)) {
         state.allCacheHits = false;
-        state.allSettledInCache = false;
         if (depth + 1 > MAX_CANON_DEPTH) {
           state.skipped.push(
             skip(relPath, "too_deep", `exceeds ${MAX_CANON_DEPTH} path segments`),
@@ -890,9 +916,11 @@ function walk(state: WalkState, directory: string, relDirectory: string, depth: 
       walk(state, target, relPath, depth + 1);
       continue;
     }
-    if (!entry.isFile() || !isCanonPagePath(relPath)) {
+    if (!entry.isFile()) {
+      state.allSettledInCache = false;
       continue;
     }
+    if (!isCanonPagePath(relPath)) continue;
     if (depth + 1 > MAX_CANON_DEPTH) {
       state.allCacheHits = false;
       state.allSettledInCache = false;
@@ -906,9 +934,8 @@ function walk(state: WalkState, directory: string, relDirectory: string, depth: 
 }
 
 /**
- * Zero-allocation stat verification pass: checks that every canon markdown file
- * on disk matches an existing settled `cache.files` entry and that the total
- * matched count equals `cache.files.size` (no additions, deletions, or edits).
+ * Reapply current exclusions. Match each settled file exactly once so a
+ * repeated name cannot compensate for a missing file.
  * Aborts immediately on any mismatch, symlink, unreadable dir, or new file so
  * the caller falls back to the full walk.
  */
@@ -920,8 +947,8 @@ function verifyUnchangedFast(
   signaturesOut: Map<string, string> | null,
   includeArchived: boolean,
 ): boolean {
+  const token = Symbol();
   let matched = 0;
-  const expected = files.size;
 
   const hasExclusions = excludedPaths.size > 0;
   const needRelPath = hasExclusions || signaturesOut !== null;
@@ -929,6 +956,7 @@ function verifyUnchangedFast(
   const visit = (directory: string, relDirectory: string, depth: number): boolean => {
     let entries;
     try {
+      if (depth === 0 && !lstatSync(directory).isDirectory()) return false;
       entries = readdirSync(directory, { withFileTypes: true });
     } catch {
       return false;
@@ -939,6 +967,8 @@ function verifyUnchangedFast(
       const entry = entries[i]!;
       const name = entry.name;
       if (depth === 0 && (name === ".kizuki" || name === "archive")) continue;
+      // Invalid filename bytes can decode to the same replacement character.
+      if (name.includes("\ufffd")) return false;
       if (entry.isDirectory()) {
         const relPath = needRelPath ? (relPrefix === "" ? name : `${relPrefix}${name}`) : "";
         if (hasExclusions && excludedPaths.has(relPath)) continue;
@@ -946,20 +976,19 @@ function verifyUnchangedFast(
         if (!visit(`${dirPrefix}${name}`, relPath, depth + 1)) return false;
         continue;
       }
-      if (entry.isSymbolicLink()) {
+      if (!entry.isFile()) {
         const relPath = needRelPath ? (relPrefix === "" ? name : `${relPrefix}${name}`) : "";
         if (hasExclusions && excludedPaths.has(relPath)) continue;
-        if (depth > 0 ? name.endsWith(".md") : isCanonPagePath(name)) return false;
-        continue;
+        return false;
       }
-      if (!entry.isFile() || !name.endsWith(".md")) continue;
+      if (!name.endsWith(".md")) continue;
       if (depth === 0 && (name === "CANON.md" || name === "SCHEMA.md")) continue;
       if (depth + 1 > MAX_CANON_DEPTH) return false;
       const relPath = needRelPath ? (relPrefix === "" ? name : `${relPrefix}${name}`) : "";
       if (hasExclusions && excludedPaths.has(relPath)) continue;
       const target = `${dirPrefix}${name}`;
       const rem = files.get(target);
-      if (rem === undefined || rem.statKey === undefined) return false;
+      if (rem === undefined || rem.statKey === undefined || rem.verifiedBy === token) return false;
       if (fastLstat !== null && !target.includes("\0") && (target.length < 1365 || Buffer.byteLength(target, "utf8") < 4096)) {
         const written = fastLstat.pathBuf.write(target, 0, 4095, "utf8");
         fastLstat.pathBuf[written] = 0;
@@ -979,12 +1008,13 @@ function verifyUnchangedFast(
       if (signaturesOut !== null && (includeArchived || rem.archived !== true)) {
         signaturesOut.set(relPath, rem.signature);
       }
+      rem.verifiedBy = token;
       matched += 1;
     }
     return true;
   };
 
-  return visit(vaultPath, "", 0) && matched === expected;
+  return visit(vaultPath, "", 0) && matched === files.size;
 }
 
 function newWalkState(vaultPath: string, cache: CanonPageCache | null, statOnly: boolean, excludedPaths: ReadonlySet<string> = new Set(), options: ListCanonPagesOptions = {}): WalkState {
@@ -1009,11 +1039,48 @@ function newWalkState(vaultPath: string, cache: CanonPageCache | null, statOnly:
     signatures: new Map(),
     newestChangeMs: 0,
     statOnly,
+    admissionOnly: false,
     fastLstat: statOnly ? null : getFastLstat(vaultPath),
     allCacheHits: cache !== null,
     allSettledInCache: cache !== null && includeBody,
     cleanPages: cache !== null && includeBody ? [] : null,
   };
+}
+
+/**
+ * The event-only reader still refuses an ambiguous or incomplete vault.
+ * Walk the same tree with the same exclusions, parser and budgets. Only the
+ * id and archive bit of a settled file may survive this check. This cache is
+ * never used to materialize evidence, hashes or page authority.
+ */
+export function canonAdmissionFailures(vaultPath: string, cache: CanonPageCache, excluded: ReadonlySet<string>): SkippedPage[] {
+  const state = newWalkState(vaultPath, cache, false, excluded, {
+    include_archived: false, include_body: false, clone_frontmatter: false, skip_signatures: true,
+  });
+  const previous = cache.lastAdmission;
+  cache.lastWalk = undefined;
+  cache.lastAdmission = undefined;
+  cache.unchanged = false;
+  // Retain no denials. Verify membership under the current exclusions. Even
+  // equal-size swaps must fall back to the ordered walk for diagnostics.
+  if (previous !== undefined && previous.vaultPath === vaultPath &&
+      previous.files === cache.files && previous.fileCount === cache.files.size &&
+      previous.limits.walk_files === state.limits.walk_files &&
+      previous.limits.walk_bytes === state.limits.walk_bytes &&
+      verifyUnchangedFast(vaultPath, cache.files, excluded, state.fastLstat, null, false)) {
+    cache.lastAdmission = previous;
+    cache.unchanged = true;
+    return [];
+  }
+  state.admissionOnly = true;
+  state.allSettledInCache = true;
+  walk(state, vaultPath, "", 0);
+  cache.files = state.remembered;
+  if (state.allSettledInCache && !state.truncated && state.skipped.length === 0) {
+    cache.lastAdmission = { vaultPath, limits: state.limits, files: cache.files, fileCount: cache.files.size };
+  }
+  const { fatal } = splitServingSkips(state.skipped);
+  return fatal.sort((left, right) => compareName(left.relPath, right.relPath));
 }
 
 export function listCanonPagesReport(
@@ -1026,7 +1093,8 @@ export function listCanonPagesReport(
   const includeBody = options.include_body !== false;
   const shouldTrackCapacity = excludedPaths.size === 0 && includeArchived && options.track_capacity !== false;
 
-  // Zero-allocation unchanged fast-path when cache holds a settled prior walk with matching scope.
+  if (cache !== undefined) cache.lastAdmission = undefined;
+  // Reuse a settled page report only after checking the matching scope.
   if (cache !== undefined && includeBody && !shouldTrackCapacity && cache.lastWalk?.canFastVerify === true) {
     const prev = cache.lastWalk;
     if (

@@ -10,7 +10,7 @@ import {
   setGrant,
 } from "@kizuki/core";
 import type { ServeContext } from "@kizuki/core";
-import type { MemtEngine } from "@kizuki/memt";
+import { MemtEngine } from "@kizuki/memt";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { recordedPage } from "../../core/test/helpers/recorded-page";
@@ -509,16 +509,18 @@ describe("MCP Resources surface", () => {
   test("never leaks ServeError.cause, vault paths, or captured text on errors", async () => {
     const running = live();
     const secretCause = `TOP_SECRET_CAUSE_${running.vaultPath}_CAPTURED_TEXT_KETTLE`;
-    const failingMemt = {
-      status: async () => {
-        throw new ServeError("error", "serving failed", { cause: new Error(secretCause) });
-      },
-      close: async () => undefined,
-    } as unknown as MemtEngine;
+    const failingMemt = new MemtEngine({ vaultPath: running.vaultPath, env: {} });
+    cleanups.push(() => failingMemt.close());
+    let statusCalls = 0;
+    failingMemt.status = async () => {
+      statusCalls++;
+      throw new ServeError("error", "serving failed", { cause: new Error(secretCause) });
+    };
 
     const { client } = await connectResourceClient(running.owner(), { memtEngine: failingMemt });
 
     const memtErr = await expectReadRejected(client, "kizuki://memt/status.json", "error: serving failed");
+    expect(statusCalls).toBe(1);
     expect(memtErr).not.toContain("TOP_SECRET_CAUSE");
     expect(memtErr).not.toContain(running.vaultPath);
     expect(memtErr).not.toContain("CAPTURED_TEXT_KETTLE");

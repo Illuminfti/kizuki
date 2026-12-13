@@ -182,6 +182,7 @@ export function createServer(ctx: ServeContext, options: ServerOptions = {}): Mc
 
   const memtCtx: ServeContext = {
     ...ctx,
+    memtHealthInSnapshot: true,
     memtHealth: (liveCtx) => {
       try {
         const bridge = memtLoader.current();

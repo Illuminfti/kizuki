@@ -1,14 +1,17 @@
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { unlinkSync, chmodSync, statSync, renameSync, readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ExperienceBank,
+  defaultMemtRegistryPath, loadMemtConfig, ExperienceBank, MemtEngine,
   MEMT_PROTOCOL_VERSION,
   MEMT_SNAPSHOT_FORMAT,
   buildMinimalSafetensorsBuffer,
   parseMemTRid,
 } from "@kizuki/memt";
+import { accept } from "@kizuki/core";
+import { openLedger } from "@kizuki/core/testing";
+import { memtCommand } from "../src/commands/memt-entry";
 import { createHelpers, fixtureConsent } from "./helpers";
 
 setDefaultTimeout(60_000);
@@ -19,6 +22,8 @@ afterEach(cleanup);
 let serverRoot = "";
 let mockServer: ReturnType<typeof Bun.serve>;
 let mockUrl = "";
+let requests = 0;
+let onSave: (() => void) | undefined;
 const serverSnapshots = new Map<string, string>();
 
 beforeAll(() => {
@@ -30,6 +35,7 @@ beforeAll(() => {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
+      requests++;
       const url = new URL(req.url);
       const reply = (body: unknown, status = 200) =>
         new Response(JSON.stringify(body), {
@@ -110,6 +116,7 @@ beforeAll(() => {
           const bytes = buildMinimalSafetensorsBuffer({ identity: "b".repeat(64) });
           writeFileSync(outPath, bytes);
           serverSnapshots.set(name, outPath);
+          onSave?.();
           return reply({
             ok: true,
             action: "export",
@@ -202,6 +209,205 @@ describe("kizuki memt CLI & doctor integration", () => {
     expect(existsSync(join(setup.vault, ".kizuki", "memt", "registry.sqlite"))).toBe(false);
   });
 
+  test("a CLI brief cannot publish evidence withdrawn after ranking", async () => {
+    const setup = tempVault();
+    const writer = openLedger(join(setup.vault, ".kizuki", "kizuki.db"));
+    const original = ExperienceBank.prototype.briefing;
+    const event = {
+      schema: "kizuki.event/v1", connector_id: "fixture", source_record_id: "brief", kind: "message",
+      occurred_at: "2026-02-28T10:00:00Z", observed_at: "2026-03-01T00:00:00Z", text: "garden",
+      subjects: [{ subject_id: "person:ada", role: "from" }], sensitivity_hint: "public", deleted: false,
+      attachments: [], metadata: {},
+    } as const;
+    try {
+      const accepted = accept(writer, event);
+      if (accepted.status !== "stored") throw new Error("expected fixture event");
+      const bank = new ExperienceBank({ dbPath: defaultMemtRegistryPath(setup.vault) });
+      try {
+        bank.recordExperience({
+          domain: "garden", scope_key: "check", sensitivity: "work", condition: "daffodil",
+          recommendation: "record daffodil", confidence: 0.96, outcome: "verified", citations: ["event:" + accepted.event.event_id],
+        });
+      } finally { bank.close(); }
+      let printed = "", withdrew = false;
+      const run = () => memtCommand.run({
+        env: setup.env, vaultOverride: setup.vault, stdinIsTTY: false, stdoutIsTTY: false, stderrIsTTY: false,
+        out(line) { printed += line; }, err(line) { printed += line; }, async prompt() { throw new Error(); },
+      }, ["brief", "--json"]);
+      expect(await run()).toBe(0);
+      expect(printed).toContain("record daffodil");
+      printed = "";
+      ExperienceBank.prototype.briefing = function(input) {
+        const result = original.call(this, input);
+        if (!withdrew) {
+          if (accept(writer, { ...event, deleted: true }).status !== "stored") throw new Error("fixture withdrawal failed");
+          withdrew = true;
+        }
+        return result;
+      };
+      const outcome = await run().catch((error: unknown) => error);
+      expect(withdrew).toBe(true);
+      expect(outcome).toMatchObject({ code: "held" });
+      expect(printed).not.toContain("record daffodil");
+      expect(await run()).toBe(0);
+      expect(printed).not.toContain("record daffodil");
+    } finally {
+      ExperienceBank.prototype.briefing = original;
+      writer.close();
+    }
+  });
+
+  test("registry and snapshot location overrides are independent", async () => {
+    const { vault, root } = tempVault();
+    const configFile = join(vault, ".kizuki", "serve.toml");
+    const configure = (registry: string, dir: string) => writeFileSync(configFile,
+      "[memt]\nregistry_path = " + JSON.stringify(join(root, registry, "registry.sqlite")) +
+      "\nsnapshot_dir = " + JSON.stringify(join(root, dir)) + "\n");
+    configure("main", "initial");
+    const registryOnly = new MemtEngine({ vaultPath: vault, dbPath: ":memory:" });
+    const dirOnly = new MemtEngine({ vaultPath: vault, config: { snapshotDir: join(root, "override") } });
+    const both = new MemtEngine({
+      vaultPath: vault, config: { registryPath: ":memory:", snapshotDir: join(root, "override") },
+    });
+    try {
+      const expected = dirOnly.registryRevision();
+      registryOnly.assertRegistryCurrent();
+      configure("main", "new");
+      expect(() => registryOnly.assertRegistryCurrent()).toThrow(/changed/);
+      expect(dirOnly.registryRevision()).toBe(expected);
+      configure("changed", "initial");
+      expect(() => dirOnly.assertRegistryCurrent()).toThrow(/changed/);
+      registryOnly.assertRegistryCurrent();
+      configure("changed", "new");
+      both.assertRegistryCurrent();
+    } finally { await Promise.all([registryOnly.close(), dirOnly.close(), both.close()]); }
+  });
+
+  for (const change of ["ledger", "proof", "directory"] as const) {
+    test("sync rechecks earlier partitions after a late change to " + change, async () => {
+      const setup = tempVault();
+      const writer = openLedger(join(setup.vault, ".kizuki", "kizuki.db"));
+      const event = {
+        schema: "kizuki.event/v1", connector_id: "fixture", source_record_id: change, kind: "message",
+        occurred_at: "2026-02-28T10:00:00Z", observed_at: "2026-03-01T00:00:00Z", text: "garden",
+        subjects: [{ subject_id: "person:ada", role: "from" }], sensitivity_hint: "public", deleted: false,
+        attachments: [], metadata: {},
+      } as const;
+      const original = MemtEngine.prototype.assertSnapshotCurrent;
+      try {
+        const accepted = accept(writer, event);
+        if (accepted.status !== "stored") throw new Error("expected fixture event");
+        const bank = new ExperienceBank({ dbPath: defaultMemtRegistryPath(setup.vault) });
+        try {
+          for (const domain of ["alpha", "beta"]) bank.recordExperience({
+            domain, scope_key: "check", sensitivity: "work", condition: domain + " event",
+            recommendation: "Use " + domain, outcome: "verified", citations: ["event:" + accepted.event.event_id],
+          });
+        } finally { bank.close(); }
+        let first = "", changed = false;
+        MemtEngine.prototype.assertSnapshotCurrent = function(result, ...rest) {
+          if (!first && result.snapshotPath) first = result.snapshotPath;
+          else if (!changed) {
+            if (change === "directory") {
+              writeFileSync(join(setup.vault, ".kizuki", "serve.toml"),
+                "[memt]\nsnapshot_dir = " + JSON.stringify(join(setup.root, "new")) + "\n");
+            } else if (change === "proof") unlinkSync(first + ".proof");
+            else if (accept(writer, { ...event, deleted: true }).status !== "stored") throw new Error("fixture withdrawal failed");
+            changed = true;
+          }
+          return original.call(this, result, ...rest);
+        };
+        let printed = "";
+        const status = await memtCommand.run({
+          env: { ...setup.env, KIZUKI_MEMT_URL: mockUrl }, vaultOverride: setup.vault,
+          stdinIsTTY: false, stdoutIsTTY: false, stderrIsTTY: false,
+          out(line) { printed += line; }, err(line) { printed += line; }, async prompt() { throw new Error(); },
+        }, ["sync", "--json"]).catch((error: unknown) => {
+          if (!(error instanceof Error) || !/changed|snapshot|evidence/i.test(error.message)) throw error;
+          return 1;
+        });
+        expect(changed).toBe(true);
+        expect(status).toBe(1);
+        expect(printed).not.toContain("snapshotPath");
+        expect(printed).not.toContain(setup.root);
+      } finally {
+        MemtEngine.prototype.assertSnapshotCurrent = original;
+        writer.close();
+      }
+    });
+  }
+
+  test("sync does not publish paths from a retired registry after a save", async () => {
+    const setup = tempVault();
+    const registry = (dir: string) => join(setup.root, dir, "registry.sqlite");
+    const path = registry("active");
+    writeFileSync(join(setup.vault, ".kizuki", "serve.toml"),
+      "[memt]\nenabled = true\nregistry_path = " + JSON.stringify(path) + "\n");
+    const bank = new ExperienceBank({ dbPath: path });
+    new ExperienceBank({ dbPath: registry("empty") }).close();
+    try {
+      for (const domain of ["a", "b"]) bank.recordExperience({
+        domain, scope_key: "check", sensitivity: "work", condition: domain + " event",
+        recommendation: "Use " + domain, outcome: "verified", citations: ["test:" + domain],
+      });
+      let saved = 0;
+      onSave = () => {
+        if (++saved !== 2) return;
+        renameSync(join(setup.root, "active"), join(setup.root, "retired"));
+        renameSync(join(setup.root, "empty"), join(setup.root, "active"));
+      };
+      const sync = await runCliAsync(
+        { ...setup.env, KIZUKI_MEMT_URL: mockUrl }, "memt", "sync", "--json",
+      );
+      expect(saved).toBe(2);
+      expect(sync.exitCode).toBe(1);
+      expect(sync.stdout).not.toContain("snapshotPath");
+      expect(sync.stdout).not.toContain("safetensors");
+      expect(sync.stderr + sync.stdout).not.toContain(setup.root);
+      const current = new ExperienceBank({ dbPath: path });
+      try { expect(current.countExperiences().total).toBe(0); } finally { current.close(); }
+    } finally { onSave = undefined; bank.close(); }
+  });
+
+  for (const combined of [true, false]) {
+    test(`sync publishes current generations after multiple writes, combined target = ${combined}`, async () => {
+      const setup = tempVault();
+      const bank = new ExperienceBank({ dbPath: defaultMemtRegistryPath(setup.vault) });
+      try {
+        const add = (domain: string) => bank.recordExperience({
+          domain, scope_key: "check", sensitivity: "work", condition: domain + " event",
+          recommendation: "Use " + domain, outcome: "verified", citations: ["test:" + domain],
+        }).experience.id;
+        const first = add("archive");
+        add("beta");
+        let saves = 0;
+        onSave = () => {
+          saves++;
+          if (saves === 2 && !combined) bank.recordOutcome(first, "superseded");
+        };
+        const target = combined ? ["--partition", "collection"] : [];
+        const sync = await runCliAsync(
+          { ...setup.env, KIZUKI_MEMT_URL: mockUrl }, "memt", "sync", ...target, "--json",
+        );
+        expect(sync.exitCode, sync.stderr).toBe(0);
+        const { data, degraded } = JSON.parse(sync.stdout);
+        expect(saves).toBe(2);
+        expect(data.experiences_internalized).toBe(2);
+        expect(data.tokens_committed).toBeGreaterThan(0);
+        const active = data.internalized_partitions.filter((p: { internalized: boolean }) => p.internalized);
+        expect(active).toHaveLength(1);
+        expect(active[0].partitionKey).toBe(combined ? "collection" : "beta");
+        expect(active[0].snapshotRecord.taint_state).toBe("clean");
+        expect(existsSync(active[0].snapshotPath)).toBe(true);
+        if (!combined) {
+          expect(degraded).toContain("snapshot-changed");
+          expect(sync.stdout).not.toContain(first);
+          expect(sync.stdout).not.toContain("archive-");
+        }
+      } finally { onSave = undefined; bank.close(); }
+    });
+  }
+
   test("experience add/list/search/verify, recall, sync (--dry-run + live GPU), snapshot list/verify/export, and deploy-check", async () => {
     const setup = tempVault();
     expect(
@@ -275,6 +481,11 @@ describe("kizuki memt CLI & doctor integration", () => {
       protocol_compatible: true,
     });
 
+    const registry = defaultMemtRegistryPath(setup.vault);
+    chmodSync(registry, 0o644);
+    const refusedDry = await runCliAsync(gpuEnv, "memt", "sync", "--dry-run", "--json");
+    const dryMode = statSync(registry).mode & 0o777;
+    chmodSync(registry, 0o600);
     const drySync = await runCliAsync(gpuEnv, "memt", "sync", "--dry-run", "--json");
     expect(drySync.exitCode).toBe(0);
     expect(JSON.parse(drySync.stdout).data).toMatchObject({
@@ -299,6 +510,23 @@ describe("kizuki memt CLI & doctor integration", () => {
     expect(snapVerify.exitCode, snapVerify.stderr).toBe(0);
     expect(JSON.parse(snapVerify.stdout).data.ok).toBe(true);
 
+    // A partition name is an alias, not proof of an explicit domain.
+    const rejected = [];
+    for (const [label, env] of [["offline", setup.env], ["online", gpuEnv]] as const) {
+      const wrongDomain = join(setup.root, label + "-foreign.safetensors");
+      const prior = requests;
+      const reply = await runCliAsync(
+        env, "memt", "snapshot", "export", "--partition", "ops", "--domain", "other", "--out", wrongDomain, "--json",
+      );
+      rejected.push([reply.exitCode !== 0, existsSync(wrongDomain), requests - prior]);
+    }
+    expect(rejected).toEqual([[true, false, 0], [true, false, 0]]);
+    const offline = join(setup.root, "ops-offline.safetensors");
+    const scoped = await runCliAsync(
+      setup.env, "memt", "snapshot", "export", "--partition", "ops", "--domain", "ops", "--out", offline, "--json",
+    );
+    expect(scoped.exitCode, scoped.stderr).toBe(0);
+    expect(existsSync(offline)).toBe(true);
     const exportedFile = join(setup.root, "ops-export.safetensors");
     const snapExport = await runCliAsync(
       gpuEnv,
@@ -327,6 +555,20 @@ describe("kizuki memt CLI & doctor integration", () => {
     expect(docGpu.exitCode).toBe(0);
     expect(docGpu.stdout).toContain("memt native layer: mode=native-gpu gpu=online model=memt-nano");
     expect(docGpu.stdout).toContain("experiences=1 uninternalized=0 snapshots=1");
+    const occupied = join(setup.root, "already-present");
+    writeFileSync(occupied, "keep");
+    const again = await runCliAsync(gpuEnv, "memt", "snapshot", "export", "--partition", "ops", "--out", occupied, "--json");
+    const saved = JSON.parse(liveSync.stdout).data.internalized_partitions[0];
+    const snapshotPath = join(loadMemtConfig(setup.vault, gpuEnv).snapshotDir, saved.snapshotRecord.snapshot_name);
+    writeFileSync(snapshotPath, buildMinimalSafetensorsBuffer({
+      identity: saved.snapshotRecord.identity_sha256, extraMetadata: { changed: "yes" },
+    }));
+    const verify = await runCliAsync(gpuEnv, "memt", "snapshot", "verify", "ops", "--json");
+    const refused = await runCliAsync(gpuEnv, "memt", "snapshot", "export", "--partition", "ops", "--json");
+    expect([again.exitCode, verify.exitCode, refused.exitCode, refusedDry.exitCode].every(code => code !== 0)).toBe(true);
+    expect(dryMode).toBe(0o644);
+    expect(statSync(exportedFile).mode & 0o777).toBe(0o600);
+    expect(readFileSync(occupied, "utf8")).toBe("keep");
   });
 });
 
@@ -631,10 +873,10 @@ describe("kizuki memt engrams", () => {
   test("argument errors exit 2 on stderr with nothing on stdout, even with --json", () => {
     const setup = tempVault();
     for (const [args, message] of [
-      [["engram"], "memt engram <add|list|search|verify|used|standing|trace|link> [options] [--json]"],
-      [["engram", "forget"], "memt engram <add|list|search|verify|used|standing|trace|link> [options] [--json]"],
-      [["engram", "used", "--ids", "exp_a"], "memt engram used --ids ID[,ID...] --session KEY [--ceiling L] [--json]"],
-      [["engram", "used", "--session", "s"], "memt engram used --ids ID[,ID...] --session KEY [--ceiling L] [--json]"],
+      [["engram"], "memt engram <add|list|search|history|verify|used|standing|trace|link> [options] [--json]"],
+      [["engram", "forget"], "memt engram <add|list|search|history|verify|used|standing|trace|link> [options] [--json]"],
+      [["engram", "used", "--ids", "exp_a"], "memt engram used --ids ID[,ID...] --session KEY [--domain D --scope-key S] [--ceiling L] [--json]"],
+      [["engram", "used", "--session", "s"], "memt engram used --ids ID[,ID...] --session KEY [--domain D --scope-key S] [--ceiling L] [--json]"],
       [["engram", "used", "--ids", ",", "--session", "s"], "invalid --ids (expected 1 to 100 comma-separated engram ids)"],
       [["engram", "used", "--ids", Array.from({ length: 101 }, (_, i) => `exp_${i}`).join(","), "--session", "s"], "invalid --ids (expected 1 to 100 comma-separated engram ids)"],
       [["engram", "used", "--ids", "exp_a", "--session", " "], "invalid --session (expected 1 to 200 characters)"],

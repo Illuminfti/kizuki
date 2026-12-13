@@ -19,7 +19,7 @@ export interface SqlExecutor {
 }
 
 export interface SqlDatabase extends SqlExecutor {
-  transaction<T>(work: (tx: SqlExecutor) => Promise<T>): Promise<T>;
+  transaction<T>(work: (tx: SqlExecutor) => Promise<T>, beforeCommit?: () => void): Promise<T>;
   close(disposeAssets?: boolean): Promise<void>;
 }
 
@@ -43,10 +43,11 @@ export function openDirectBackend(directory: string): NativeBackend {
   };
   const db: SqlDatabase = {
     ...sql,
-    async transaction<T>(work: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+    async transaction<T>(work: (tx: SqlExecutor) => Promise<T>, beforeCommit?: () => void): Promise<T> {
       native.beginImmediate();
       try {
         const result = await work(sql);
+        beforeCommit?.();
         native.commit();
         return result;
       } catch (error) {
@@ -134,10 +135,11 @@ export function openWorkerBackend(directory: string): NativeBackend {
 
   const db: SqlDatabase = {
     ...sql,
-    async transaction<T>(work: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+    async transaction<T>(work: (tx: SqlExecutor) => Promise<T>, beforeCommit?: () => void): Promise<T> {
       await call<void>("beginImmediate");
       try {
         const result = await work(sql);
+        beforeCommit?.();
         await call<void>("commit");
         return result;
       } catch (error) {

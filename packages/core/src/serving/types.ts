@@ -7,6 +7,16 @@ import type { PageTaint } from "../vault/schema";
 import type { RedactionCounts, Redactor } from "./redact";
 import type { WireRef } from "../world/references";
 
+/** Compare full, freshly decoded authority across a suspension. A repair or
+ * an older writer can change the stored grant without updating its epoch. */
+export function sameServingAuthority(before: Principal, now: Principal): boolean {
+  if (before.kind !== now.kind) return false;
+  if (before.kind === "owner" || now.kind === "owner") return true;
+  return before.grant_epoch === now.grant_epoch &&
+    before.agent.agent_id === now.agent.agent_id && before.agent.name === now.agent.name &&
+    JSON.stringify(before.grant) === JSON.stringify(now.grant);
+}
+
 export const ENVELOPE_SCHEMA = "kizuki.envelope/v1" as const;
 export const ENVELOPE_V2_SCHEMA = "kizuki.envelope/v2" as const;
 
@@ -50,6 +60,9 @@ export interface ServeContext {
   requestCanon?: Map<string, import("./canon").CanonIndex>;
   /** Host-supplied MemT-1.0 operational status hook for scoped/owner health checks. */
   memtHealth?: (ctx: ServeContext) => MemtHealthSnapshot;
+  /** A read-only, repeatable hook that depends on ledger evidence. Run it
+   * inside each health read snapshot. Other host hooks run once beforehand. */
+  memtHealthInSnapshot?: true;
   /**
    * Host-supplied engram briefing for session packets: read-only text of at
    * most `maxChars` under the caller's ceiling, empty when one exists but
@@ -176,4 +189,12 @@ export class ServeError extends Error {
     this.retry_after_seconds = opts.retry_after_seconds ?? null;
     this.denials = opts.denials ?? [];
   }
+}
+
+/** Same words for every cause, so a refusal reveals nothing about vault state. */
+export function unsupportedContract(): ServeError {
+  return new ServeError(
+    "unsupported_contract",
+    "requested contract unavailable",
+  );
 }

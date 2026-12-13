@@ -17,6 +17,8 @@ export const CANON_CLAIM_RETRY_MIGRATION_VERSION = 46;
 export const OBSERVATION_HISTORY_ERASURE_MIGRATION_VERSION = 47;
 export const EXTRACT_REPLAY_SCHEMA_VERSION = 48;
 export const SOURCE_BACKFILL_SCHEMA_VERSION = 49;
+// An existing-file reader checks this same version without importing a writer.
+export const LEDGER_SCHEMA_VERSION = SOURCE_BACKFILL_SCHEMA_VERSION;
 
 /** Non-world ledger migrations keep their numbers as later packets land. */
 export const LEDGER_MIGRATION_VERSIONS = {

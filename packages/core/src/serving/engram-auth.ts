@@ -1,8 +1,63 @@
 import { SENSITIVITY_ORDER, isSensitivity } from "../agents";
-import type { Principal } from "../agents";
+import type { Principal, Sensitivity } from "../agents";
+import { sha256Hex } from "../util/hash";
+import { createPageReadAccess, eligible, loadCanon, pageDecision, type CanonIndex } from "./canon";
 import { tableExists } from "../ledger/schema";
 import { authorizeEventsBatch, createSourceGrantLookup, readServableEvents } from "./ledger";
 import type { ServeContext } from "./types";
+
+// An event can stay live while a derived page is withdrawn or corrected.
+// Reference the exact image and effective sensitivity alongside its events.
+const IMAGE_PREFIX = "canon-image-v1:";
+type Page = CanonIndex["pages"][number];
+const imageKey = (page: Page) => sha256Hex(JSON.stringify([page.relPath, page.contentHash]));
+
+function currentImages(ctx: ServeContext) {
+  const grant = ctx.principal.grant;
+  const index = loadCanon(ctx, { read_only: true });
+  const access = createPageReadAccess(index, grant);
+  const admit = (page: Page) => {
+    if (!eligible(page)) return null;
+    const decision = pageDecision(index, grant, page, access);
+    return decision.allow ? decision : null;
+  };
+  return { index, admit };
+}
+
+/** Opt-in summary training needs both derivation and recall on the same
+ * page, with the effective floor applied before spending a summary slot. */
+export function collectCanonSummaries(ctx: ServeContext, ceiling: Sensitivity) {
+  return ctx.db.transaction(() => {
+    const recall = currentImages({ ...ctx, sourcePurpose: "recall" });
+    const derive = currentImages({ ...ctx, sourcePurpose: "derive" });
+    const summaries: string[] = [];
+    const sourceIds = new Set<string>();
+    for (const page of recall.index.pages) {
+      const current = recall.admit(page);
+      if (!current || SENSITIVITY_ORDER[current.sensitivity] > SENSITIVITY_ORDER[ceiling]) continue;
+      const image = derive.index.byPath.get(page.relPath);
+      if (!image || image.contentHash !== page.contentHash || derive.admit(image)?.sensitivity !== current.sensitivity) continue;
+      const title = typeof page.data["title"] === "string" ? page.data["title"] : page.relPath;
+      const snippet = page.body.trim().slice(0, 400);
+      if (!snippet) continue;
+      summaries.push(`[Canon ${page.relPath}] ${title}: ${snippet}`);
+      sourceIds.add(`${IMAGE_PREFIX}${current.sensitivity}:${imageKey(page)}`);
+      for (const id of current.evidence.sourceIds) sourceIds.add("event:" + id);
+      if (summaries.length === 64) break;
+    }
+    return { summaries, sourceIds: [...sourceIds] };
+  }).deferred();
+}
+
+function imageAuthorizer(ctx: ServeContext) {
+  const { index, admit } = currentImages(ctx);
+  const byKey = new Map(index.pages.map(page => [imageKey(page), page]));
+  return (ref: string) => {
+    const parts = ref.slice(IMAGE_PREFIX.length).split(":");
+    const page = parts.length === 2 ? byKey.get(parts[1]!) : undefined;
+    return page !== undefined && admit(page)?.sensitivity === parts[0];
+  };
+}
 
 export interface EngramAuthCandidate {
   readonly citations: readonly string[];
@@ -78,6 +133,7 @@ export function createEngramEvidenceAuthorizer(
     }
   };
 
+  let imageAllowed: ReturnType<typeof imageAuthorizer> | undefined;
   const refCache = new Map<string, RefVerdict>();
   const classifyRef = (rawRef: string): RefVerdict => {
     const ref = rawRef.trim();
@@ -85,6 +141,12 @@ export function createEngramEvidenceAuthorizer(
     const cached = refCache.get(ref);
     if (cached !== undefined) return cached;
 
+    if (ref.startsWith(IMAGE_PREFIX)) {
+      try {
+        imageAllowed ??= imageAuthorizer(authCtx);
+        if (!imageAllowed(ref)) return "deny";
+      } catch { return "deny"; }
+    }
     const { bare: bareEventId, explicit: explicitEvent } = stripEventPrefix(ref);
     const explicitSource = ref.startsWith("source:");
     const bareSourceKey = explicitSource ? ref.slice("source:".length) : ref;

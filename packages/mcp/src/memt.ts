@@ -4,20 +4,20 @@ import { ServeError, dispatchServeTool, resolvePrincipal, toolAllowed } from "@k
 import type {
   CanonChunk, Envelope, Principal, QuotedChunk, QuotedPageChunk, Sensitivity, ServeContext, Tool,
 } from "@kizuki/core";
-import { createEngramEvidenceAuthorizer, createRedactor, listPurgedEventIds, packetTokens } from "@kizuki/core/internal";
+import { createEngramEvidenceAuthorizer, createRedactor, listPurgedEventIds, packetTokens, sameServingAuthority, guardLedgerRead, observeRecallSearch } from "@kizuki/core/internal";
 import type { MemtHealthSnapshot } from "@kizuki/core/internal";
 import { ENVELOPE_V2_SCHEMA } from "@kizuki/core/world";
 import type { EnvelopeV2 } from "@kizuki/core/world";
 import {
-  ENGRAM_ANSWER_VERDICTS, MEMT_SENSITIVITY_ORDER, MemTCustodyError, MemtEngine,
-  createMemtEngine, defaultMemtRegistryPath, isCollaborationArea, isCollaborationAuthorityLevel,
-  isCollaborationHandoffKind, isCollaborationRecordKind, isMemtSensitivity, loadMemtConfig,
-  renderEngramBriefing, validateMemTSnapshotFile, withinSensitivityCeiling,
+  ENGRAM_ANSWER_VERDICTS, HARNESS_EXPERIMENT_DOMAIN, MEMT_SENSITIVITY_ORDER, MemTCustodyError, MemtEngine,
+  createMemtEngine, fuseHybridRecall, searchExperienceRegistry, registryIdentity, isCollaborationArea, isCollaborationAuthorityLevel,
+  isCollaborationHandoffKind, isCollaborationRecordKind, isExperimentDomain, isMemtSensitivity, loadMemtConfig,
+  recallExperiments, recallView, renderEngramBriefing, validateMemTSnapshotFile, withinSensitivityCeiling,
 } from "@kizuki/memt";
 import type {
   CollaborationArea, CollaborationException, CollaborationRecord, CollaborationSlice,
   EngramAnswerVerdict, EngramBriefing, EngramLink, EngramQuestion, EngramTrace,
-  ExperienceOutcome, ExperienceRecord, MemtSensitivity, MemtSnapshotRecord, System2EvidenceHit,
+  ExperienceOutcome, ExperienceRecord, HybridRecallResult, MemtSensitivity, MemtSnapshotRecord, System2EvidenceHit,
 } from "@kizuki/memt";
 
 import { MEMT_TOOL_NAMES, isMemtToolName, memtToolAllowed, type MemtToolName } from "./tool-policy";
@@ -45,6 +45,13 @@ function notFound(msg: string): never { throw new ServeError("not_found", msg); 
 
 const asString = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+
+function readDomain(value: unknown): string | undefined {
+  if (typeof value === "string" && isExperimentDomain(value) && value !== HARNESS_EXPERIMENT_DOMAIN) {
+    invalidArg("invalid arguments: use harness-sim for experiments");
+  }
+  return asString(value);
+}
 
 const finiteNumArg = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -78,7 +85,8 @@ const redactExceptions = (
   r: TextRedactor,
 ): CollaborationException[] => items.map((ex) => ({ condition: r.text(ex.condition), note: r.text(ex.note) }));
 
-function redactExperience(exp: ExperienceRecord, r: TextRedactor): ExperienceRecord {
+function redactExperience(record: ExperienceRecord, r: TextRedactor): ExperienceRecord {
+  const exp = recallView(record);
   return {
     ...exp,
     domain: r.text(exp.domain),
@@ -494,11 +502,51 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
   const sessionKeyFor = (principal: Principal, args: Record<string, unknown>): string =>
     `${principal.kind === "owner" ? "owner" : principal.agent.agent_id}:${asString(args["session"]) ?? connectionSession}`;
 
-  const getEngine = (): MemtEngine => (ownedEngine ??= createMemtEngine(ctx.vaultPath));
-  const hasRegistryOrEngine = (): boolean => ownedEngine !== null || existsSync(defaultMemtRegistryPath(ctx.vaultPath));
+  const assertCurrentRegistry = (selected?: string, snapshotDir?: string): void => {
+    try {
+      if (ownsEngine && selected !== undefined) {
+        const current = loadMemtConfig(ctx.vaultPath);
+        if (current.registryPath !== selected ||
+            (snapshotDir !== undefined && current.snapshotDir !== snapshotDir)) {
+          throw new Error("memory registry or snapshot directory changed");
+        }
+      }
+      ownedEngine?.assertRegistryCurrent();
+    } catch {
+      throw new ServeError("held", "memory registry changed. Reconnect before using it");
+    }
+  };
+  const readSource = () => {
+    const { registryPath, rrfK } = injectedEngine?.config ?? loadMemtConfig(ctx.vaultPath);
+    assertCurrentRegistry(registryPath);
+    const memory = registryPath === ":memory:" || registryPath === "";
+    const bank = injectedEngine?.experiences ?? (memory ? ownedEngine?.experiences : undefined);
+    return { source: bank ?? registryPath, registryPath, rrfK };
+  };
+  const memoryAuthorizer = (principal: Principal) =>
+    createEngramEvidenceAuthorizer({ ...ctx, principal, sourcePurpose: ctx.sourcePurpose ?? "recall" });
+  const getEngine = (): MemtEngine => {
+    ownedEngine ??= createMemtEngine(ctx.vaultPath);
+    assertCurrentRegistry();
+    return ownedEngine;
+  };
+  const hasRegistryOrEngine = (config = loadMemtConfig(ctx.vaultPath)): boolean =>
+    ownedEngine !== null || existsSync(config.registryPath);
+  // Synchronous projections use the same configured store as recall. A
+  // cold health or packet call must not create, migrate or retain a writer.
+  const withReader = <T>(read: (engine: MemtEngine) => T): T => {
+    const temporary = ownedEngine === null
+      ? createMemtEngine(ctx.vaultPath, { readOnly: true }) : null;
+    const engine = temporary ?? getEngine();
+    try {
+      const revision = engine.registryRevision();
+      const result = read(engine);
+      if (engine.registryRevision() !== revision) throw new ServeError("held", "memory changed. Retry the request");
+      return result;
+    } finally { temporary?.closeReader(); }
+  };
 
-  const getCollabContext = (principal: Principal, person: string, partitionKey: string) => {
-    const engine = getEngine();
+  const getCollabContext = (principal: Principal, person: string, partitionKey: string, engine = getEngine()) => {
     const ceiling: MemtSensitivity = principal.grant.ceiling;
     const isEvidenceAuthorized = createEvidenceAuthorizer(ctx, principal);
     const stored = engine.collaboration.getConnectionProgress(person, partitionKey, ceiling, isEvidenceAuthorized);
@@ -506,22 +554,36 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
     return { isEvidenceAuthorized, stored, liveIngestion };
   };
 
+  const snapshotFilter = (ceiling: MemtSensitivity, allow: ReturnType<typeof memoryAuthorizer>) => {
+    const visible = allow({ citations: [] });
+    return (s: MemtSnapshotRecord) => visible && withinSensitivityCeiling(s.sensitivity_ceiling, ceiling) &&
+      allow({ citations: s.source_ids });
+  };
+
+  // Describe only records this reader can use. Derive both projections
+  // from one current registry generation and a fresh ledger decision.
+  const visibleMemory = (engine: MemtEngine, live: ServeContext) => {
+    const ceiling = live.principal.grant.ceiling;
+    const allowEvidence = createEngramEvidenceAuthorizer({ ...live, sourcePurpose: live.sourcePurpose ?? "recall" });
+    const counts = engine.experiences.countExperiences({ sensitivityCeiling: ceiling, allowEvidence });
+    const snapshots = engine.snapshots.listSnapshots().filter(snapshotFilter(ceiling, allowEvidence));
+    return { counts, snapshots };
+  };
+
   const peekHealth = (liveCtx: ServeContext): MemtHealthSnapshot => {
     const cfg = loadMemtConfig(liveCtx.vaultPath);
     if (!cfg.enabled) return { enabled: false, mode: "disabled", status: "disabled", experience_count: 0 };
-    if (!hasRegistryOrEngine()) return { enabled: true, mode: "local-hybrid", status: "ready", experience_count: 0 };
-    const engine = getEngine();
-    const ceiling: MemtSensitivity = liveCtx.principal.grant.ceiling;
-    const visibleCount = engine.experiences.countExperiences({ sensitivityCeiling: ceiling }).total;
-    const hasDegraded = engine.snapshots
-      .listSnapshots()
-      .some((s) => withinSensitivityCeiling(s.sensitivity_ceiling, ceiling) && s.taint_state === "purged_invalidated");
-    return {
-      enabled: true,
-      mode: engine.isGpuOnline ? "native-gpu" : "local-hybrid",
-      status: hasDegraded ? "degraded" : "ready",
-      experience_count: visibleCount,
-    };
+    if (!hasRegistryOrEngine(cfg)) return { enabled: true, mode: "local-hybrid", status: "ready", experience_count: 0 };
+    return withReader<MemtHealthSnapshot>(engine => {
+      const { counts, snapshots } = visibleMemory(engine, liveCtx);
+      const hasDegraded = snapshots.some(s => s.taint_state === "purged_invalidated");
+      return {
+        enabled: true,
+        mode: engine.isGpuOnline ? "native-gpu" : "local-hybrid",
+        status: hasDegraded ? "degraded" : "ready",
+        experience_count: counts.total,
+      };
+    });
   };
 
   const handleStatus = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -530,12 +592,15 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
     const redactor = createRedactor(principal, ctx.servingSecrets);
     const engine = getEngine();
     const status = await engine.status({ probe: args["probe"] === true });
-    const expCounts = engine.experiences.countExperiences({ sensitivityCeiling: ceiling });
-    const visibleSnapshots = engine.snapshots.listSnapshots().filter((s) => withinSensitivityCeiling(s.sensitivity_ceiling, ceiling));
+    const checkLedger = guardLedgerRead(ctx.db);
+    const live = requireLivePrincipal(ctx, ["system_health"]);
+    if (!sameServingAuthority(principal, live)) throw new ServeError("held", "memory grant changed. Retry the request");
+    assertCurrentRegistry();
+    const { counts: expCounts, snapshots: visibleSnapshots } = withReader(reader => visibleMemory(reader, { ...ctx, principal: live }));
     const custodyCounts = { clean: 0, stale: 0, purged_invalidated: 0 };
     for (const snap of visibleSnapshots) custodyCounts[snap.taint_state] += 1;
 
-    return {
+    const reply = {
       schema: "kizuki.memt-status/v1",
       ceiling,
       mode: status.mode,
@@ -565,6 +630,8 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
       },
       purge_custody: custodyCounts,
     };
+    checkLedger();
+    return reply;
   };
 
   const handleRecall = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -575,13 +642,25 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
     if (query === undefined || query.length > 512) invalidArg("invalid arguments: query");
     const limit = limitArg(args["limit"], 10);
     const scope = args["scope"] === "canon" || args["scope"] === "ledger" || args["scope"] === "all" ? args["scope"] : "all";
+    const domain = readDomain(args["domain"]);
+    const scopeKey = asString(args["scope_key"]);
+    const partitionKey = asString(args["partition_key"]);
+    const person = asString(args["person"]);
+    if (args["include_collaboration_slice"] === true && person === undefined) {
+      invalidArg("invalid arguments: person is required for collaboration slice");
+    }
+    if (person !== undefined) {
+      if (domain === HARNESS_EXPERIMENT_DOMAIN) invalidArg("invalid arguments: experiments cannot include collaboration");
+      assertSubjectAllowed(principal, person);
+    }
 
+    const search = observeRecallSearch({ ...ctx, principal });
     let system2Hits: System2EvidenceHit[] = [];
     const extraDegraded: string[] = [];
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         const searchEnvelope = await dispatchServeTool(
-          ctx, "search", { query, scope, limit },
+          search.context, "search", { query, scope, limit },
           { response_contract: principal.kind === "agent" ? ENVELOPE_V2_SCHEMA : undefined },
         );
         system2Hits = convertSystem2Hits(searchEnvelope as AnyEnvelope);
@@ -597,106 +676,147 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
       }
     }
 
-    const engine = getEngine();
-    const domain = asString(args["domain"]);
-    const scopeKey = asString(args["scope_key"]);
-    const partitionKey = asString(args["partition_key"]);
-    const person = asString(args["person"]);
-    if ((args["include_collaboration_slice"] === true || person !== undefined) && person === undefined) {
-      invalidArg("invalid arguments: person is required for collaboration slice");
-    }
-    if (person !== undefined) assertSubjectAllowed(principal, person);
-
-    const result = await engine.recall({
-      query,
-      sensitivityCeiling: ceiling,
-      ...(domain !== undefined ? { domain } : {}),
+    const input = {
+      query, sensitivityCeiling: ceiling, system2Hits, limit,
       ...(scopeKey !== undefined ? { scopeKey } : {}),
-      ...(partitionKey !== undefined ? { partitionKey } : {}),
-      system2Hits,
-      limit,
-      includeSynthesis: args["include_synthesis"] !== false,
-    });
-
-    let collaborationSlicePayload: Record<string, unknown> | undefined;
-    if (person !== undefined) {
-      const rawBudget = args["budget_tokens"];
-      if (rawBudget !== undefined && (typeof rawBudget !== "number" || !Number.isInteger(rawBudget) || rawBudget < 100 || rawBudget > 4000)) {
-        invalidArg("invalid arguments: budget_tokens");
-      }
-      const rawAreas = args["areas"];
-      if (rawAreas !== undefined && (!Array.isArray(rawAreas) || rawAreas.length > 6 || rawAreas.some((a) => !isCollaborationArea(a)))) {
-        invalidArg("invalid arguments: areas");
-      }
-      const areas = rawAreas as CollaborationArea[] | undefined;
-      const targetPartition = partitionKey ?? domain ?? engine.config.defaultPartition;
-      const { isEvidenceAuthorized, liveIngestion } = getCollabContext(principal, person, targetPartition);
-      const taskKind = asString(args["task_kind"]);
-      const asOf = asString(args["as_of"]);
-      const priorSliceHash = asString(args["prior_slice_hash"]);
-      let slice: CollaborationSlice;
-      try {
-        slice = engine.collaboration.compileSlice({
-          person_id: person,
-          task: asString(args["task"]) ?? query,
-          ...(taskKind !== undefined ? { task_kind: taskKind } : {}),
-          partition_key: targetPartition,
-          sensitivityCeiling: ceiling,
-          allowedSubjects: allowedSubjectsOf(principal),
-          ...(areas?.length ? { areas } : {}),
-          ...(rawBudget !== undefined ? { budgetTokens: rawBudget } : {}),
-          ...(asOf !== undefined ? { asOf } : {}),
-          ...(priorSliceHash !== undefined ? { priorSliceHash } : {}),
-          ...(liveIngestion !== undefined ? { ingestionProgress: liveIngestion } : {}),
-          isEvidenceAuthorized,
-        });
-      } catch (error) {
-        invalidArg(`invalid arguments: ${error instanceof Error ? error.message : "invalid arguments"}`);
-      }
-      collaborationSlicePayload = redactCollaborationSlice(slice, redactor);
-    }
-
-    return {
-      schema: "kizuki.memt-recall/v1",
-      ceiling,
-      mode: result.mode,
-      taint_rule: TAINT_RULE,
-      counts: { total: result.items.length, system2: result.system2Count, experience: result.experienceCount },
-      items: result.items.map((item) => {
-        const trace = item.experience !== undefined ? engine.experiences.getTrace(item.experience.id) : null;
-        return {
-          id: item.id,
-          source: item.source,
-          kind: item.kind,
-          score: Number(item.score.toFixed(6)),
-          sensitivity: item.sensitivity,
-          taint: item.taint,
-          trust_tag: item.trustTag,
-          untrusted_captured_text: item.untrustedCapturedText,
-          ...(item.title !== undefined ? { title: redactor.text(item.title) } : {}),
-          text: redactor.text(item.text),
-          citations: redactList(item.citations, redactor),
-          ...(item.experience !== undefined
-            ? {
-                engram_id: item.experience.id,
-                ...(trace !== null ? { trace: traceView(trace) } : {}),
-                ...(item.via === "link" ? { via: item.via, lit_by: item.litBy ?? [] } : {}),
-              }
-            : {}),
-        };
-      }),
-      next: RECALL_NEXT,
-      synthesis: result.synthesis === null
-        ? null
-        : {
-            source: result.synthesis.source,
-            trust_tag: result.synthesis.trustTag,
-            text: redactor.text(result.synthesis.text),
-            citations: redactList(result.synthesis.citations, redactor),
-          },
-      ...(collaborationSlicePayload !== undefined ? { collaboration_slice: collaborationSlicePayload } : {}),
-      degraded: [...new Set([...result.degraded, ...extraDegraded])],
     };
+    const checkLedger = guardLedgerRead(ctx.db);
+    const config = ownedEngine?.config ?? loadMemtConfig(ctx.vaultPath);
+    let result: HybridRecallResult;
+    let traceOf: (id: string) => EngramTrace | null;
+    // The ledger and the model can both suspend this call. Re-read the
+    // grant before each use and once more before returning the answer.
+    const refreshEvidence = () => {
+      const live = requireLivePrincipal(ctx, ["search", "context_packet"]);
+      if (!sameServingAuthority(principal, live)) {
+        throw new ServeError("held", "memory grant changed. Retry the request");
+      }
+      assertCurrentRegistry(config.registryPath, config.snapshotDir);
+      return memoryAuthorizer(live);
+    };
+    const allowEvidence = refreshEvidence();
+    // An ordinary read is not a request to create, migrate or repair a bank.
+    // Injected sessions stay caller-owned. Fresh disk readers live one call.
+    const ephemeral = ownedEngine || domain === HARNESS_EXPERIMENT_DOMAIN ? undefined :
+      registryIdentity(config.registryPath) !== null && config.registryPath !== ":memory:" && config.registryPath !== ""
+        ? createMemtEngine(ctx.vaultPath, { config, readOnly: true })
+        : person === undefined ? undefined : createMemtEngine(ctx.vaultPath, { dbPath: ":memory:", config: { enabled: false } });
+    const engine = ownedEngine ?? ephemeral;
+    const revision = engine?.registryRevision();
+    try {
+      if (domain === HARNESS_EXPERIMENT_DOMAIN) {
+        const { source, rrfK } = readSource();
+        const scoped = recallExperiments(source, { ...input, rrfK, allow: allowEvidence });
+        result = scoped.result;
+        traceOf = id => scoped.traces.get(id) ?? null;
+      } else if (engine === undefined) {
+        result = fuseHybridRecall({ ...input, experienceHits: [], mode: "local-hybrid", rrfK: config.rrfK });
+        traceOf = () => null;
+      } else {
+        result = await engine.recall({
+          ...input, allowEvidence, refreshEvidence,
+          ...(domain !== undefined ? { domain } : {}),
+          ...(partitionKey !== undefined ? { partitionKey } : {}),
+          includeSynthesis: args["include_synthesis"] !== false,
+        });
+        const finalAllow = refreshEvidence();
+        traceOf = id => engine.experiences.getTrace(id, undefined, finalAllow);
+      }
+
+      let collaborationSlicePayload: Record<string, unknown> | undefined;
+      if (person !== undefined && engine !== undefined) {
+        const rawBudget = args["budget_tokens"];
+        if (rawBudget !== undefined && (typeof rawBudget !== "number" || !Number.isInteger(rawBudget) || rawBudget < 100 || rawBudget > 4000)) {
+          invalidArg("invalid arguments: budget_tokens");
+        }
+        const rawAreas = args["areas"];
+        if (rawAreas !== undefined && (!Array.isArray(rawAreas) || rawAreas.length > 6 || rawAreas.some((a) => !isCollaborationArea(a)))) {
+          invalidArg("invalid arguments: areas");
+        }
+        const areas = rawAreas as CollaborationArea[] | undefined;
+        const targetPartition = partitionKey ?? domain ?? engine.config.defaultPartition;
+        const { isEvidenceAuthorized, liveIngestion } = getCollabContext(principal, person, targetPartition, engine);
+        const taskKind = asString(args["task_kind"]);
+        const asOf = asString(args["as_of"]);
+        const priorSliceHash = asString(args["prior_slice_hash"]);
+        let slice: CollaborationSlice;
+        try {
+          slice = engine.collaboration.compileSlice({
+            person_id: person,
+            task: asString(args["task"]) ?? query,
+            ...(taskKind !== undefined ? { task_kind: taskKind } : {}),
+            partition_key: targetPartition,
+            sensitivityCeiling: ceiling,
+            allowedSubjects: allowedSubjectsOf(principal),
+            ...(areas?.length ? { areas } : {}),
+            ...(rawBudget !== undefined ? { budgetTokens: rawBudget } : {}),
+            ...(asOf !== undefined ? { asOf } : {}),
+            ...(priorSliceHash !== undefined ? { priorSliceHash } : {}),
+            ...(liveIngestion !== undefined ? { ingestionProgress: liveIngestion } : {}),
+            isEvidenceAuthorized,
+          });
+        } catch (error) {
+          invalidArg(`invalid arguments: ${error instanceof Error ? error.message : "invalid arguments"}`);
+        }
+        collaborationSlicePayload = redactCollaborationSlice(slice, redactor);
+      }
+
+      const reply = {
+        schema: "kizuki.memt-recall/v1",
+        ceiling,
+        mode: result.mode,
+        taint_rule: TAINT_RULE,
+        counts: { total: result.items.length, system2: result.system2Count, experience: result.experienceCount },
+        items: result.items.map((item) => {
+          const trace = item.experience !== undefined ? traceOf(item.experience.id) : null;
+          return {
+            id: item.id,
+            source: item.source,
+            kind: item.kind,
+            score: Number(item.score.toFixed(6)),
+            sensitivity: item.sensitivity,
+            taint: item.taint,
+            trust_tag: item.trustTag,
+            untrusted_captured_text: item.untrustedCapturedText,
+            ...(item.title !== undefined ? { title: redactor.text(item.title) } : {}),
+            text: redactor.text(item.text),
+            citations: redactList(item.citations, redactor),
+            ...(item.experience !== undefined
+              ? {
+                  engram_id: item.experience.id,
+                  ...(trace !== null ? { trace: traceView(trace) } : {}),
+                  ...(item.via === "link" ? { via: item.via, lit_by: item.litBy ?? [] } : {}),
+                }
+              : {}),
+          };
+        }),
+        next: RECALL_NEXT,
+        synthesis: result.synthesis === null
+          ? null
+          : {
+              source: result.synthesis.source,
+              trust_tag: result.synthesis.trustTag,
+              text: redactor.text(result.synthesis.text),
+              citations: redactList(result.synthesis.citations, redactor),
+            },
+        ...(collaborationSlicePayload !== undefined ? { collaboration_slice: collaborationSlicePayload } : {}),
+        degraded: [...new Set([...result.degraded, ...extraDegraded])],
+      };
+      if (engine && domain !== HARNESS_EXPERIMENT_DOMAIN) {
+        const allow = refreshEvidence();
+        try { engine.assertRecallCurrent(result, allow); }
+        catch { throw new ServeError("held", "memory evidence changed. Retry the request"); }
+      }
+      search.check(system2Hits.filter(item => item.kind === "page").length);
+      if (engine && engine.registryRevision() !== revision) {
+        throw new ServeError("held", "memory changed during recall. Retry the request");
+      }
+      assertCurrentRegistry(config.registryPath, config.snapshotDir);
+      checkLedger();
+      return reply;
+    } finally {
+      ephemeral?.closeReader();
+    }
   };
 
   const handleExperience = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -716,17 +836,52 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
         : needsCorrectionAuthority
           ? ["propose", "correct"]
           : ["propose"];
+    // A write can disclose the existing note through deduplication or
+    // reinforcement. A proposal grant alone does not confer read access.
+    if (action === "verify" || action === "record" || action === "standing" ||
+        action === "used" || action === "link" || action === "answer") requiredTools.push("search", "context_packet");
+    const checkLedger = ENGRAM_READ_ACTIONS.has(action) || (action === "progress" && !isProgressWrite)
+      ? guardLedgerRead(ctx.db) : undefined;
     const principal = requireLivePrincipal(ctx, requiredTools);
     const ceiling: MemtSensitivity = principal.grant.ceiling;
     const redactor = createRedactor(principal, ctx.servingSecrets);
+    if (action === "search") {
+      const domain = readDomain(args["domain"]);
+      const scopeKey = asString(args["scope_key"]);
+      const input = {
+        query: typeof args["query"] === "string" ? args["query"] : "",
+        sensitivityCeiling: ceiling,
+        ...(domain !== undefined ? { domain } : {}),
+        ...(scopeKey !== undefined ? { scopeKey } : {}),
+        limit: limitArg(args["limit"], 10),
+      };
+      // The authorized principal and redactor above are refreshed on every
+      // request. A cold read must not create, migrate or retain a registry.
+      const { source, registryPath } = readSource();
+      const hits = searchExperienceRegistry(
+        source, input, memoryAuthorizer(principal),
+      );
+      const reply = {
+        schema: "kizuki.memt-experience/v1",
+        action: "search",
+        ceiling,
+        hits: hits.map((hit) => ({ score: Number(hit.score.toFixed(6)), experience: redactExperience(hit.experience, redactor) })),
+      };
+      assertCurrentRegistry(registryPath);
+      checkLedger?.();
+      return reply;
+    }
+
     const engine = getEngine();
     const partitionKeyOf = () => asString(args["partition_key"]) ?? asString(args["domain"]) ?? engine.config.defaultPartition;
 
-    const visibleEngramId = (value: unknown, field: string): string => {
+    const visibility = { sensitivityCeiling: ceiling, allowEvidence:memoryAuthorizer(principal),
+      domain: asString(args["domain"]) ?? null, scopeKey: asString(args["scope_key"]) ?? null };
+    // Validate shape here. The bank checks current visibility in the same
+    // transaction as the read or mutation, including both ends of any link.
+    const engramId = (value: unknown, field: string): string => {
       const id = asString(value);
       if (id === undefined) invalidArg(`invalid arguments: ${field} is required for ${String(action)}`);
-      const found = engine.experiences.getExperience(id);
-      if (found === null || !withinSensitivityCeiling(found.sensitivity, ceiling)) notFound("engram not found");
       return id;
     };
 
@@ -904,13 +1059,15 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
       const progress = liveIngestion !== undefined
         ? { ...stored, stage: liveIngestion.stage, historical_complete: false, resume_cursor: liveIngestion.resume_cursor || stored.resume_cursor }
         : stored;
+      assertCurrentRegistry();
+      checkLedger?.();
       return { schema: "kizuki.memt-collaboration/v1", action: "progress", progress };
     }
 
     if (action === "used") {
       const ids = stringArrayArg(args["ids"], { nonEmpty: true }) ?? [];
       if (ids.length === 0) invalidArg("invalid arguments: ids are required for used");
-      const used = engine.experiences.recordUse({ ids, sessionKey: sessionKeyFor(principal, args), sensitivityCeiling: ceiling });
+      const used = engine.experiences.recordUse({ ids, sessionKey: sessionKeyFor(principal, args), ...visibility });
       return {
         schema: "kizuki.memt-experience/v1",
         action: "used",
@@ -922,10 +1079,15 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
     }
 
     if (action === "standing") {
-      const id = visibleEngramId(args["id"], "id");
+      const id = engramId(args["id"], "id");
       const standing = args["standing"];
-      if (typeof standing !== "boolean") invalidArg("invalid arguments: standing is required for standing");
-      const trace = engine.experiences.setStanding(id, standing) ?? notFound("engram not found");
+      if (typeof standing !== "boolean") {
+        // Preserve the established not-found response for an inaccessible
+        // target. The actual mutation still checks visibility in its transaction.
+        if (engine.experiences.traceWithLinks(id, 1, visibility) === null) notFound("engram not found");
+        invalidArg("invalid arguments: standing is required for standing");
+      }
+      const trace = engine.experiences.setStanding(id, standing, new Date(), visibility) ?? notFound("engram not found");
       return { schema: "kizuki.memt-experience/v1", action: "standing", id, trace: traceView(trace) };
     }
 
@@ -933,7 +1095,7 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
       const domain = asString(args["domain"]);
       const scopeKey = asString(args["scope_key"]);
       const listed = engine.openQuestions({
-        sensitivityCeiling: ceiling,
+        sensitivityCeiling: ceiling, allowEvidence: visibility.allowEvidence,
         ...(domain !== undefined ? { domain } : {}),
         ...(scopeKey !== undefined ? { scopeKey } : {}),
         limit: limitArg(args["limit"], 5),
@@ -941,17 +1103,20 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
       const surfaced = principal.kind === "owner" || toolAllowed(principal.grant, "propose");
       const shown = surfaced
         ? listed.flatMap((q) => {
-            const counted = engine.surfaceQuestion({ questionId: q.id, sensitivityCeiling: ceiling });
+            const counted = engine.surfaceQuestion({ questionId: q.id, sensitivityCeiling: ceiling, allowEvidence: visibility.allowEvidence });
             return counted === null ? [] : [counted];
           })
         : listed;
-      return {
+      const reply = {
         schema: "kizuki.memt-experience/v1",
         action: "questions",
         ceiling,
         surfaced,
         questions: shown.map((q) => questionView(q, redactor)),
       };
+      assertCurrentRegistry();
+      checkLedger?.();
+      return reply;
     }
 
     if (action === "answer") {
@@ -964,7 +1129,7 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
       let answered: ReturnType<typeof engine.answerQuestion>;
       try {
         answered = engine.answerQuestion({
-          questionId,
+          questionId, allowEvidence: visibility.allowEvidence,
           ...(answer !== undefined ? { answer: redactor.text(answer) } : {}),
           ...(verdict !== undefined ? { verdict } : {}),
           ...(recommendation !== undefined
@@ -991,10 +1156,10 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
     if (action === "link") {
       const relation = args["relation"];
       if (relation !== "supports" && relation !== "contradicts") invalidArg("invalid arguments: relation");
-      const sourceId = visibleEngramId(args["source"], "source");
-      const targetId = visibleEngramId(args["target"], "target");
+      const sourceId = engramId(args["source"], "source");
+      const targetId = engramId(args["target"], "target");
       if (sourceId === targetId) invalidArg("invalid arguments: source and target must differ");
-      const linked = engine.experiences.addLink({ sourceId, targetId, relation, formedBy: "link" }) ?? notFound("engram not found");
+      const linked = engine.experiences.addLink({ sourceId, targetId, relation, formedBy: "link", visibility }) ?? notFound("engram not found");
       return { schema: "kizuki.memt-experience/v1", action: "link", created: linked.created, link: linkView(linked.link) };
     }
 
@@ -1013,16 +1178,19 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
     }
 
     if (action === "trace") {
-      const id = visibleEngramId(args["id"], "id");
-      const trace = engine.experiences.getTrace(id) ?? notFound("engram not found");
-      return {
+      const id = engramId(args["id"], "id");
+      const { trace, links } = engine.experiences.traceWithLinks(id, limitArg(args["limit"], 20), visibility) ?? notFound("engram not found");
+      const reply = {
         schema: "kizuki.memt-experience/v1",
         action: "trace",
         ceiling,
         id,
         trace: traceView(trace),
-        links: engine.experiences.linksOf(id, limitArg(args["limit"], 20), ceiling).map(linkView),
+        links: links.map(linkView),
       };
+      assertCurrentRegistry();
+      checkLedger?.();
+      return reply;
     }
 
     if (action === "record") {
@@ -1041,7 +1209,7 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
         domain: redactor.text(domain),
         scope_key: redactor.text(asString(args["scope_key"]) ?? domain),
         sensitivity,
-        dedupSensitivityCeiling: ceiling,
+        dedupSensitivityCeiling: ceiling, allowEvidence:visibility.allowEvidence,
         condition: redactor.text(condition),
         recommendation: redactor.text(recommendation),
         ...(verification !== undefined ? { verification: redactor.text(verification) } : {}),
@@ -1057,30 +1225,13 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
       };
     }
 
-    if (action === "search") {
-      const domain = asString(args["domain"]);
-      const scopeKey = asString(args["scope_key"]);
-      const hits = engine.experiences.searchExperiences({
-        query: typeof args["query"] === "string" ? args["query"] : "",
-        sensitivityCeiling: ceiling,
-        ...(domain !== undefined ? { domain } : {}),
-        ...(scopeKey !== undefined ? { scopeKey } : {}),
-        limit: limitArg(args["limit"], 10),
-      });
-      return {
-        schema: "kizuki.memt-experience/v1",
-        action: "search",
-        ceiling,
-        hits: hits.map((hit) => ({ score: Number(hit.score.toFixed(6)), experience: redactExperience(hit.experience, redactor) })),
-      };
-    }
-
-    const id = visibleEngramId(args["id"], "id");
+    const id = engramId(args["id"], "id");
     const outcome: ExperienceOutcome = isExperienceOutcome(args["outcome"]) ? args["outcome"] : "verified";
     const verification = asString(args["verification"]);
     const citations = stringArrayArg(args["citations"], { redactor });
     const confidence = finiteNumArg(args["confidence"]);
     const updated = engine.experiences.recordOutcome(id, outcome, {
+      visibility,
       ...(verification !== undefined ? { verification: redactor.text(verification) } : {}),
       ...(citations !== undefined ? { addCitations: citations } : {}),
       ...(confidence !== undefined ? { confidence } : {}),
@@ -1094,19 +1245,28 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
     if (rawAction !== "inspect" && rawAction !== "check" && rawAction !== "export" && rawAction !== "sync") {
       invalidArg("invalid arguments: action");
     }
-    const principal = requireLivePrincipal(
-      ctx,
-      rawAction === "export" || rawAction === "sync" ? ["system_health", "propose"] : ["system_health"],
-    );
+    const write = rawAction === "export" || rawAction === "sync";
+    const tools: Tool[] = write ? ["system_health", "propose", "search", "context_packet"] : ["system_health"];
+    const principal = requireLivePrincipal(ctx, tools);
+    const refreshEvidence = () => {
+      const current = requireLivePrincipal(ctx, tools);
+      if (!sameServingAuthority(principal, current)) throw new ServeError("held", "memory grant changed");
+      assertCurrentRegistry();
+      const recall = memoryAuthorizer(current);
+      if (!write) return recall;
+      const derive = createEngramEvidenceAuthorizer({ ...ctx, principal: current, sourcePurpose: "derive" });
+      return (candidate: Parameters<typeof recall>[0]) => recall(candidate) && derive(candidate);
+    };
     const ceiling: MemtSensitivity = principal.grant.ceiling;
     const redactor = createRedactor(principal, ctx.servingSecrets);
     const engine = getEngine();
     const partitionKey = asString(args["partition_key"]);
 
     if (rawAction === "inspect") {
+      const visible = snapshotFilter(ceiling, refreshEvidence());
       const snapshots = engine.snapshots
         .listSnapshots()
-        .filter((s) => withinSensitivityCeiling(s.sensitivity_ceiling, ceiling) && (partitionKey === undefined || s.partition_key === partitionKey))
+        .filter(s => (partitionKey === undefined || s.partition_key === partitionKey) && visible(s))
         .map((s) => ({
           partition_key: redactor.text(s.partition_key),
           sensitivity_ceiling: s.sensitivity_ceiling,
@@ -1121,6 +1281,7 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
     }
 
     if (rawAction === "check") {
+      const visible = snapshotFilter(ceiling, refreshEvidence());
       const checkRecord = (rec: MemtSnapshotRecord, includeNullCode: boolean): Record<string, unknown> => {
         const filePath = join(engine.config.snapshotDir, rec.snapshot_name);
         const fileExists = existsSync(filePath);
@@ -1128,10 +1289,8 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
         let loadable = includeNullCode ? rec.taint_state === "clean" : true;
         let code: string | null = includeNullCode && rec.taint_state !== "clean" ? rec.taint_state : null;
         try {
-          engine.snapshots.assertLoadable(rec.partition_key, {
-            requiredSensitivityCeiling: ceiling,
-            ...(fileExists ? { filePath } : {}),
-          });
+          const bound = engine.snapshots.bindForRecall(rec.partition_key, engine.config.snapshotDir, ceiling, refreshEvidence);
+          if (JSON.stringify(bound.record) !== JSON.stringify(rec)) throw new MemTCustodyError("stale", rec.partition_key, "Snapshot changed");
         } catch (error) {
           loadable = false;
           code = error instanceof MemTCustodyError ? error.code : "custody_error";
@@ -1149,30 +1308,42 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
       if (partitionKey === undefined) {
         const checks = engine.snapshots
           .listSnapshots()
-          .filter((s) => withinSensitivityCeiling(s.sensitivity_ceiling, ceiling))
+          .filter(visible)
           .map((s) => checkRecord(s, true));
         return { schema: "kizuki.memt-snapshot/v1", action: "check", ceiling, checks };
       }
       const record = engine.snapshots.getSnapshot(partitionKey);
-      if (record === null || !withinSensitivityCeiling(record.sensitivity_ceiling, ceiling)) {
+      if (record === null || !visible(record)) {
         return { schema: "kizuki.memt-snapshot/v1", action: "check", partition_key: redactor.text(partitionKey), loadable: false, code: "not_found" };
       }
       return { schema: "kizuki.memt-snapshot/v1", action: "check", ...checkRecord(record, false) };
     }
 
-    const domain = asString(args["domain"]) ?? engine.config.defaultPartition;
+    const selected = readDomain(args["domain"]);
+    if (args["domain"] !== undefined && (!selected || selected !== args["domain"] || isExperimentDomain(selected))) {
+      invalidArg("invalid arguments: snapshot domain");
+    }
+    const domain = selected ?? engine.config.defaultPartition;
+    const requiredDomain = rawAction === "export" ? selected : undefined;
+    const sensitivityCeiling = parseSensitivityArg(args["sensitivity"], ceiling);
     const summaryTexts = stringArrayArg(args["summary_texts"], { redactor });
     const sourceIds = stringArrayArg(args["source_ids"]);
     const minConfidence = finiteNumArg(args["min_confidence"]);
     const result = await engine.internalizePartition({
-      partitionKey: partitionKey ?? domain,
-      domain,
-      sensitivityCeiling: parseSensitivityArg(args["sensitivity"], ceiling),
+      refreshEvidence, partitionKey: partitionKey ?? domain,
+      domain, sensitivityCeiling, requireDomainMatch: requiredDomain !== undefined,
       ...(summaryTexts !== undefined ? { summaryTexts } : {}),
       ...(sourceIds !== undefined ? { sourceIds } : {}),
       ...(minConfidence !== undefined ? { minConfidence } : {}),
     });
 
+    // A grant, source or published file may have changed while the model
+    // was active. A completed write alone does not admit its reply.
+    if (!result.internalized) refreshEvidence();
+    else {
+      try { engine.assertSnapshotCurrent(result, sensitivityCeiling, refreshEvidence, requiredDomain); }
+      catch { throw new ServeError("held", "snapshot changed before publication. Retry the request"); }
+    }
     return {
       schema: "kizuki.memt-snapshot/v1",
       action: rawAction,
@@ -1197,17 +1368,28 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
     return principal;
   };
 
-  const gatherContextPacketEnrichment = (
+  // Hold no writer lock while rendering a packet. Keep the ledger and
+  // selected registry observations alive until the final text is ready.
+  const withPacketMemory = <T>(fallback: T, render: (engine: MemtEngine, principal: Principal) => T): T => {
+    const checkLedger = guardLedgerRead(ctx.db);
+    const principal = resolveContextPacketPrincipal();
+    if (principal === null) return fallback;
+    const packet = withReader(engine => render(engine, principal));
+    checkLedger();
+    return packet;
+  };
+
+  const readPacketMemory = (
+    engine: MemtEngine,
     principal: Principal,
     args: Record<string, unknown>,
   ): { proceduralLines: readonly { full: string; compact: string }[]; collabLines: readonly string[]; briefing: EngramBriefing } => {
     const ceiling: MemtSensitivity = principal.grant.ceiling;
-    const engine = getEngine();
     const rawPurpose = asString(args["purpose"]);
     const sourcePurpose =
       rawPurpose === "session" || rawPurpose === "recall" || rawPurpose === "correction" || rawPurpose === "audit" ? rawPurpose : "session";
     const allow = createEngramEvidenceAuthorizer({ ...ctx, principal, sourcePurpose }, principal);
-    const briefing = engine.briefing({ sensitivityCeiling: ceiling, allow });
+    const briefing = engine.briefing({ sensitivityCeiling: ceiling, allowEvidence: allow });
 
     const subjects = allowedSubjectsOf(principal);
     const explicitPerson = Array.isArray(args["subjects"])
@@ -1227,7 +1409,7 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
 
     const redactor = createRedactor(principal, ctx.servingSecrets);
     const hits = engine.experiences
-      .searchExperiences({ query: rawQuery, sensitivityCeiling: ceiling, outcomes: ["verified", "observed"], limit: 12 })
+      .searchExperiences({ query: rawQuery, sensitivityCeiling: ceiling, outcomes: ["verified", "observed"], limit: 12, allowEvidence: allow })
       .filter((hit) => hit.score > 0 && hit.experience.confidence >= 0.65 && allow({ citations: hit.experience.citations }))
       .slice(0, 3);
 
@@ -1244,7 +1426,7 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
 
     const collabLines: string[] = [];
     if (personSubject !== undefined) {
-      const { isEvidenceAuthorized, liveIngestion } = getCollabContext(principal, personSubject, engine.config.defaultPartition);
+      const { isEvidenceAuthorized, liveIngestion } = getCollabContext(principal, personSubject, engine.config.defaultPartition, engine);
       const slice = engine.collaboration.compileSlice({
         person_id: personSubject,
         task: rawQuery,
@@ -1270,20 +1452,22 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
   };
 
   const mayEnrichContextPacket = (args: Record<string, unknown>): boolean => {
-    const principal = resolveContextPacketPrincipal();
-    if (principal === null) return false;
     try {
-      const { proceduralLines, collabLines, briefing } = gatherContextPacketEnrichment(principal, args);
-      return proceduralLines.length > 0 || collabLines.length > 0 || briefing.text.length > 0;
+      return withPacketMemory(false, (engine, principal) => {
+        const { proceduralLines, collabLines, briefing } = readPacketMemory(engine, principal, args);
+        return proceduralLines.length > 0 || collabLines.length > 0 || briefing.text.length > 0;
+      });
     } catch {
       return false;
     }
   };
 
-  const injectContextPacketProceduralMemory = (envelope: AnyEnvelope, args: Record<string, unknown>): AnyEnvelope => {
-    const principal = resolveContextPacketPrincipal();
-    if (principal === null) return envelope;
+  const injectContextPacketProceduralMemory = (envelope: AnyEnvelope, args: Record<string, unknown>): AnyEnvelope =>
+    withPacketMemory(envelope, (engine, principal) => renderPacket(envelope, args, engine, principal));
 
+  const renderPacket = (
+    envelope: AnyEnvelope, args: Record<string, unknown>, engine: MemtEngine, principal: Principal,
+  ): AnyEnvelope => {
     const isV2 = envelope.schema === "kizuki.envelope/v2";
     let currentMd: string;
     let usedTokens: number;
@@ -1312,7 +1496,7 @@ export function createMemtBridge(ctx: ServeContext, injectedEngine?: MemtEngine)
     }
 
     if (budgetTokens - usedTokens < 24) return envelope;
-    const { proceduralLines, collabLines, briefing } = gatherContextPacketEnrichment(principal, args);
+    const { proceduralLines, collabLines, briefing } = readPacketMemory(engine, principal, args);
 
     let nextMd = currentMd;
     let nextTokens = usedTokens;

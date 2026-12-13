@@ -18,7 +18,9 @@ import { purgeEvents } from "../../src/ledger/purge";
 import { sha256Hex } from "../../src/util/hash";
 import { ulid } from "../../src/util/ulid";
 import {
+  AUTHORITY_TERMS,
   canonicalIdentityPair,
+  heldClaimSql,
   evaluateIdentityLinkPair,
   heldUntilCorroborated,
   permittedAndUnheldSql,
@@ -386,3 +388,41 @@ test("proposeCrossSourceIdentityLinks enforces sensitivity containment and share
     vault.dispose();
   }
 }, 120_000);
+
+test("each authority field is decoded once per row with the same matching and null semantics", () => {
+  const f = fixture("decision.result");
+  try {
+    const permitted = { sql: "s.source_key NOT LIKE ?", bindings: ["hidden%"] };
+    const exact = heldClaimSql("c", permitted);
+    const inverse = permittedAndUnheldSql("c", permitted);
+    f.support("hidden-shadow","policy");
+    f.support("visible");
+    const priorTerms = (field:string) => AUTHORITY_TERMS.map(term=>`lower(json_extract(${field})) LIKE '%${term}%'`).join(" OR ");
+    const oracle = f.db.query(`SELECT 1 FROM claim_v2_support s, claim_v2_semantics m
+      WHERE s.source_key='visible' AND ((${priorTerms("s.admission,'$.rendering.body'")}) OR
+      (${priorTerms("m.payload,'$.object.value'")}))`);
+    const check = (v:string|number|boolean|null, body:boolean) => {
+      f.db.query("UPDATE claim_v2_support SET admission=? WHERE source_key='visible'")
+        .run(JSON.stringify({rendering:{body:body?v:"neutral"}}));
+      f.db.query("UPDATE claim_v2_semantics SET payload=?")
+        .run(JSON.stringify({object:{value:body?"neutral":v}}));
+      const expected=oracle.get()!==null;
+      expect(f.held()).toBe(expected);
+      expect(f.db.query(`SELECT 1 FROM claims c WHERE ${inverse.sql}`).get(...inverse.bindings)!==null).toBe(!expected);
+    };
+    for(const mode of ["ON","OFF"]) {
+      f.db.exec(`PRAGMA case_sensitive_like=${mode}`);
+      for(const field of [true,false]) {
+        for(const v of [null,false,123,""," ","名","tree%_","orchard",...AUTHORITY_TERMS.flatMap(t=>[
+          "an "+t.toUpperCase()+" request", "prefix\u0000"+t,"é"+t+"名",
+        ])]) check(v,field);
+      }
+    }
+    for (const predicate of [exact,inverse]) {
+      const ops = f.db.query<{p4:string|null},string[]>(`EXPLAIN SELECT 1 FROM claims c WHERE ${predicate.sql}`)
+        .all(...permitted.bindings);
+      expect(ops.filter(op=>op.p4==="json_extract(-1)").length).toBeLessThanOrEqual(2);
+      expect(ops.filter(op=>op.p4==="lower(1)").length).toBe(2);
+    }
+  } finally {f.db.close();}
+});

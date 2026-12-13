@@ -124,7 +124,7 @@ class MockMemTServer {
     });
   }
 
-  private async handle(req: Request): Promise<Response> {
+  async handle(req: Request): Promise<Response> {
     if (this.requiredApiKey !== null) {
       const auth = req.headers.get("authorization");
       if (auth !== `Bearer ${this.requiredApiKey}`) {
@@ -1229,9 +1229,17 @@ describe("MemtEngine dual-system hybrid engine", () => {
         confidence: 0.9,
       });
 
+      const filtered = await engine.recall({
+        query: "slow health endpoint", domain: "ops", sensitivityCeiling: "public",
+      });
+      expect(filtered.synthesis?.source).toBe("local-experience-distill");
+      expect(filtered.degraded).toContain("memt-custody-not_found");
+      expect(fetchCalls).toBe(0);
+
+      // Only an unfiltered caller without a registered generation is
+      // eligible to ask this backend. Exercise the offline path twice.
       const r1 = await engine.recall({
         query: "slow health endpoint",
-        domain: "ops",
         sensitivityCeiling: "public",
         system2Hits: [
           {
@@ -1266,10 +1274,10 @@ describe("MemtEngine dual-system hybrid engine", () => {
       fakeNow += 5_000;
       const r2 = await engine.recall({
         query: "slow health endpoint",
-        domain: "ops",
         sensitivityCeiling: "public",
       });
       expect(r2.mode).toBe("local-hybrid");
+      expect(r2.degraded).toContain("memt-gpu-offline");
       expect(fetchCalls).toBe(1);
 
       const st = await engine.status();
@@ -1309,5 +1317,496 @@ describe("MemtEngine dual-system hybrid engine", () => {
     expect(res.items.length).toBe(2);
     expect(res.items[0]?.untrustedCapturedText).toBe(true);
     expect(res.items[1]?.untrustedCapturedText).toBe(false);
+  });
+});
+
+describe("live snapshot evidence", () => {
+  const part = { partitionKey: "restore", domain: "restore", sensitivityCeiling: "work" } as const;
+
+  async function fixture() {
+    const vault = mkdtempSync(join(tempRoot, "admit-"));
+    const steps: string[] = [];
+    let now = Date.now();
+    let onResponse = (_step: string) => {};
+    type Reply = Record<string, unknown>;
+    let change: {step: string; patch: Reply} | undefined;
+    const engine = createMemtEngine(vault, {
+      env: { KIZUKI_MEMT_URL: mockServer.baseUrl },
+      now: () => now,
+      fetch: (async (url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { action?: string; rid?: string };
+        const step = body.action ?? (body.rid ? parseMemTRid(body.rid)?.mode : undefined) ?? "probe";
+        steps.push(step);
+        const response = await mockServer.handle(new Request(url, init));
+        onResponse(step);
+        if (step === change?.step && response.ok) {
+          return Response.json({ ...await response.json() as Reply, ...change.patch });
+        }
+        return response;
+      }) as typeof fetch,
+    });
+    try {
+      const add = (word: string, citations: string[]) => engine.experiences.recordExperience({
+        domain: part.domain, scope_key: word, sensitivity: "work", condition: "needle " + word,
+        recommendation: word + " advice", citations, outcome: "verified",
+      }).experience;
+      const first = add("withdrawn", ["evt:first"]);
+      const saved = await engine.internalizePartition(part);
+      const local = add("current", ["event:second"]);
+      steps.length = 0;
+      const request = { ...part, query: "needle", allowEvidence: () => true };
+      return { engine, steps, request, first, local, saved, add,
+        amend: (step: string, patch: Reply) => { change = {step, patch}; },
+        expire: () => { now += engine.config.defaultLeaseTtlSeconds * 1000; },
+        on: (step: string, work: () => void) => { onResponse = value => { if (step === value) work(); }; },
+      };
+    } catch (error) {
+      await engine.close();
+      throw error;
+    }
+  }
+
+  for (const [step, patch] of [
+    ["import", {session: "other"}], ["import", {snapshot_name: "other"}],
+    ["import", {snapshot_path: "other"}], ["import", {path: "other"}],
+    ["import", {snapshot_path: 17}], ["import", {action: "export"}],
+    ["query", {rid: "memt|other|query|test"}], ["query", {rid: false}],
+  ] as const) {
+    test("recall rejects conflicting " + step + " reply " + JSON.stringify(patch), async () => {
+      const { engine, steps, request, amend } = await fixture();
+      try {
+        amend(step, patch);
+        const result = await engine.recall(request);
+        expect(result.synthesis?.source).toBe("local-experience-distill");
+        expect(steps.includes("query")).toBe(step === "query");
+        expect(steps).toContain("close");
+      } finally { await engine.close(); }
+    });
+  }
+
+  for (const [step, patch] of [
+    ["commit", {rid: "memt|other|commit:2|test"}],
+    ["publish", {transaction: "other"}], ["publish", {receipt: {transaction: "other", state: "published"}}],
+    ["publish", {receipt: {transaction: "other", state: "aborted"}}],
+    ["publish", {receipt: {state: "committed"}}], ["export", {session: "other"}],
+  ] as const) {
+    test("internalization rejects conflicting " + step + " reply " + JSON.stringify(patch), async () => {
+      const {engine, saved, steps, amend} = await fixture();
+      try {
+        amend(step, patch);
+        const result = await engine.internalizePartition(part).catch(() => undefined);
+        expect(result?.snapshotRecord).toBeUndefined();
+        expect(engine.snapshots.getSnapshot(part.partitionKey)).toEqual(saved.snapshotRecord!);
+        if (step !== "export") {
+          expect(steps).not.toContain("export");
+          expect(steps).not.toContain("abort");
+        }
+      } finally { await engine.close(); }
+    });
+  }
+
+  test("optional import and query reply names may be absent", async () => {
+    const {engine, request, amend} = await fixture();
+    try {
+      amend("import", {session: undefined, snapshot_name: undefined, snapshot_path: undefined});
+      expect((await engine.recall(request)).synthesis?.source).toBe("memt-native-gpu");
+      amend("query", {rid: undefined});
+      expect((await engine.recall(request)).synthesis?.source).toBe("memt-native-gpu");
+    } finally { await engine.close(); }
+  });
+
+  test("a previously loaded snapshot loses authority as soon as its backing citations do", async () => {
+    const { engine, steps, request, local } = await fixture();
+    try {
+      expect((await engine.recall(request)).synthesis?.source).toBe("memt-native-gpu");
+      steps.length = 0;
+      const result = await engine.recall({
+        ...request, allowEvidence: ({citations}) => !citations.includes("evt:first"),
+      });
+      expect(steps).toEqual([]);
+      expect(result.synthesis?.source).toBe("local-experience-distill");
+      expect(result.synthesis?.text).toContain(local.recommendation);
+      expect(JSON.stringify(result)).not.toContain("withdrawn");
+      expect(engine.snapshots.getSnapshot(part.partitionKey)?.taint_state).toBe("clean");
+      expect((await engine.recall(request)).synthesis?.source).toBe("memt-native-gpu");
+    } finally { await engine.close(); }
+  });
+
+  for (const change of ["missing", "stale", "file", "identity", "malformed", "scope", "restricted"] as const) {
+    test("guarded recall stays local without a usable snapshot: " + change, async () => {
+      const { engine, request, saved, steps, local } = await fixture();
+      try {
+        if (change === "missing") engine.snapshots.deleteSnapshot(part.partitionKey);
+        if (change === "stale") engine.snapshots.markStale(part.partitionKey);
+        if (change === "file") rmSync(saved.snapshotPath!);
+        if (change === "identity") writeFileSync(saved.snapshotPath!, buildMinimalSafetensorsBuffer({ identity: "b".repeat(64) }));
+        if (change === "malformed") {
+          const db = openMemtRegistryDb(engine.config.registryPath);
+          try { db.run("UPDATE memt_snapshots SET source_ids_json='[null]'"); } finally { db.close(); }
+        }
+        const result = await engine.recall({
+          ...request,
+          ...(change === "scope" ? { scopeKey: local.scope_key } : {}),
+          allowEvidence: ({citations}) => change !== "restricted" || citations.length > 0,
+        });
+        expect(steps).toEqual([]);
+        expect(result.synthesis?.source).toBe("local-experience-distill");
+      } finally { await engine.close(); }
+    });
+  }
+
+  for (const stage of ["create", "import", "query", "close"]) {
+    test("a live withdrawal at " + stage + " discards stale native and local results", async () => {
+      const { engine, steps, request, first, local, on } = await fixture();
+      try {
+        let revoked = false;
+        on(stage, () => { revoked = true; });
+        const input = {
+          ...request, refreshEvidence: () => {
+            const denied = revoked;
+            return ({citations}: {citations: readonly string[]}) => !denied || !citations.includes("evt:first");
+          },
+        };
+        const result = await engine.recall(input);
+        expect(revoked).toBeTrue();
+        if (stage === "create") expect(steps).not.toContain("import");
+        if (stage === "create" || stage === "import") expect(steps).not.toContain("query");
+        expect(result.synthesis?.source).toBe("local-experience-distill");
+        expect(result.items.map(item => item.experience?.id)).toEqual([local.id]);
+        expect(JSON.stringify(result)).not.toContain(first.recommendation);
+      } finally { await engine.close(); }
+    });
+  }
+
+  for (const change of ["registry", "lease", "erase"] as const) {
+    test("discard a native answer after a change to the " + change, async () => {
+      const { engine, request, on, expire, saved } = await fixture();
+      try {
+        on("query", () => {
+          if (change === "registry") engine.snapshots.registerSnapshot({ ...saved.snapshotRecord!, source_ids: ["other"] });
+          if (change === "lease") expire();
+          if (change === "erase") engine.purgeSources(["first"]);
+        });
+        const result = await engine.recall(request);
+        expect(result.synthesis?.source).toBe("local-experience-distill");
+        if (change === "erase") expect(JSON.stringify(result)).not.toContain("withdrawn");
+      } finally { await engine.close(); }
+    });
+  }
+
+  test("successive exports retain inherited citations and a purge breaks session lineage", async () => {
+    const { engine, request, steps, add } = await fixture();
+    try {
+      const second = await engine.internalizePartition(part);
+      expect(new Set(second.snapshotRecord?.source_ids)).toEqual(new Set(["evt:first", "event:second"]));
+      expect(engine.purgeSources(["first"]).snapshots.invalidatedPartitions).toEqual([part.partitionKey]);
+      add("rebuild", ["third"]);
+      const rebuilt = await engine.internalizePartition(part);
+      expect(rebuilt.snapshotRecord?.source_ids).toEqual(["third"]);
+      expect(mockServer.snapshots.get(rebuilt.snapshotRecord!.snapshot_name)!.join("")).not.toContain("withdrawn");
+      steps.length = 0;
+      expect((await engine.recall(request)).synthesis?.source).toBe("memt-native-gpu");
+    } finally { await engine.close(); }
+  });
+});
+
+describe("snapshot publication", () => {
+  const part = { partitionKey: "routine", domain: "routine", sensitivityCeiling: "work" } as const;
+
+  // Encode synthetic contents in the header to exercise actual file publication,
+  // rollback and reload without starting another server.
+  function contents(path: string) {
+    const result = validateMemTSnapshotFile(path);
+    if (!result.ok) throw new Error("Missing synthetic snapshot");
+    return result.metadata["text"]!;
+  }
+  function writer() {
+    const calls: string[] = [];
+    const staged = new Set<string>();
+    const trained: string[] = [];
+    const identity = { config_sha256: "a".repeat(64) };
+    const epoch = "synthetic";
+    let action = (_step: string, _path?: string) => {};
+    const step = (name: string, path?: string) => { calls.push(name); action(name, path); };
+    const client = {
+      async getCapabilities() { step("probe"); return { epoch }; },
+      async getIdentity() { return identity; },
+      async createSession() {
+        step("create");
+        let text = "";
+        return {
+          epoch, identity, capabilities: { epoch }, lease: "writer", isClosed: false,
+          async loadSnapshot({ path }: { path: string }) {
+            step("import"); text = contents(path);
+            return { epoch, snapshotPath: path };
+          },
+          async ingestDocument(doc: string) {
+            trained.push(doc); text += doc; step("ingest");
+            return { epoch, tokensCommitted: 10 };
+          },
+          async saveSnapshot({ path, name }: { path: string; name: string }) {
+            staged.add(path);
+            writeFileSync(path, buildMinimalSafetensorsBuffer({ identity: identity.config_sha256, extraMetadata: { text } }));
+            step("export", path);
+            return { epoch, snapshotPath: path, snapshotName: name };
+          },
+          async query() { return { text }; },
+          async close() { this.isClosed = true; step("close"); },
+        };
+      },
+    };
+    const engine = new MemtEngine({
+      vaultPath: mkdtempSync(join(tempRoot, "publish-")), env: {}, client: client as unknown as MemTClient,
+    });
+    const add = (word: string) => engine.experiences.recordExperience({
+      domain: part.domain, scope_key: word, sensitivity: "work", condition: word,
+      recommendation: word + " procedure", citations: ["event:" + word], outcome: "observed",
+    }).experience;
+    let denied = "";
+    const request = { ...part, refreshEvidence: () => {
+      const current = denied;
+      return ({ citations }: { citations: readonly string[] }) => !citations.includes(current);
+    }};
+    return { engine, calls, staged, trained, add, request,
+      deny: (id: string) => { denied = id; },
+      on: (stage: string, run: (path?: string) => void) => { action = (name, path) => { if (name === stage) run(path); }; },
+    };
+  }
+
+  for (const change of ["deleted", "superseded", "citation", "edited", "already saved", "denied", "short mark"]) {
+    test("snapshot publication rejects a pending row " + change + " during export", async () => {
+      const { engine, staged, add, request, on, deny } = writer();
+      const db = openMemtRegistryDb(engine.config.registryPath);
+      try {
+        const first = add("first"), last = add("last");
+        on("export", () => {
+          if (change === "deleted") engine.purgeSources(["last"]);
+          if (change === "superseded") engine.experiences.recordOutcome(last.id, "superseded");
+          if (change === "citation") engine.experiences.recordOutcome(last.id, "observed", { addCitations: ["event:new"] });
+          if (change === "edited") db.query("UPDATE experiences SET condition='revised' WHERE id=?").run(last.id);
+          if (change === "already saved") engine.experiences.markInternalized([last.id], "other");
+          if (change === "denied") deny("event:last");
+          if (change === "short mark") db.run(
+            "CREATE TRIGGER skip_last BEFORE UPDATE OF internalized_in_snapshot ON experiences " +
+            "WHEN OLD.scope_key='last' BEGIN SELECT RAISE(IGNORE); END",
+          );
+        });
+        const snapshotName = "rejected.safetensors";
+        expect((await engine.internalizePartition({ ...request, snapshotName })).internalized).toBeFalse();
+        expect(engine.snapshots.getSnapshot(part.partitionKey)).toBeNull();
+        expect(engine.experiences.getExperience(first.id)?.internalized_in_snapshot).toBeNull();
+        expect(existsSync(join(engine.config.snapshotDir, snapshotName))).toBeFalse();
+        expect(staged.size).toBe(1);
+        for (const path of staged) expect(existsSync(path)).toBeFalse();
+      } finally { db.close(); await engine.close(); }
+    });
+  }
+
+  test("snapshot publication filters denied rows before sending and rechecks summaries before ingest", async () => {
+    const { engine, add, calls, trained, deny, request, on } = writer();
+    try {
+      const denied = add("hidden");
+      deny("event:hidden");
+      expect((await engine.internalizePartition(request)).internalized).toBeFalse();
+      expect(calls).toEqual([]);
+      const visible = add("visible");
+      on("create", () => deny("event:summary"));
+      expect((await engine.internalizePartition({ ...request,
+        summaryTexts: ["unavailable summary"], sourceIds: ["event:summary"],
+      })).internalized).toBeFalse();
+      expect(trained).toHaveLength(0);
+      deny("event:hidden");
+      const saved = await engine.internalizePartition(request);
+      expect(saved.experienceIds).toEqual([visible.id]);
+      expect(trained.join("")).not.toContain("hidden");
+      expect(engine.experiences.getExperience(denied.id)?.internalized_in_snapshot).toBeNull();
+    } finally { await engine.close(); }
+  });
+
+  test("snapshot publication preserves the prior receipt and retries from authorized bytes only", async () => {
+    const { engine, calls, trained, add, request, on, deny } = writer();
+    try {
+      add("initial");
+      const original = await engine.internalizePartition({ ...request, snapshotName: "original.safetensors" });
+      const stat = statSync(original.snapshotPath!, { bigint: true });
+      const row = add("amended");
+      calls.length = 0;
+      expect((await engine.internalizePartition({ ...request, snapshotName: "original.safetensors" })).internalized).toBeFalse();
+      deny("event:initial");
+      expect((await engine.internalizePartition(request)).internalized).toBeFalse();
+      expect(calls).toEqual([]);
+      deny("");
+      on("export", () => { engine.experiences.recordOutcome(row.id, "observed", { addCitations: ["event:extra"] }); });
+      expect((await engine.internalizePartition(request)).internalized).toBeFalse();
+      expect(calls.at(-1)).toBe("close");
+      expect(engine.snapshots.getSnapshot(part.partitionKey)).toEqual(original.snapshotRecord!);
+      expect(statSync(original.snapshotPath!, { bigint: true }).ctimeNs).toBe(stat.ctimeNs);
+      const restored = await engine.recall({ ...request, query: "initial" });
+      expect(restored.synthesis?.text).toContain("initial procedure");
+      expect(restored.synthesis?.text).not.toContain("amended procedure");
+      on("import", () => { deny("event:initial"); });
+      expect((await engine.internalizePartition(request)).internalized).toBeFalse();
+      expect(trained).toHaveLength(2);
+      deny("");
+      on("never", () => {});
+      const retry = await engine.internalizePartition(request);
+      expect(retry.internalized).toBeTrue();
+      expect(new Set(retry.snapshotRecord!.source_ids)).toEqual(new Set(["event:initial", "event:amended", "event:extra"]));
+      const bytes = contents(retry.snapshotPath!);
+      expect(bytes.match(/amended procedure/g)).toHaveLength(1);
+      expect(bytes.match(/initial procedure/g)).toHaveLength(1);
+    } finally { await engine.close(); }
+  });
+
+  test("snapshot publication discards an uncertain export and checks the exported identity", async () => {
+    const { engine, add, request, on, staged } = writer();
+    try {
+      const row = add("retry");
+      const named = { ...request, snapshotName: "retry.safetensors" };
+      on("export", () => { throw new Error("lost receipt"); });
+      await expect(engine.internalizePartition(named)).rejects.toThrow("lost receipt");
+      for (const path of staged) expect(existsSync(path)).toBeFalse();
+      on("export", path => writeFileSync(path!, buildMinimalSafetensorsBuffer({ identity: "b".repeat(64) })));
+      await expect(engine.internalizePartition(named)).rejects.toThrow(MemTCustodyError);
+      expect(engine.experiences.getExperience(row.id)?.internalized_in_snapshot).toBeNull();
+      expect(engine.snapshots.getSnapshot(part.partitionKey)).toBeNull();
+      on("never", () => {});
+      const saved = await engine.internalizePartition(named);
+      expect(saved.internalized).toBeTrue();
+      expect(contents(saved.snapshotPath!).match(/retry procedure/g)).toHaveLength(1);
+    } finally { await engine.close(); }
+  });
+
+  for (const stage of ["ingest", "export", "close"]) {
+    test("snapshot publication rechecks summary and inherited evidence at " + stage, async () => {
+      const { engine, calls, add, request, on, deny } = writer();
+      try {
+        add("earlier");
+        const saved = await engine.internalizePartition(request);
+        calls.length = 0;
+        on(stage, () => { deny(stage === "export" ? "event:earlier" : "event:summary"); });
+        const result = await engine.internalizePartition({
+          ...request, summaryTexts: ["new summary"], sourceIds: ["event:summary"],
+        });
+        expect(result.internalized).toBeFalse();
+        expect(calls).toContain(stage);
+        if (stage === "ingest") expect(calls).not.toContain("export");
+        expect(engine.snapshots.getSnapshot(part.partitionKey)).toEqual(saved.snapshotRecord!);
+        expect(contents(saved.snapshotPath!)).not.toContain("new summary");
+      } finally { await engine.close(); }
+    });
+  }
+
+  test("snapshot publication never replaces a path claimed during export", async () => {
+    const { engine, add, request, on } = writer();
+    try {
+      const pending = add("waiting");
+      const snapshotName = "racing.safetensors";
+      const other = join(engine.config.snapshotDir, snapshotName);
+      on("export", () => writeFileSync(other, buildMinimalSafetensorsBuffer({
+        identity: "b".repeat(64), extraMetadata: { text: "earlier file" },
+      })));
+      expect((await engine.internalizePartition({ ...request, snapshotName })).internalized).toBeFalse();
+      expect(contents(other)).toBe("earlier file");
+      expect(engine.snapshots.getSnapshot(part.partitionKey)).toBeNull();
+      expect(engine.experiences.getExperience(pending.id)?.internalized_in_snapshot).toBeNull();
+    } finally { await engine.close(); }
+  });
+
+
+  for (const change of ["superseded", "edited", "removed", "file", "later-generation"] as const) {
+    test("a saved generation cannot revive an earlier procedure after " + change, async () => {
+      const { engine, add, request, calls } = writer();
+      try {
+        const first = add("initial");
+        let saved = await engine.internalizePartition(request);
+        expect(saved.internalized).toBeTrue();
+        if (change === "later-generation") {
+          add("second");
+          saved = await engine.internalizePartition(request);
+          expect(saved.internalized).toBeTrue();
+        }
+        expect((await engine.recall({ ...request, query: "initial" })).synthesis?.source).toBe("memt-native-gpu");
+        if (change === "file") {
+          // A different generation from the same model has the same header identity.
+          writeFileSync(saved.snapshotPath!, buildMinimalSafetensorsBuffer({
+            identity: "a".repeat(64), extraMetadata: { text: "different procedure" },
+          }));
+        } else if (change === "superseded" || change === "later-generation") {
+          engine.experiences.recordOutcome(first.id, "superseded");
+        } else {
+          const db = openMemtRegistryDb(engine.config.registryPath);
+          try {
+            if (change === "edited") db.query("UPDATE experiences SET verification='revised' WHERE id=?").run(first.id);
+            else db.query("DELETE FROM experiences WHERE id=?").run(first.id);
+          } finally { db.close(); }
+        }
+        calls.length = 0;
+        const recall = await engine.recall({ ...request, query: "initial" });
+        expect(recall.synthesis?.source).not.toBe("memt-native-gpu");
+        expect(calls).not.toContain("import");
+        add("pending");
+        const updated = await engine.internalizePartition(request);
+        expect(calls).not.toContain("import");
+        if (updated.internalized) expect(contents(updated.snapshotPath!)).not.toContain("initial procedure");
+        else expect(engine.snapshots.getSnapshot(part.partitionKey)).toEqual(saved.snapshotRecord!);
+      } finally { await engine.close(); }
+    });
+  }
+
+  for (const when of ["begin", "chunk", "publish"] as const) {
+    test("native publication rechecks sources after each awaited " + when, async () => {
+      const vault = mkdtempSync(join(tempRoot, "chunks-"));
+      const client = new MemTClient({ baseUrl: mockServer.baseUrl });
+      const engine = new MemtEngine({ vaultPath: vault, env: {}, client });
+      const control = client.control.bind(client);
+      const generate = client.generate.bind(client);
+      let withdrawn = false;
+      const after: string[] = [];
+      const record = (step: string) => {
+        if (withdrawn) after.push(step);
+        if (step === when) withdrawn = true;
+      };
+      client.control = async (...args) => {
+        const out = await control(...args);
+        record(args[0].action);
+        return out;
+      };
+      client.generate = async (...args) => {
+        const out = await generate(...args);
+        record("chunk");
+        return out;
+      };
+      try {
+        const result = await engine.internalizePartition({
+          ...part, summaryTexts: ["bounded evidence ".repeat(128)], sourceIds: ["event:chapter"],
+          refreshEvidence: () => ({citations}) => !withdrawn || !citations.includes("event:chapter"),
+        });
+        expect(withdrawn).toBeTrue();
+        expect(result.internalized).toBeFalse();
+        expect(after.filter(step => ["begin","publish","chunk","export"].includes(step))).toEqual([]);
+        expect(after.includes("abort")).toBe(when !== "publish");
+        expect(engine.snapshots.getSnapshot(part.partitionKey)).toBeNull();
+      } finally { await engine.close(); }
+    });
+  }
+
+  test("snapshot publication accepts legacy citation formatting and guards raw changes even without a callback", async () => {
+    const { engine, calls, add, on } = writer();
+    const db = openMemtRegistryDb(engine.config.registryPath);
+    try {
+      const row = add("legacy");
+      const update = db.query("UPDATE experiences SET citations_json=? WHERE id=?");
+      update.run('[ "event:legacy" ]', row.id);
+      on("export", () => { update.run('["event:legacy",null]', row.id); });
+      expect((await engine.internalizePartition(part)).internalized).toBeFalse();
+      expect(calls).toContain("export");
+      expect(engine.snapshots.getSnapshot(part.partitionKey)).toBeNull();
+      update.run('[ "event:legacy" ]', row.id);
+      on("never", () => {});
+      const saved = await engine.internalizePartition(part);
+      expect(saved.internalized).toBeTrue();
+      expect(saved.snapshotRecord?.source_ids).toEqual(["event:legacy"]);
+    } finally { db.close(); await engine.close(); }
   });
 });

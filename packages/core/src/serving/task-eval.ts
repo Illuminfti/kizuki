@@ -104,7 +104,13 @@ function forbidScore(value: object): void {
 export function fitPlainHistory(text: string, budgetTokens: number): string {
   const budget = assertBudget(budgetTokens);
   const body = textOf("history", text, false) ?? "";
-  return packetPrefix(body, budget);
+  // A token can end inside a UTF-8 scalar. A decoded replacement character
+  // can cost an extra token and is not part of the original history.
+  for (let take = budget; take > 0; take--) {
+    const prefix = packetPrefix(body, take);
+    if (body.startsWith(prefix) && packetTokens(prefix) <= budget) return prefix;
+  }
+  return "";
 }
 
 function reusesObsolete(served: string, superseded: string): boolean {

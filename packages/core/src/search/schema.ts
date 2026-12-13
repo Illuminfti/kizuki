@@ -43,6 +43,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_docs USING fts5(
 );
 `;
 
+// The bundled FTS5 schema stores doc_id first. Never assume that offset
+// for an external-content, contentless or reordered compatible table.
+const REGISTERED_FTS = SEARCH_FTS_SCHEMA.trim().replace(" IF NOT EXISTS", "").slice(0, -1);
+export function hasSearchDocumentIds(db: Database): boolean {
+  return db.query(`SELECT 1 FROM main.sqlite_schema
+    WHERE name='search_docs' AND type='table' AND sql=?
+      AND EXISTS(SELECT 1 FROM pragma_table_list('search_docs_content')
+        WHERE schema='main' AND type='shadow')`).get(REGISTERED_FTS) !== null;
+}
+
 const SEARCH_DOCUMENTS_INDEXES = `
 CREATE INDEX IF NOT EXISTS search_documents_scope_doc_idx
   ON search_documents(scope, doc_id);

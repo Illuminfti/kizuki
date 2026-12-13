@@ -38,7 +38,7 @@ export const MEMT_SCHEMA = {
     "--citation", "--taint", "--out", "--name", "--url", "--model", "--ids", "--session", "--id",
     "--from", "--to", "--relation", "--question", "--text", "--verdict", "--replacement-recommendation", "--max-chars",
   ],
-  flags: ["--json", "--dry-run", "--uninternalized", "--no-synthesis", "--include-canon-summaries", "--require-online", "--on", "--off"],
+  flags: ["--json", "--dry-run", "--with-shared", "--verification-stdin", "--uninternalized", "--no-synthesis", "--include-canon-summaries", "--require-online", "--on", "--off"],
   defaults: { "--ceiling": "private", "--sensitivity": "work", "--limit": "10", "--outcome": "observed", "--max-chars": "2000" },
   bounds: {
     "--ceiling": "public|work|personal|private", "--sensitivity": "public|work|personal|private",
@@ -52,7 +52,7 @@ export const MEMT_SCHEMA = {
 export const MEMT_SUBCOMMANDS = {
   status: { usage: "memt status [--json]", summary: "read-only MemT mode, engram counts by state, links, open questions and snapshot custody; never creates the registry" },
   recall: { usage: "memt recall <query> [--domain D] [--scope-key S] [--partition P] [--ceiling L] [--limit N] [--no-synthesis] [--json]", summary: "hybrid recall over canon, capture and engrams, with each engram's trace and the link that lit it" },
-  engram: { usage: "memt engram <add|list|search|verify|used|standing|trace|link> [options] [--json]", summary: "record, list, search and verify engrams, report their use in a session, mark them standing, read their trace and link them; `experience` is an alias" },
+  engram: { usage: "memt engram <add|list|search|history|verify|used|standing|trace|link> [options] [--json]", summary: "record, list, search, verify and link engrams. Use history with --domain harness-sim --scope-key sim-PROJECT for trials and --with-shared to add shared lessons. `experience` is an alias" },
   questions: { usage: "memt questions [--scope-key S] [--domain D] [--ceiling L] [--limit N] [--json]", summary: "list open questions about fading engrams and show the oldest one in full; showing it counts as one surfacing, and a question shown 3 times unanswered retires" },
   answer: { usage: "memt answer --question ID (--text T | --verdict still_true|changed|no_longer_true|unsure|skip) [--replacement-recommendation R] --session KEY [--ceiling L] [--json]", summary: "answer an open question: a lesson text records a lesson engram; a fact verdict reinforces, replaces or supersedes the engram" },
   dream: { usage: "memt dream [--ceiling L] [--json]", summary: "one bounded consolidation pass: purge catch-up, link discovery and question queueing; prints counts only and never marks lived time" },

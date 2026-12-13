@@ -1,5 +1,6 @@
+import { hasSearchDocumentIds } from "../search/schema";
 import { currentVersionSql } from "../search/versions";
-import { selectedEventSql, type EvidenceSelection } from "./selection";
+import { eventSubjectSql, selectedEventSql, type EvidenceSelection } from "./selection";
 import type { Database } from "bun:sqlite";
 import { MAX_GRANT_SCOPE_ITEMS, type Sensitivity } from "../agents/types";
 import { tableExists } from "../ledger/schema";
@@ -152,6 +153,7 @@ function timelinePlan(
   db: Database,
   opts: Omit<TimelineOptions, "ceiling">,
   ceiling: number | null,
+  probe = false,
 ): { tail: string | null; bindings: (string | number)[] } {
   const limit = validLimit(opts.limit ?? 200);
   if (limit === 0) return { tail: null, bindings: [] };
@@ -216,7 +218,7 @@ function timelinePlan(
       opts.after.event_id,
     );
   }
-  if (subjects !== undefined) {
+  if (subjects !== undefined && !opts.missingSearchIndex) {
     clauses.push(`EXISTS (
       SELECT 1
       FROM json_each(events.subjects) AS subject
@@ -236,18 +238,35 @@ function timelinePlan(
     clauses.push(ceilingSql("events.sensitivity_hint"));
     bindings.push(ceiling);
   }
+  let from = "events";
+  if (opts.missingSearchIndex && tableExists(db, "search_documents") && tableExists(db, "search_docs")) {
+    // Broad coverage needs only the key until a missing row is found.
+    // The covering index omits event payloads. Scope and liveness are
+    // still evaluated on every missing witness, before the result cap.
+    const keysOnly = probe && opts.selection === undefined && ceiling === requireCeiling("private") &&
+      opts.day === undefined && opts.after === undefined && opts.since === undefined && opts.until === undefined &&
+      kinds === undefined && opts.connector_id === undefined && !opts.currentVersionsOnly;
+    if (keysOnly) from = "events k CROSS JOIN events ON events.rowid=k.rowid";
+    const identity = hasSearchDocumentIds(db)
+      ? "main.search_docs_content f ON f.id=d.rowid AND f.c0=d.doc_id"
+      : "search_docs f ON f.rowid=d.rowid AND f.doc_id=d.doc_id";
+    clauses.push(`NOT EXISTS (
+      SELECT 1 FROM search_documents d JOIN ${identity}
+      WHERE d.doc_id='event:' || ${keysOnly ? "k" : "events"}.event_id AND d.scope='ledger'
+    )`);
+  }
+  // A coverage witness has no returned row to recheck. Verify its subject
+  // after ruling out complete index pairs, before accepting the first gap.
+  if (subjects !== undefined && opts.missingSearchIndex) {
+    clauses.push(eventSubjectSql(subjects.length));
+    bindings.push(...subjects);
+  }
   if (opts.source !== undefined) {
     const source = sourceServingSql(db, opts.source, ceiling);
     if (source !== null) {
       clauses.push(source.sql);
       bindings.push(...source.bindings);
     }
-  }
-  if (opts.missingSearchIndex && tableExists(db, "search_documents") && tableExists(db, "search_docs")) {
-    clauses.push(`NOT EXISTS (
-      SELECT 1 FROM search_documents d JOIN search_docs f ON f.rowid=d.rowid AND f.doc_id=d.doc_id
-      WHERE d.doc_id='event:' || events.event_id AND d.scope='ledger'
-    )`);
   }
   if (opts.currentVersionsOnly) {
     const current = currentVersionSql(db, { ceiling,
@@ -259,7 +278,7 @@ function timelinePlan(
   bindings.push(limit);
 
   return {
-    tail: `FROM events WHERE ${clauses.join(" AND ")} ORDER BY ${OCCURRED_AT_ORDER}, events.event_id LIMIT ?`,
+    tail: `FROM ${from} WHERE ${clauses.join(" AND ")}${probe ? "" : ` ORDER BY ${OCCURRED_AT_ORDER}, events.event_id`} LIMIT ?`,
     bindings,
   };
 }
@@ -306,6 +325,12 @@ export function timelineSelection(
   return plan.tail === null ? [] : db
     .query<{ event_id: string; connector_id: string }, (string | number)[]>(`SELECT event_id, connector_id ${plan.tail}`)
     .all(...plan.bindings);
+}
+
+/** Coverage asks for a permitted witness, with no order or identity to return. */
+export function hasMissingLedgerIndex(db: Database, opts: TimelineOptions): boolean {
+  const plan = timelinePlan(db, { ...opts, missingSearchIndex: true, limit: 1 }, requireCeiling(opts.ceiling), true);
+  return plan.tail !== null && db.query(`SELECT 1 ${plan.tail}`).get(...plan.bindings) !== null;
 }
 
 /** Internal audit identities only. Deliberately excluded from public exports. */

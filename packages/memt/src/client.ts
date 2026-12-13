@@ -69,6 +69,8 @@ export interface MemTQueryResult {
 }
 
 export interface MemTCommitOptions {
+  /** Revalidate at each asynchronous submission boundary. Throw to stop. */
+  readonly assertCurrent?: () => void;
   readonly chunkTokens?: number;
   readonly tokenCounter?: (text: string) => number;
   readonly timeoutMs?: number;
@@ -84,6 +86,7 @@ export interface MemTCommitResult {
 }
 
 export interface MemTSnapshotTarget {
+  readonly assertCurrent?: () => void;
   readonly path?: string;
   readonly name?: string;
 }
@@ -243,6 +246,37 @@ interface RequestMeta {
   readonly expectedEpoch?: string;
 }
 
+// The wire protocol permits omitted echoes. Compare the raw keys before
+// normalized aliases or fallback session IDs can hide a contradictory reply.
+function echoes(raw: Readonly<Record<string, unknown>>, key: string, value: string | undefined): boolean {
+  return value === undefined || !Object.hasOwn(raw, key) || raw[key] === value;
+}
+
+function controlMatches(request: MemTControlRequest, reply: MemTControlResponse): boolean {
+  const { raw, receipt, state } = reply;
+  if (!echoes(raw, "action", request.action) || !echoes(raw, "session", request.session)) return false;
+  if (state && request.session !== undefined && state.session !== request.session) return false;
+  if (state && reply.epoch !== undefined && state.epoch !== reply.epoch) return false;
+  if (request.action === "import" || request.action === "export") {
+    return echoes(raw, "snapshot_path", request.path) && echoes(raw, "path", request.path)
+      && echoes(raw, "snapshot_name", request.name) && echoes(raw, "name", request.name);
+  }
+  if (request.action === "publish" || request.action === "abort" || request.action === "begin") {
+    if (!echoes(raw, "transaction", request.transaction)) return false;
+    if (raw["receipt"] === undefined || raw["receipt"] === null) return true;
+    if (!receipt || receipt.transaction !== (request.transaction ?? reply.transaction)) return false;
+    if (request.action === "publish") return receipt.state === "committed" || receipt.state === "published";
+    return receipt.state === (request.action === "abort" ? "aborted" : "open");
+  }
+  return true;
+}
+
+function protocolFailure(stage: MemTErrorStage, transaction?: string) {
+  return new MemTClientError("Malformed or mismatched MemT reply", omitUndefined({
+    code: "protocol_error", stage, transaction, uncertain: stage === "publish" || stage === "commit",
+  }));
+}
+
 export class MemTClient {
   readonly baseUrl: string;
   private readonly apiKey: string | undefined;
@@ -285,6 +319,7 @@ export class MemTClient {
   }
 
   async control(request: MemTControlRequest, options: MemTRequestOptions = {}): Promise<MemTControlResponse> {
+    request = { ...request };
     const stage = mapActionToStage(request.action);
     if ((request.action === "acquire" || request.action === "renew" || request.action === "create") && request.ttl !== undefined) {
       validateLeaseTtl(request.ttl, stage);
@@ -308,7 +343,16 @@ export class MemTClient {
       }),
     );
 
-    const parsed = parseMemTControlResponse(request.action, raw, session);
+    let parsed: MemTControlResponse;
+    try {
+      parsed = parseMemTControlResponse(request.action, raw, session);
+    } catch (error) {
+      if (uncertainOnTransportFailure) throw protocolFailure(stage, transaction);
+      throw error;
+    }
+    if (!controlMatches(request, parsed) || (parsed.raw["ok"] !== undefined && typeof parsed.raw["ok"] !== "boolean")) {
+      throw protocolFailure(stage, transaction);
+    }
     if (parsed.epoch !== undefined) {
       if (expectedEpoch !== undefined && parsed.epoch !== expectedEpoch && request.action !== "create" && request.action !== "inspect") {
         throw new MemTClientError(
@@ -328,6 +372,7 @@ export class MemTClient {
   }
 
   async generate(request: MemTGenerateRequest, options: MemTRequestOptions = {}): Promise<MemTGenerateResponse> {
+    request = { ...request };
     const stage: "query" | "commit" = validateGenerateRequest(request).mode;
     const uncertainOnTransportFailure = stage === "commit";
     const raw = await this.requestJson("POST", "/generate", request, omitUndefined({
@@ -338,7 +383,17 @@ export class MemTClient {
       transaction: request.memt_transaction,
       expectedEpoch: request.memt_epoch,
     }));
-    const parsed = parseMemTGenerateResponse(raw, stage);
+    let parsed: MemTGenerateResponse;
+    try {
+      parsed = parseMemTGenerateResponse(raw, stage);
+    } catch (error) {
+      if (uncertainOnTransportFailure) throw protocolFailure(stage, request.memt_transaction);
+      throw error;
+    }
+    if (!echoes(parsed.raw, "rid", request.rid) ||
+        !echoes(parsed.raw, "memt_transaction", request.memt_transaction)) {
+      throw protocolFailure(stage, request.memt_transaction);
+    }
     if (parsed.memt_epoch !== undefined) {
       if (parsed.memt_epoch !== request.memt_epoch) {
         throw new MemTClientError(
@@ -716,6 +771,7 @@ export class MemTSession {
     let tokensCommitted = 0;
 
     for (const batch of batches) {
+      options.assertCurrent?.();
       const beginRes = await this.client.control(
         { action: "begin", session: this._sessionId, lease, epoch: this._epoch },
         reqOpts,
@@ -727,6 +783,7 @@ export class MemTSession {
       try {
         for (const chunk of batch) {
           const tokenCount = Math.max(1, tokenCounter(chunk));
+          options.assertCurrent?.();
           await this.client.generate(
             {
               rid: buildCommitRid(this._sessionId, tokenCount),
@@ -742,6 +799,7 @@ export class MemTSession {
           chunksCommitted += 1;
           tokensCommitted += tokenCount;
         }
+        options.assertCurrent?.();
         await this.client.control(
           { action: "publish", session: this._sessionId, lease, transaction, epoch: this._epoch },
           reqOpts,
@@ -769,6 +827,7 @@ export class MemTSession {
     this.assertNoUncertainWrite(action);
     const lease = await this.ensureLease();
     const spec: MemTSnapshotTarget = typeof ref === "string" ? { path: ref } : ref;
+    spec.assertCurrent?.();
     const res = await this.client.control(
       omitUndefined({ action, session: this._sessionId, lease, epoch: this._epoch, path: spec.path, name: spec.name }),
     );

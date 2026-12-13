@@ -25,7 +25,7 @@ import { SENSITIVITY_ORDER, isEventClass } from "../agents/types";
 import type { EventClass } from "../agents/types";
 import type { CaptureEventInput, SensitivityHint } from "../contracts/event";
 import { raiseSensitivity } from "../contracts/event";
-import type { RetrievalPort } from "../contracts/retrieval";
+import type { RetrievalDoc, RetrievalPort } from "../contracts/retrieval";
 import { sha256Hex } from "../util/hash";
 import { isUlid, ulid } from "../util/ulid";
 import { isRfc3339 } from "../util/time";
@@ -281,12 +281,25 @@ function requestOf(request: SourceGrantRequest): void {
     fail("invalid_source_request");
 }
 export function sourcePolicyEpoch(db: Database): number {
-  if (!tableExists(db, "source_grant_receipts")) return 0;
-  return db
-    .query<{ n: number }, []>(
-      "SELECT coalesce(max(sequence),0) AS n FROM source_grant_receipts",
-    )
-    .get()!.n;
+  // A legacy store has no policies or bindings. A missing log must not
+  // silently grant legacy access to events still under source control.
+  if (!tableExists(db, "source_grant_receipts")) {
+    if ((tableExists(db, "source_grants") && db.query("SELECT 1 FROM source_grants LIMIT 1").get()) ||
+        (tableExists(db, "source_event_bindings") && db.query("SELECT 1 FROM source_event_bindings LIMIT 1").get())) {
+      fail("source_policy_corrupt");
+    }
+    return 0;
+  }
+  // The three policy tables are introduced together. Keep the same
+  // statement count before and after the first enrollment. Only run
+  // the two bounded existence probes for an empty receipt stream.
+  const epoch = db.query<{n:number},[]>(
+    `SELECT coalesce((SELECT max(sequence) FROM source_grant_receipts),
+       CASE WHEN EXISTS (SELECT 1 FROM source_grants) OR EXISTS (SELECT 1 FROM source_event_bindings)
+         THEN -1 ELSE 0 END) AS n`,
+  ).get()!.n;
+  if (epoch < 0) fail("source_policy_corrupt");
+  return epoch;
 }
 interface HistoricalSourceWrite {
   db: Database;
@@ -330,6 +343,14 @@ export function historicalSourceWriteAllowed(
     db.query("SELECT 1 FROM source_event_bindings WHERE event_id=?").get(id) === null &&
     db.query("SELECT 1 FROM native_owner_evidence WHERE event_id=?").get(id) === null);
 }
+// The writer stores the same canonical bytes it hashes. Re-encoding
+// alone would let SQLite read the first of two duplicate keys while
+// JSON.parse silently chose the last, including the sensitivity floor.
+function matchesStoredPolicy(row: GrantRow, policy: SourceGrantPolicy): boolean {
+  const serialized = JSON.stringify(policy);
+  return row.policy === serialized && sha256Hex(serialized) === row.policy_digest;
+}
+
 export function inspectSourceGrant(
   db: Database,
   sourceKey: string,
@@ -357,7 +378,7 @@ export function inspectSourceGrant(
     fail("source_policy_corrupt");
   const policy = policyOf(JSON.parse(row.policy));
   if (
-    sha256Hex(JSON.stringify(policy)) !== row.policy_digest ||
+    !matchesStoredPolicy(row, policy) ||
     !["active", "denied", "purged"].includes(row.status)
   )
     fail("source_policy_corrupt");
@@ -990,7 +1011,7 @@ function validateGrantRowSummary(row: GrantRow): ValidatedGrantSummary {
     }
     const policy = policyOf(JSON.parse(row.policy));
     if (
-      sha256Hex(JSON.stringify(policy)) !== row.policy_digest ||
+      !matchesStoredPolicy(row, policy) ||
       (row.status !== "active" && row.status !== "denied" && row.status !== "purged")
     ) {
       throw new Error("corrupt");
@@ -1152,6 +1173,30 @@ export function getOwnerSourcePolicySummary(
   return summary;
 }
 
+interface SourceEventMeta {
+  source_key: string | null;
+  has_text: number;
+  has_subjects: number;
+  has_attachments: number;
+  has_metadata: number;
+}
+
+const EVENT_META_BATCH = 500;
+const EVENT_META_SQL = `b.source_key,
+       CASE WHEN e.text <> '' THEN 1 ELSE 0 END AS has_text,
+       CASE WHEN e.subjects <> '[]' THEN 1 ELSE 0 END AS has_subjects,
+       CASE WHEN e.attachments <> '[]' THEN 1 ELSE 0 END AS has_attachments,
+       CASE WHEN e.metadata <> '{}' THEN 1 ELSE 0 END AS has_metadata
+  FROM events e
+  LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
+ WHERE e.event_id`;
+
+function readEventMetaBatch(db: Database, ids: readonly string[]) {
+  return db.query<SourceEventMeta & { event_id: string }, [string]>(
+    `SELECT e.event_id, ${EVENT_META_SQL} IN (SELECT value FROM json_each(?))`,
+  ).all(JSON.stringify(ids));
+}
+
 function loadOwnerEventMetaBatch(
   db: Database,
   snapshot: OwnerSourceSnapshotCache,
@@ -1167,27 +1212,7 @@ function loadOwnerEventMetaBatch(
   };
   if (missingIds.length === 1) {
     const id = missingIds[0]!;
-    const row = db
-      .query<
-        {
-          source_key: string | null;
-          has_text: number;
-          has_subjects: number;
-          has_attachments: number;
-          has_metadata: number;
-        },
-        [string]
-      >(
-        `SELECT b.source_key,
-                CASE WHEN length(e.text) > 0 THEN 1 ELSE 0 END AS has_text,
-                CASE WHEN e.subjects <> '[]' THEN 1 ELSE 0 END AS has_subjects,
-                CASE WHEN e.attachments <> '[]' THEN 1 ELSE 0 END AS has_attachments,
-                CASE WHEN e.metadata <> '{}' THEN 1 ELSE 0 END AS has_metadata
-           FROM events e
-           LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
-          WHERE e.event_id = ?`,
-      )
-      .get(id);
+    const row = db.query<SourceEventMeta, [string]>(`SELECT ${EVENT_META_SQL} = ?`).get(id);
     storeEntry(
       id,
       row === null
@@ -1204,31 +1229,8 @@ function loadOwnerEventMetaBatch(
     return;
   }
   const found = new Map<string, OwnerEventMetaEntry>();
-  for (let offset = 0; offset < missingIds.length; offset += 500) {
-    const chunk = missingIds.slice(offset, offset + 500);
-    const rows = db
-      .query<
-        {
-          event_id: string;
-          source_key: string | null;
-          has_text: number;
-          has_subjects: number;
-          has_attachments: number;
-          has_metadata: number;
-        },
-        [string]
-      >(
-        `SELECT e.event_id,
-                b.source_key,
-                CASE WHEN length(e.text) > 0 THEN 1 ELSE 0 END AS has_text,
-                CASE WHEN e.subjects <> '[]' THEN 1 ELSE 0 END AS has_subjects,
-                CASE WHEN e.attachments <> '[]' THEN 1 ELSE 0 END AS has_attachments,
-                CASE WHEN e.metadata <> '{}' THEN 1 ELSE 0 END AS has_metadata
-           FROM events e
-           LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
-          WHERE e.event_id IN (SELECT value FROM json_each(?))`,
-      )
-      .all(JSON.stringify(chunk));
+  for (let offset = 0; offset < missingIds.length; offset += EVENT_META_BATCH) {
+    const rows = readEventMetaBatch(db, missingIds.slice(offset, offset + EVENT_META_BATCH));
     for (const row of rows) {
       found.set(row.event_id, {
         exists: true,
@@ -1353,6 +1355,21 @@ export function sourceEventsAllowed(
     }
   }
 
+  const allows = scopedEventRule(db, scope);
+  if (typeof allows === "boolean") return allows;
+  const meta = db.query<SourceEventMeta, [string]>(`SELECT ${EVENT_META_SQL} = ?`);
+  for (const id of ids) {
+    const row = meta.get(id);
+    if (row === null || !allows(id, row)) return false;
+  }
+  return true;
+}
+
+/** A decision for the entire scope, or the remaining per-event check for this synchronous read. */
+function scopedEventRule(
+  db: Database,
+  scope: SourceReadScope,
+): boolean | ((id: string, row: SourceEventMeta) => boolean) {
   // Historical compatibility supplies no consent for a configured judge.
   if (sourcePolicyEpoch(db) === 0) return scope.port === undefined || !judgePorts.has(scope.port);
   const local = isLocalSourcePort(scope.port);
@@ -1360,25 +1377,6 @@ export function sourceEventsAllowed(
   if (scope.port !== undefined && !local && model === undefined) return false;
   if (model !== undefined && (!scope.model || scope.purpose !== "extract")) return false;
   if (scope.model && scope.purpose === "extract" && !local && model === undefined) return false;
-  const metaStmt = db.query<
-    {
-      source_key: string | null;
-      has_text: number;
-      has_subjects: number;
-      has_attachments: number;
-      has_metadata: number;
-    },
-    [string]
-  >(
-    `SELECT b.source_key,
-            CASE WHEN length(e.text) > 0 THEN 1 ELSE 0 END AS has_text,
-            CASE WHEN e.subjects <> '[]' THEN 1 ELSE 0 END AS has_subjects,
-            CASE WHEN e.attachments <> '[]' THEN 1 ELSE 0 END AS has_attachments,
-            CASE WHEN e.metadata <> '{}' THEN 1 ELSE 0 END AS has_metadata
-       FROM events e
-       LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
-      WHERE e.event_id = ?`,
-  );
   const rawFieldsStmt = db.query<
     { subjects: string; attachments: string; metadata: string },
     [string]
@@ -1386,18 +1384,11 @@ export function sourceEventsAllowed(
   const nativeStmt = db.query<{ ok: number }, [string]>(
     "SELECT 1 AS ok FROM native_owner_evidence WHERE event_id=? AND origin='correction'",
   );
-  for (const id of ids) {
-    const row = metaStmt.get(id);
-    if (row === null) return false;
+  return (id, row) => {
     if (row.source_key === null) {
       const native = nativeStmt.get(id);
-      if (
-        native !== null &&
-        !scope.model &&
-        (scope.port === undefined || local)
-      ) continue;
-      if (!scope.owner || scope.model || scope.port !== undefined) return false;
-      continue;
+      return !scope.model && ((native !== null && (scope.port === undefined || local)) ||
+        (scope.owner && scope.port === undefined));
     }
     const grant = scope.grantOf === undefined ? inspectSourceGrant(db, row.source_key) : scope.grantOf(row.source_key);
     if (!grantAllowsScope(grant, scope, model)) return false;
@@ -1418,8 +1409,51 @@ export function sourceEventsAllowed(
         return false;
       }
     }
-  }
-  return true;
+    return true;
+  };
+}
+
+/**
+ * Rebuild checks current source authority for every original document, including
+ * mixed provenance. Keep the epoch, grants and bounded metadata pages in one
+ * fresh ledger read. No authority or statement crosses the next port call.
+ */
+export function deniedRebuildDocuments(
+  db: Database,
+  docs: readonly RetrievalDoc[],
+  port: object,
+  grantOf: SourceGrantLookup,
+): Set<string> {
+  const denied = new Set<string>();
+  if (docs.length === 0) return denied;
+  return db.transaction(() => {
+    const allows = scopedEventRule(db, { owner: true, purpose: "derive", port, grantOf });
+    if (typeof allows === "boolean") {
+      if (!allows) for (const doc of docs) denied.add(doc.doc_id);
+      return denied;
+    }
+    const ids: string[] = [];
+    const owners: string[] = [];
+    const flush = (): void => {
+      const rows = new Map(readEventMetaBatch(db, ids).map(row => [row.event_id, row]));
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i]!, owner = owners[i]!;
+        if (denied.has(owner)) continue;
+        const row = rows.get(id);
+        if (row === undefined || !allows(id, row)) denied.add(owner);
+      }
+      ids.length = owners.length = 0;
+    };
+    for (const doc of docs) {
+      for (const id of doc.provenance) {
+        ids.push(id);
+        owners.push(doc.doc_id);
+        if (ids.length === EVENT_META_BATCH) flush();
+      }
+    }
+    if (ids.length > 0) flush();
+    return denied;
+  }).deferred();
 }
 
 /** Model-egress policy before a candidate LIMIT; text is still rechecked by sourceEventsAllowed before sending. */
@@ -1445,14 +1479,14 @@ export function sourceExtractionSql(db: Database, port: object): { sql: string; 
   return { sql: `(${clauses[0]} AND ${clauses.slice(1).join(" ")})`, bindings };
 }
 
-function allowedFieldSql(field: (typeof SOURCE_FIELDS)[number]): string {
+function allowedFieldSql(field: (typeof SOURCE_FIELDS)[number], required = false): string {
   const empty =
     field === "text"
-      ? "length(events.text) = 0"
+      ? "events.text = ''"
       : field === "metadata"
         ? "(SELECT count(*) FROM json_each(events.metadata)) = 0"
         : `json_array_length(events.${field}) = 0`;
-  return `(${empty} OR EXISTS (
+  return `(${required ? "0" : empty} OR EXISTS (
       SELECT 1 FROM json_each(json_extract(g.policy, '$.allowed_fields')) AS allowed
       WHERE allowed.value = '${field}'
     ))`;
@@ -1460,6 +1494,8 @@ function allowedFieldSql(field: (typeof SOURCE_FIELDS)[number]): string {
 
 export interface SourceServingScope {
   owner: boolean;
+  /** Amortize common complete-field proofs over a large scoped scan. */
+  bulk?: boolean;
   purpose?: SourcePurpose;
   /** Content classes the reader may not see; withheld in the same SQL as the source policy. */
   deny_classes?: readonly EventClass[];
@@ -1540,6 +1576,7 @@ function sourcePolicyServingSql(
           fallbackToFullSql = true;
           break;
         }
+        if (purpose === "extract" && !allowedFields.includes("text")) continue;
         const missing = SOURCE_FIELDS.filter((field) => !allowedFields.includes(field));
         if (missing.length === 0) {
           fullyAllowedKeys.push(row.source_key);
@@ -1575,7 +1612,7 @@ function sourcePolicyServingSql(
         for (const group of partialGroups.values()) {
           const emptyChecks = group.missing.map((field) =>
             field === "text"
-              ? "length(events.text) = 0"
+              ? "events.text = ''"
               : field === "metadata"
                 ? "(SELECT count(*) FROM json_each(events.metadata)) = 0"
                 : `json_array_length(events.${field}) = 0`,
@@ -1618,7 +1655,7 @@ function sourcePolicyServingSql(
            SELECT 1 FROM json_each(json_extract(g.policy, '$.purposes')) AS purpose
            WHERE purpose.value = ?
          )
-         AND ${allowedFieldSql("text")}
+         AND ${allowedFieldSql("text", purpose === "extract")}
          AND ${allowedFieldSql("subjects")}
          AND ${allowedFieldSql("attachments")}
          AND ${allowedFieldSql("metadata")}
@@ -1635,6 +1672,34 @@ function sourcePolicyServingSql(
   const bindings: (string | number)[] = [purpose];
   if (ceiling !== null) bindings.push(ceiling);
   bindings.push(scope.owner ? 1 : 0);
+  if (!scope.owner && scope.bulk) {
+    // The usual case is a source allowing text, subjects and metadata,
+    // with an event that has no attachments. Build the qualifying source
+    // set inside this statement once. Never expose the list to the caller.
+    // Malformed unrelated grants cannot break this read. Anything outside
+    // this sufficient condition retains the exact per-event predicate.
+    // Even an all-fields grant must preserve the scalar predicate's
+    // JSON failures if damaged rows violate the table constraints.
+    const common = `events.attachments = '[]'
+      AND (events.subjects = '[]' OR json_valid(events.subjects))
+      AND (events.metadata = '{}' OR json_valid(events.metadata))
+      AND EXISTS (
+      SELECT 1 FROM source_event_bindings b
+       WHERE b.event_id = events.event_id AND b.source_key IN (
+         SELECT g.source_key FROM source_grants g WHERE g.status = 'active'
+           AND CASE WHEN json_valid(g.policy) THEN
+             json_type(g.policy, '$.purposes') = 'array'
+             AND json_type(g.policy, '$.allowed_fields') = 'array'
+             AND EXISTS (SELECT 1 FROM json_each(g.policy, '$.purposes') p WHERE p.value = ?)
+             AND (SELECT count(DISTINCT value) FROM json_each(g.policy, '$.allowed_fields')
+                    WHERE value IN ('text','subjects','metadata')) = 3
+             AND ${floor}
+           ELSE 0 END
+       )
+    )`;
+    const commonBindings = ceiling === null ? [purpose] : [purpose, ceiling];
+    return { sql: `(CASE WHEN ${common} THEN 1 ELSE ${sql} END)`, bindings: [...commonBindings, ...bindings] };
+  }
   return { sql, bindings };
 }
 

@@ -1,5 +1,4 @@
-import { isWorldWireToken } from "@kizuki/core/world";
-import { CURRENT, coverageLine } from "./shared";
+import { isWorldWireToken, CURRENT, coverageLine } from "./shared";
 import { conceptCli } from "./concept";
 import { situationCli } from "./situation";
 import { personCli } from "./person";

@@ -1,15 +1,16 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { OWNER } from "../src/agents";
 import { openLedger } from "../src/ledger/db";
-import { eventFromRow, EventRecordError, type EventRow } from "../src/ledger/event-record";
+import { evidenceEventFromRow, eventFromRow, EventRecordError, type EventRow } from "../src/ledger/event-record";
 import { accept } from "../src/ledger/ledger";
-import { tableExists } from "../src/ledger/schema";
+import { tableExists, withTableSnapshot } from "../src/ledger/schema";
 import { rebuildDerived } from "../src/derived";
 import { initSearch } from "../src/search/schema";
 import { searchAuditCandidates } from "../src/search/query";
 import { readWorldView } from "../src/serving/world-view";
+import { canonicalJson } from "../src/util/hash";
 import { ulid } from "../src/util/ulid";
 import { validEvent } from "./fixtures";
 import { recordedPage } from "./helpers/recorded-page";
@@ -21,6 +22,24 @@ import type { ServeContext } from "../src/serving/types";
 import { page, serveFixture } from "./serving/helpers";
 
 describe("tableExists answers exactly as the catalog does", () => {
+  test("failed and rolled-back projections cannot retain discoveries or absences", () => {
+    const db = new Database(":memory:");
+    const inspect = (name: string) => withTableSnapshot(db, () => tableExists(db, name));
+    try {
+      db.exec("BEGIN; CREATE TABLE transient(a)");
+      expect(() => withTableSnapshot(db, () => {
+        expect(inspect("transient")).toBe(true);
+        expect(inspect("later")).toBe(false);
+        throw new Error("cancelled");
+      })).toThrow("cancelled");
+      db.exec("ROLLBACK; BEGIN; CREATE TABLE later(a)");
+      expect(inspect("transient")).toBe(false);
+      expect(inspect("later")).toBe(true);
+      db.exec("ROLLBACK");
+      expect(inspect("later")).toBe(false);
+    } finally { db.close(); }
+  });
+
   test("agrees with the catalog for every kind of schema object", () => {
     const db = new Database(":memory:");
     db.exec(`CREATE TABLE plain(a); CREATE VIEW seen AS SELECT 1; CREATE VIRTUAL TABLE words USING fts5(x);
@@ -81,6 +100,64 @@ describe("a stored event row is validated again whenever any column differs", ()
       expect(second).toEqual(eventFromRow(row, db));
       expect(second).not.toBe(eventFromRow(row, db));
       expect(Object.isFrozen(second.subjects)).toBe(true);
+    } finally { db.close(); }
+  });
+
+  test("evidence validation keeps only identity, checks current inputs and never reuses a native referent", () => {
+    const db = openLedger(":memory:");
+    try {
+      const row = storedRow(db, "current evidence");
+      const first = evidenceEventFromRow(row, db);
+      expect(first.text).toBe(row.text);
+      expect(first).not.toHaveProperty("attachments");
+      expect(first).not.toHaveProperty("metadata");
+      db.exec("CREATE TEMP TABLE no_authority(n); INSERT INTO no_authority VALUES(1)");
+      const parses = spyOn(JSON, "parse");
+      try {
+        expect(evidenceEventFromRow({ ...row }, db)).toEqual(first);
+        expect(parses.mock.calls.length).toBe(1); // only subjects
+      } finally { parses.mockRestore(); }
+
+      // Every field must agree with the general reader, even if a different
+      // value is legal (for example an observation time on a legacy row).
+      const valid = (read: () => unknown) => {
+        try { read(); return true; } catch { return false; }
+      };
+      for (const [field, raw] of Object.entries(row)) {
+        const value = typeof raw === "number" ? raw + 5 :
+          field === "observed_at" ? "2026-03-16T00:00:00Z" : "different value";
+        const changed = { ...row, [field]: value };
+        expect([field, valid(() => evidenceEventFromRow(changed,db))])
+          .toEqual([field, valid(() => eventFromRow(changed,db))]);
+      }
+      for (const value of [NaN, Infinity, undefined, {}, new Uint8Array()]) {
+        const wrong = { ...row, sensitivity_hint: value } as unknown as EventRow;
+        expect(valid(() => evidenceEventFromRow(wrong,db))).toBe(valid(() => eventFromRow(wrong,db)));
+      }
+      expect(() => evidenceEventFromRow({ ...row, metadata: "invalid" }, db)).toThrow(EventRecordError);
+      expect(() => evidenceEventFromRow({ ...row, text: "edited" }, db)).toThrow(EventRecordError);
+      db.query(`INSERT INTO native_owner_evidence
+          (event_id,origin,request_digest,recorded_at,filing_state,event_content_hash)
+          VALUES (?,'correction',?,?,'recorded',?)`)
+        .run(row.event_id,"0".repeat(64),row.observed_at,row.content_hash);
+      expect(() => evidenceEventFromRow(row,db)).toThrow(EventRecordError);
+    } finally { db.close(); }
+  });
+
+  test("a validated hit does not parse the stored JSON again, a changed row does", () => {
+    const db = openLedger(":memory:");
+    try {
+      const row = storedRow(db, "repeated evidence");
+      const first = eventFromRow(row, db);
+      const parses = spyOn(JSON, "parse");
+      try {
+        const second = eventFromRow({ ...row }, db);
+        const count = parses.mock.calls.length;
+        expect(second).toEqual(first);
+        expect(() => eventFromRow({ ...row, subjects: "{" }, db)).toThrow(EventRecordError);
+        expect(parses.mock.calls.length).toBeGreaterThan(count);
+        expect(count).toBe(0);
+      } finally { parses.mockRestore(); }
     } finally { db.close(); }
   });
 
@@ -199,4 +276,12 @@ describe("nothing proved for one read is served by the next once it changed", ()
       expect(after.has("person:ada")).toBe(true);
     } finally { fixture.dispose(); }
   }, 60_000);
+});
+
+test("canonical hashing keeps special keys as data and leaves frozen inputs intact", () => {
+  const special = JSON.parse('{"prototype":3,"\\u2603":2,"01":8,"2":9,"constructor":0,"__proto__":{"b":1,"a":2}}');
+  const before = JSON.stringify(special);
+  expect(canonicalJson(Object.freeze(special))).toBe('{"2":9,"01":8,"__proto__":{"a":2,"b":1},"constructor":0,"prototype":3,"☃":2}');
+  expect(JSON.stringify(special)).toBe(before);
+  expect(Object.getPrototypeOf(special)).toBe(Object.prototype);
 });

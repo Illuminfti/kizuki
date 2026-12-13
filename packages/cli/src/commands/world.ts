@@ -2,7 +2,6 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { OWNER } from "../../../core/src/agents/types";
 import { ServeError } from "../../../core/src/serving/types";
-import { serveWorldView } from "../../../core/src/serving/world-view";
 import { isWorldWireToken } from "../../../core/src/world/ops/parse";
 import { WorldViewError } from "../../../core/src/world/ops/types";
 import { UsageError, parseArguments } from "../args";
@@ -41,7 +40,7 @@ export function createWorldCommand(entries: readonly WorldCliEntry[]): Command {
       if (op === undefined) throw new UsageError(usage);
       for (const option of parsed.options.keys())
         if (option !== "--operation" && option !== "--prior-view" && !op.cli.options.includes(option)) throw new UsageError(usage);
-      const built = op.cli.buildInput(parsed.options);
+      const built = await op.cli.buildInput(parsed.options);
       if (built === null) throw new UsageError(usage);
       let input: Record<string, unknown> = { operation: op.name, ...built };
       const prior = parsed.options.get("--prior-view");
@@ -60,7 +59,10 @@ export function createWorldCommand(entries: readonly WorldCliEntry[]): Command {
       try {
         // The writer issuing the view references lives with the process serving the view.
         const envelope = daemon === undefined
-          ? await withVault(io, async ctx => serveWorldView({ db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER }, input), { retrieval: "none" })
+          ? await withVault(io, async ctx => {
+            const { serveWorldView } = await import("../../../core/src/serving/world-view");
+            return serveWorldView({ db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER }, input);
+          }, { retrieval: "none" })
           : await withReadVault({ ...io, vaultOverride: daemon.vaultPath }, async () => daemon.world(input), { retrieval: "none" });
         const data = envelope.data;
         if (parsed.flags.has("--json")) io.out(jsonEnvelope("world", "ok", envelope));

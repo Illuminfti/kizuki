@@ -8,6 +8,7 @@ Last reconciled: 2026-11-16 at 51eb5420f97578a3d2d0ac1dbcd5e7155be21f63
 
 ## Topics
 
+- [Scoped experiment history and index reuse](topics/scoped-history-and-index-reuse.md)
 - [Read-path cost and per-read memory](topics/read-path-cost.md)
 - [Bounded canon citations still have to satisfy the gate](topics/canon-citation-bound.md)
 - [Forecast fixtures stay ahead of the real clock](topics/forecast-fixtures-ahead-of-clock.md)

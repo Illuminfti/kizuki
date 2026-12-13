@@ -1,6 +1,6 @@
 import { recordSourceStoreWrite } from "../ledger/source-stores";
 import { assertVaultMutationScope, VaultMutationError, withVaultMutationAsync, type VaultMutationScope } from "../vault/mutation-scope";
-import { sourcePolicyEpoch, isLocalSourcePort, bindLocalSourcePort, sourceSensitivity, requireSourceEvents, sourceEventsAllowed, invalidateLocalSourcePort } from "../ledger/source-grants";
+import { sourcePolicyEpoch, isLocalSourcePort, bindLocalSourcePort, sourceSensitivity, deniedRebuildDocuments, SourceGrantError, invalidateLocalSourcePort } from "../ledger/source-grants";
 import type { Database } from "bun:sqlite";
 import { lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -444,8 +444,9 @@ async function rebuildUnderFence(
   }
   const snapshot = readRebuildSnapshot(db, vaultPath, budget);
   const { docs } = snapshot;
-  const initialGrantOf = createSourceGrantLookup(db);
-  for (const doc of docs) requireSourceEvents(db, doc.provenance, { owner: true, purpose: "derive", port, grantOf: initialGrantOf });
+  const denied = (documents: readonly RetrievalDoc[], authority: object) =>
+    deniedRebuildDocuments(db, documents, authority, createSourceGrantLookup(db));
+  if (denied(docs, port).size > 0) throw new SourceGrantError("source_access_denied");
   if (port.rebuildFromDocuments === undefined) {
     throw new PortError("not_supported", "configured retrieval does not support atomic authoritative rebuild", false);
   }
@@ -458,10 +459,9 @@ async function rebuildUnderFence(
   const assertCurrent = (): void => {
     signal.throwIfAborted();
     const current = readRebuildSnapshot(db, vaultPath, budget);
-    const currentGrantOf = createSourceGrantLookup(db);
     if (port.descriptor.id !== store || current.epoch !== snapshot.epoch || current.revisions.size !== snapshot.revisions.size ||
-      docs.some(doc => current.revisions.get(doc.doc_id) !== snapshot.revisions.get(doc.doc_id) ||
-        !sourceEventsAllowed(db, doc.provenance, { owner: true, purpose: "derive", port, grantOf: currentGrantOf }))) {
+      docs.some(doc => current.revisions.get(doc.doc_id) !== snapshot.revisions.get(doc.doc_id)) ||
+      denied(docs, port).size > 0) {
       throw new PortError("unavailable", "source authorization changed during rebuild; current evidence must be rebuilt", true);
     }
   };
@@ -479,10 +479,11 @@ async function rebuildUnderFence(
     catch (error) { unreadable = error; }
     const discardAll = (expired() && !canceled) || port.descriptor.id !== store || current === undefined;
     if (discardAll || snapshot.epoch !== current?.epoch) refused = true;
-    const settleGrantOf = createSourceGrantLookup(db);
-    const invalid = [...remaining.values()].filter(doc => discardAll ||
-      current!.revisions.get(doc.doc_id) !== snapshot.revisions.get(doc.doc_id) ||
-      !sourceEventsAllowed(db, doc.provenance, { owner: true, purpose: "derive", port: canceled ? settlementAuthority : port, grantOf: settleGrantOf }));
+    const pending = [...remaining.values()];
+    const stale = (doc: RetrievalDoc) => discardAll ||
+      current!.revisions.get(doc.doc_id) !== snapshot.revisions.get(doc.doc_id);
+    const withdrawn = denied(pending.filter(doc => !stale(doc)), canceled ? settlementAuthority : port);
+    const invalid = pending.filter(doc => stale(doc) || withdrawn.has(doc.doc_id));
     if (invalid.length === 0) break;
     refused = true;
     const ids = invalid.slice(0, 100).map(doc => doc.doc_id);

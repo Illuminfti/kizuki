@@ -440,7 +440,7 @@ export function decodeFloat32Blob(blob: Uint8Array, expectedDims?: number): Floa
 
 /**
  * Bounded in-memory LRU sidecar cache keyed by (embedding_space, content_hash).
- * Mirrors the durable SQLite `chunk_embedding_cache` table for 0 ms repeat hits.
+ * For isolated callers only. The native store reads the current SQLite snapshot.
  */
 export class ChunkEmbeddingCache {
   private readonly entries = new Map<string, Float32Array>();

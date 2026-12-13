@@ -130,6 +130,9 @@ export function createSourceGrantLookup(db: Database): SourceGrantLookup {
   return (sourceKey: string): SourceGrant | null => {
     if (grants.has(sourceKey)) return grants.get(sourceKey)!;
     const loaded = inspectSourceGrant(db, sourceKey);
+    // Keep a bounded, rotating working set. A cold prefix must not make
+    // a later source pay the validation cost on every single event.
+    if (grants.size >= 2_048) grants.delete(grants.keys().next().value!);
     grants.set(sourceKey, loaded);
     return loaded;
   };
@@ -217,6 +220,78 @@ export function ownerCannotHaveDeniedEvents(
   return record(true);
 }
 
+/**
+ * Source policy only. The caller must separately check liveness, class,
+ * projection grant and selection. A missing key denies admission. Batched
+ * claim reads apply these floors to the derived claim, not to source text.
+ */
+export function readSourceFloorsBatch(
+  ctx: ServeContext,
+  pendingIds: string[],
+  lookup: SourceGrantLookup,
+): Map<string, Sensitivity> {
+  const db = ctx.db;
+  const floors = new Map<string, Sensitivity>();
+  if (pendingIds.length === 0) return floors;
+  if (sourcePolicyEpoch(db) === 0) {
+    for (const id of pendingIds) floors.set(id, "public");
+    return floors;
+  }
+  const dbOwner = ctx.principal.kind === "owner";
+  const purpose = ctx.sourcePurpose ?? "recall";
+  interface BindingRow {
+    event_id: string;
+    has_text: number;
+    has_subjects: number;
+    has_attachments: number;
+    has_metadata: number;
+    source_key: string | null;
+    is_native: number;
+  }
+  const hasNative = tableExists(db, "native_owner_evidence");
+  const nativeJoin = hasNative
+    ? "LEFT JOIN native_owner_evidence n ON n.event_id = e.event_id AND n.origin = 'correction'"
+    : "";
+  const nativeCol = hasNative ? "CASE WHEN n.event_id IS NOT NULL THEN 1 ELSE 0 END" : "0";
+  const rawFields = db.query<{ subjects: string; attachments: string; metadata: string }, [string]>(
+    "SELECT subjects, attachments, metadata FROM events WHERE event_id = ?",
+  );
+  for (const group of chunks(pendingIds)) {
+    const rows = db.query<BindingRow, string[]>(
+      `SELECT e.event_id, (e.text <> '') AS has_text,
+              (e.subjects <> '[]') AS has_subjects, (e.attachments <> '[]') AS has_attachments,
+              (e.metadata <> '{}') AS has_metadata,
+              b.source_key, ${nativeCol} AS is_native
+         FROM events e
+         LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
+         ${nativeJoin}
+        WHERE e.event_id IN (${placeholders(group.length)})`,
+    ).all(...group);
+    for (const row of rows) {
+      if (row.source_key === null) {
+        if (dbOwner || row.is_native !== 0) floors.set(row.event_id, "public");
+        continue;
+      }
+      const source = lookup(row.source_key);
+      if (source === null || source.status !== "active" || !source.policy.purposes.includes(purpose)) continue;
+      const allowed = source.policy.allowed_fields;
+      if ((row.has_text !== 0 || purpose === "extract") && !allowed.includes("text")) continue;
+      const checkSubjects = row.has_subjects !== 0 && !allowed.includes("subjects");
+      const checkAttachments = row.has_attachments !== 0 && !allowed.includes("attachments");
+      const checkMetadata = row.has_metadata !== 0 && !allowed.includes("metadata");
+      if (checkSubjects || checkAttachments || checkMetadata) {
+        const raw = rawFields.get(row.event_id);
+        if (raw === null ||
+            (checkSubjects && Object.keys(JSON.parse(raw.subjects) as object).length > 0) ||
+            (checkAttachments && Object.keys(JSON.parse(raw.attachments) as object).length > 0) ||
+            (checkMetadata && Object.keys(JSON.parse(raw.metadata) as object).length > 0)) continue;
+      }
+      floors.set(row.event_id, source.policy.sensitivity_floor);
+    }
+  }
+  return floors;
+}
+
 export type EventDecisionResult = ReturnType<typeof eventDecision>;
 
 /**
@@ -236,8 +311,6 @@ export function authorizeEventsBatch(
   const db = ctx.db;
   const lookup = grantOf ?? createSourceGrantLookup(db);
   const deniedClassSet = new Set<string>(denyClassesOf(grant));
-  const owner = ctx.principal.kind === "owner";
-  const purpose = ctx.sourcePurpose ?? "recall";
 
   // Pre-filter with in-memory scope check before any SQL lookups.
   const pending: ServableEvent[] = [];
@@ -252,80 +325,28 @@ export function authorizeEventsBatch(
   }
   if (pending.length === 0) return results;
 
-  const pendingIds = [...new Set(pending.map((event) => event.event_id))];
   const missingClassIds = [...new Set(pending.filter((event) => event.classes === undefined).map((event) => event.event_id))];
   const loadedClasses = missingClassIds.length > 0 ? classesByEvent(db, missingClassIds) : null;
 
-  const epoch = sourcePolicyEpoch(db);
-  interface BindingRow {
-    event_id: string;
-    has_text: number;
-    subjects: string;
-    attachments: string;
-    metadata: string;
-    source_key: string | null;
-    is_native: number;
-  }
-  const bindingById = new Map<string, BindingRow>();
-  if (epoch !== 0) {
-    const hasNative = tableExists(db, "native_owner_evidence");
-    const nativeJoin = hasNative
-      ? "LEFT JOIN native_owner_evidence n ON n.event_id = e.event_id AND n.origin = 'correction'"
-      : "";
-    const nativeCol = hasNative ? "CASE WHEN n.event_id IS NOT NULL THEN 1 ELSE 0 END" : "0";
-    for (const group of chunks(pendingIds)) {
-      const rows = db.query<BindingRow, string[]>(
-        `SELECT e.event_id, (length(e.text) > 0) AS has_text, e.subjects, e.attachments, e.metadata,
-                b.source_key, ${nativeCol} AS is_native
-           FROM events e
-           LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
-           ${nativeJoin}
-          WHERE e.event_id IN (${placeholders(group.length)})`,
-      ).all(...group);
-      for (const row of rows) bindingById.set(row.event_id, row);
+  const admitted = new Set<string>();
+  for (const facts of pending) {
+    if (results.has(facts.event_id) || admitted.has(facts.event_id)) continue;
+    const classes = facts.classes ?? loadedClasses?.get(facts.event_id) ?? [];
+    if (deniedClassSet.size > 0 && classes.some((name) => deniedClassSet.has(name))) {
+      results.set(facts.event_id, { allow: false, reason: "held" });
+    } else {
+      admitted.add(facts.event_id);
     }
   }
+  const floors = readSourceFloorsBatch(ctx, [...admitted], lookup);
 
   for (const facts of pending) {
     if (results.has(facts.event_id)) continue;
     const classes = facts.classes ?? loadedClasses?.get(facts.event_id) ?? [];
-    if (deniedClassSet.size > 0 && classes.some((name) => deniedClassSet.has(name))) {
+    const floor = floors.get(facts.event_id);
+    if (floor === undefined) {
       results.set(facts.event_id, { allow: false, reason: "held" });
       continue;
-    }
-    let sourceGrant: SourceGrant | null = null;
-    if (epoch !== 0) {
-      const row = bindingById.get(facts.event_id);
-      if (row === undefined) {
-        results.set(facts.event_id, { allow: false, reason: "held" });
-        continue;
-      }
-      if (row.source_key === null) {
-        if (row.is_native === 0 && !owner) {
-          results.set(facts.event_id, { allow: false, reason: "held" });
-          continue;
-        }
-      } else {
-        sourceGrant = lookup(row.source_key);
-        if (
-          sourceGrant === null ||
-          sourceGrant.status !== "active" ||
-          !sourceGrant.policy.purposes.includes(purpose)
-        ) {
-          results.set(facts.event_id, { allow: false, reason: "held" });
-          continue;
-        }
-        const allowed = sourceGrant.policy.allowed_fields;
-        if (
-          ((row.has_text !== 0 || purpose === "extract") && !allowed.includes("text")) ||
-          (!allowed.includes("subjects") && Object.keys(JSON.parse(row.subjects) as object).length > 0) ||
-          (!allowed.includes("attachments") && Object.keys(JSON.parse(row.attachments) as object).length > 0) ||
-          (!allowed.includes("metadata") && Object.keys(JSON.parse(row.metadata) as object).length > 0)
-        ) {
-          results.set(facts.event_id, { allow: false, reason: "held" });
-          continue;
-        }
-      }
     }
     if (ctx.selection !== undefined && !selectedEvent(db, ctx.selection, facts.event_id)) {
       results.set(facts.event_id, { allow: false, reason: "held" });
@@ -336,10 +357,7 @@ export function authorizeEventsBatch(
       results.set(facts.event_id, { allow: false, reason: "missing_sensitivity" });
       continue;
     }
-    const label =
-      epoch !== 0 && bindingById.get(facts.event_id)?.source_key !== null
-        ? raiseSensitivity(original, sourceGrant?.policy.sensitivity_floor ?? "private")
-        : original;
+    const label = raiseSensitivity(original, floor);
     const known: ServableEvent = facts.classes === undefined ? { ...facts, classes } : facts;
     const decision = authorize(grant, { ...eventServable(known), sensitivity: label });
     results.set(

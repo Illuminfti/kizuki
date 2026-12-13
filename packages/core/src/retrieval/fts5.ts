@@ -408,7 +408,7 @@ export class Fts5RetrievalPort implements RetrievalPort {
         if (docs.length >= 10_000) {
           throw new PortError("config_invalid", "FTS rebuild exceeds 10000 documents", false);
         }
-        docs.push(structuredClone(validateRetrievalDoc(doc)));
+        docs.push(validateRetrievalDoc(doc));
       }
       this.assertOpen();
       options.signal?.throwIfAborted();

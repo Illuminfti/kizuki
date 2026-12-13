@@ -74,7 +74,7 @@ interface BrandedPrecomputedEvidence {
 export function assessLivePageEvidence(
   db: Database,
   page: CanonPage,
-  resolver?: CanonAuthorityResolver,
+  resolver?: Pick<CanonAuthorityResolver, "basis">,
   context?: ServeContext,
   historicalSnapshot = false,
   liveExternalEvent?: (id: string) => boolean,

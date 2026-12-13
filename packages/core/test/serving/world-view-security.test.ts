@@ -467,8 +467,20 @@ test("publication reprojection refreshes claim proofs without resetting the requ
 
 test("a grant narrowed after projection invalidates the baseline under current authority", async () => {
   const made = await setup(), priorView = baseline(made);
+  const latest = () => made.db.query<{ grant_epoch: number; n: number }, []>(
+    "SELECT grant_epoch, count(*) OVER () AS n FROM agent_audit WHERE tool='world_view' ORDER BY rowid DESC LIMIT 1",
+  ).get();
+  const originalCount = latest()?.n ?? 0;
+  if (made.reader.principal.kind !== "agent") throw new Error("expected reader");
+  const admitted = made.reader.principal.grant_epoch;
   const db = afterSnapshot(made.db, () => setGrant(made.db, "narrow-reader", { subjects: [] }));
-  expect(serveWorldView({ ...made.reader, db }, { ...concept(made), priorView }).data).toMatchObject({ result: REQUIRED });
+  const result = serveWorldView({ ...made.reader, db }, { ...concept(made), priorView });
+  expect(result.data).toMatchObject({ result: REQUIRED });
+  expect(result.quoted).toEqual([]);
+  expect(result.canon).toEqual([]);
+  // The result obeys the narrowed grant. The reservation still belongs to
+  // the grant in effect when the call was counted against its rate limit.
+  expect(latest()).toEqual({ grant_epoch: admitted, n: originalCount + 1 });
 });
 
 test("a claim retired after projection cannot publish its card or retained token", async () => {

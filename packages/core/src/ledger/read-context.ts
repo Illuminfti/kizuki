@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { openLedgerDirectory } from "../vault/canon-files";
 import { assertVaultControl } from "../vault/init";
 import { bindServingAudit } from "../serving/audit-capability";
-import { LEDGER_SCHEMA_VERSION } from "./db";
+import { LEDGER_SCHEMA_VERSION } from "../world/tables/versions";
 import { assertServableLedger } from "./integrity";
 import { LEDGER_BUSY_TIMEOUT_MS } from "./limits";
 import { manageDatabaseLifetime } from "./lifetime";

@@ -28,7 +28,7 @@ import {
   text,
 } from "./arguments";
 import { registerServingCacheTrimmer } from "./cache-registry";
-import { canonChunk, createPageReadAccess, eligible, excerptOf, loadCanon, ownerDbStampState, pageDecision } from "./canon";
+import { canonChunk, createPageReadAccess, eligible, excerptOf, ledgerSearchCanon, loadCanon, ownerDbStampState, pageDecision } from "./canon";
 import type { CanonIndex, CanonReadAccess } from "./canon";
 import { CanonAccessPhase } from "./canon-access";
 import { CanonicalQuoteCollector, eventsCitedByPages } from "./dedupe";
@@ -412,6 +412,52 @@ export interface SearchData {
   coverage?: Record<string, number>;
 }
 
+// A composed recall can await a model after search has sealed its own
+// envelope. Carry the exact page images in-process, before the V2 wire
+// projection replaces page IDs with opaque references.
+const recallImages = Symbol("recall pages");
+type RecallContext = ServeContext & { [recallImages]?: Map<string, string> };
+
+export function observeRecallSearch(ctx: ServeContext): {
+  context: ServeContext;
+  check: (count: number, remote?: readonly CanonChunk[]) => void;
+} {
+  const images = new Map<string, string>();
+  const context: RecallContext = { ...ctx, [recallImages]: images };
+  const changed = () => new ServeError("held", "canon changed during recall. Retry the request");
+  return {
+    context,
+    check(count, remote) {
+      if (count === 0) return;
+      if (remote ? ctx.principal.kind !== "owner" || remote.length !== count : images.size !== count) throw changed();
+      const index = loadCanon({ ...ctx, requestCanon: new Map() }, { read_only: true });
+      const grant = ctx.principal.grant;
+      const access = createPageReadAccess(index, grant);
+      const current = (path: string) => {
+        const page = index.byPath.get(path);
+        if (!page || !eligible(page)) throw changed();
+        const decision = pageDecision(index, grant, page, access);
+        if (!decision.allow) throw changed();
+        return { page, decision };
+      };
+      if (remote) {
+        // The running daemon supplies V1 owner chunks, with no private
+        // image witness. Reproduce the fields used for recall locally.
+        for (const prior of remote) {
+          const { page, decision } = current(prior.path);
+          const { excerpt, truncated } = excerptOf(page.body, LEDGER_EXCERPT, index.sourceContext);
+          const now = canonChunk(index, page, decision, excerpt, truncated, true);
+          if (now.page_id !== prior.page_id || now.title !== prior.title || now.excerpt !== prior.excerpt ||
+              now.sensitivity !== prior.sensitivity || now.taint !== prior.taint || now.authority !== prior.authority ||
+              JSON.stringify(now.sources) !== JSON.stringify(prior.sources)) throw changed();
+        }
+      } else {
+        for (const [path, hash] of images) if (current(path).page.contentHash !== hash) throw changed();
+      }
+    },
+  };
+}
+
 export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_SCHEMA>(
   ctx: ServeContext,
   args: SearchArgs | SearchArgsV2,
@@ -461,8 +507,9 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       const nominated = await retrievalCandidates(ctx, query, { ...base, ceiling: grant.ceiling }, { canon: LEDGER_EXCERPT, ...(fullText ? {} : { event: LEDGER_EXCERPT }) });
       // Re-read current canon and evidence only after the engine finishes.
       const deferOwnerScope = ctx.principal.kind === "owner" && ctx.selection === undefined;
-      const index = loadCanon(ctx, deferOwnerScope ? { read_only: true } : {});
-      base.excludePaths = [...index.holds];
+      const index = scope === "ledger" ? ledgerSearchCanon(ctx) : loadCanon(ctx, deferOwnerScope ? { read_only: true } : {});
+      // Ledger documents have an empty path. Only pages can be held by path.
+      if (scope !== "ledger") base.excludePaths = [...index.holds];
       const seen = new Set<string>();
       const narrowed = { ...grant, ...(types === undefined ? {} : { types }), ...(subjects === undefined ? {} : { subjects }), ...(window.since === undefined ? {} : { since: window.since }), ...(window.until === undefined ? {} : { until: window.until }) };
       const access = new CanonAccessPhase(index, narrowed);
@@ -478,7 +525,15 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       let canonIds: string[] | undefined;
       let canonPaths: string[] | undefined;
       let canonStamp: string | null;
-      if (deferOwnerScope) {
+      if (scope === "ledger") {
+        // Do not turn an event lookup into an authorization pass over every
+        // page. The lexical floor and provider kinds are restricted to events.
+        if (!deferOwnerScope) {
+          canonIds = [];
+          canonPaths = [];
+        }
+        canonStamp = null;
+      } else if (deferOwnerScope) {
         canonIds = undefined;
         canonPaths = undefined;
         canonStamp = visibleCanonStamp(ctx, narrowed, index, true);
@@ -549,7 +604,7 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       };
       runRankedLoop();
       const question = isQuestionQuery(query);
-      if (deferOwnerScope && question && authorizedCount(classified) === 0 && classified.withheld.length > 0) {
+      if (scope !== "ledger" && deferOwnerScope && question && authorizedCount(classified) === 0 && classified.withheld.length > 0) {
         const scopedCanon = cachedSearchCanonScope(index, narrowed, access);
         canonIds = scopedCanon.canonIds;
         canonPaths = scopedCanon.canonPaths;
@@ -643,7 +698,10 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
           }
         }
       }
+      const images = (ctx as RecallContext)[recallImages];
+      images?.clear();
       const canon = classified.canon.slice(0, rows).map(({ page, decision }) => {
+        images?.set(page.relPath, page.contentHash);
         const { excerpt, truncated } = excerptOf(page.body, LEDGER_EXCERPT, index.sourceContext);
         return canonChunk(index, page, decision, excerpt, truncated, true);
       });

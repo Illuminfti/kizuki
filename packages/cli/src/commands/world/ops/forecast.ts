@@ -1,5 +1,5 @@
-import { isWorldWireToken, type Forecast, type ForecastScores } from "@kizuki/core/world";
-import { coverageLine, temporalInput } from "./shared";
+import type { Forecast, ForecastScores } from "@kizuki/core/world";
+import { isWorldWireToken, coverageLine, temporalInput } from "./shared";
 import type { WorldCliOp } from "./types";
 const limitation="Fixed dependency-v1 heuristic: 0.25 if a supported prerequisite is due later; otherwise 0.5. Uncalibrated, no model, no execution authority. The 20-resolution reporting gate does not establish statistical sufficiency.";
 export const forecastCli:WorldCliOp<Forecast>={

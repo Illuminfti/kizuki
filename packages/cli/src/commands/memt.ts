@@ -1,27 +1,25 @@
-import { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { OWNER, listCanonPagesReport, serveSearch } from "@kizuki/core";
-import { createEngramEvidenceAuthorizer, listPurgedEventIds } from "@kizuki/core/internal";
+import type { Database } from "bun:sqlite";
+import { guardLedgerRead } from "../../../core/src/serving/audit-capability";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
 import {
   ENGRAM_ANSWER_VERDICTS, EXPERIENCE_OUTCOMES, ExperienceBank, MEMT_MODEL_FAMILIES,
   MEMT_PROTOCOL_VERSION, MEMT_SENSITIVITIES, MEMT_SNAPSHOT_FORMAT, MemTClient,
   MemTCustodyError, SnapshotCustodyRegistry, createMemtEngine, fuseHybridRecall,
-  isMemtSensitivity, loadMemtConfig, renderEngramBriefing, validateMemTSnapshotFile,
-  withinSensitivityCeiling,
+  isExperimentDomain, isMemtSensitivity, loadMemtConfig, recallExperiments, recallView, renderEngramBriefing, validateMemTSnapshotFile,
+  withinSensitivityCeiling, openReadOnlyRegistry, withReadOnlyBank, searchExperienceRegistry, HARNESS_EXPERIMENT_DOMAIN,
   type AnswerQuestionResult, type ConsolidateReport, type EngramAnswerVerdict,
-  type EngramQuestion, type EngramTrace, type ExperienceOutcome, type MemTCapabilities,
+  type EngramQuestion, type EngramTrace, type ExperienceOutcome, type HybridRecallResult, type MemTCapabilities,
   type MemTIdentity, type MemTModelFamily, type MemtEngine, type MemtSensitivity,
   type MemtSnapshotRecord, type MemtSnapshotTaintState, type System2EvidenceHit,
 } from "@kizuki/memt";
-import { UsageError, parseArguments } from "../args";
-type ParsedArgs = ReturnType<typeof parseArguments>;
+import { UsageError, type ParsedArguments as ParsedArgs } from "../args";
 import { withReadVault, type ReadVaultContext } from "../context";
 import { clean, errorText, jsonEnvelope } from "../output";
-import { BRIEFING_DEFAULT_CHARS } from "../memt-briefing";
-import { MEMT_SCHEMA, MEMT_SUBCOMMANDS, memtSubcommand } from "../option-schema";
-import { liveReadDaemon } from "./daemon-read";
-import type { CliIo, Command } from "./index";
+import { MEMT_SUBCOMMANDS, type MemtSubcommand } from "../option-schema";
+import { emitOk, parseCeiling, parseEnumOption, parseIntRange, runVault } from "./memt-entry";
+export { memtCommand } from "./memt-entry";
+import type { CliIo } from "./index";
 
 const TAINT_STATES = ["clean", "stale", "purged_invalidated"] as const;
 const ENGRAM_VERBS = ["add", "list", "search", "verify", "used", "standing", "trace", "link"] as const;
@@ -107,7 +105,7 @@ function readLocalMemtCounts(registryPath: string): {
       snapshotList: [],
     };
   }
-  const db = new Database(registryPath, { readonly: true });
+  const { db } = openReadOnlyRegistry(registryPath);
   try {
     const experiences = new ExperienceBank({ db });
     const snapshots = new SnapshotCustodyRegistry({ db });
@@ -163,33 +161,11 @@ export async function inspectMemtForDoctor(
   };
 }
 
-function parseIntRange(raw: string | undefined, fallback: number, min: number, max: number, flagName: string): number {
-  if (raw === undefined) return fallback;
-  const value = Number(raw);
-  if (!/^[0-9]+$/.test(raw) || !Number.isInteger(value) || value < min || value > max) {
-    throw new UsageError(`invalid ${flagName} (expected ${min}..${max})`);
-  }
-  return value;
-}
-
 function parseConfidenceOption(raw: string | undefined, flagName: string): number | undefined {
   if (raw === undefined) return undefined;
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0 || value > 1) throw new UsageError(`invalid ${flagName} (expected 0..1)`);
   return value;
-}
-
-function parseEnumOption<T extends string>(
-  raw: string | undefined,
-  allowed: readonly T[],
-  flagName: string,
-  fallback: T,
-): T {
-  if (raw === undefined) return fallback;
-  if (!(allowed as readonly string[]).includes(raw)) {
-    throw new UsageError(`invalid ${flagName} (expected ${allowed.join("|")})`);
-  }
-  return raw as T;
 }
 
 const parseCitationsOption = (raw: string | undefined): string[] =>
@@ -223,46 +199,18 @@ function latestEventWatermark(db: Database): string {
 
 const mapCoreSensitivity = (raw: unknown): MemtSensitivity => (isMemtSensitivity(raw) ? raw : "private");
 
-function withReadOnlyBank<T>(registryPath: string, read: (bank: ExperienceBank) => T): T {
-  const db = new Database(registryPath, { readonly: true });
-  try { return read(new ExperienceBank({ db })); } finally { db.close(); }
-}
-
 async function withEngine<T>(
   vaultPath: string,
   env: Record<string, string | undefined>,
   run: (engine: MemtEngine) => T | Promise<T>,
+  readOnly = false,
 ): Promise<T> {
-  const engine = createMemtEngine(vaultPath, { env });
+  const engine = createMemtEngine(vaultPath, { env, readOnly });
   try { return await run(engine); } finally { await engine.close(); }
-}
-
-const runVault = (io: CliIo, fn: (ctx: ReadVaultContext) => Promise<number>): Promise<number> =>
-  withReadVault(io, fn, { retrieval: "none" });
-
-function visibleEngram(bank: ExperienceBank, id: string, ceiling: MemtSensitivity): boolean {
-  const engram = bank.getExperience(id);
-  return engram !== null && withinSensitivityCeiling(engram.sensitivity, ceiling);
 }
 
 const traceTokens = (trace: EngramTrace): string =>
   `state=${trace.state} strength=${trace.strength.toFixed(2)} stability=${trace.stability.toFixed(2)} accessibility=${trace.accessibility.toFixed(2)} uses=${trace.useCount}`;
-
-function emitOk(
-  io: CliIo,
-  asJson: boolean,
-  payload: Record<string, unknown>,
-  renderText: () => void,
-  status: "ok" | "degraded" = "ok",
-  degraded?: readonly string[],
-): number {
-  if (asJson) {
-    io.out(jsonEnvelope("memt", status, payload, degraded ? { degraded: [...degraded] } : undefined));
-  } else {
-    renderText();
-  }
-  return 0;
-}
 
 function refuse(io: CliIo, asJson: boolean, payload: Record<string, unknown>, message: string): number {
   if (asJson) io.out(jsonEnvelope("memt", "error", payload));
@@ -294,25 +242,6 @@ function readEngramCounts(registryPath: string): EngramCounts {
     counts.capped = engrams.length === ENGRAM_COUNT_CAP || counts.open_questions === MAX_LISTED_QUESTIONS;
     return counts;
   });
-}
-
-function collectCanonSummaries(
-  vaultPath: string,
-  ceiling: MemtSensitivity,
-): { summaries: string[]; sourceIds: string[] } {
-  const summaries: string[] = [];
-  const sourceIds: string[] = [];
-  for (const page of listCanonPagesReport(vaultPath).pages.slice(0, 64)) {
-    if (!withinSensitivityCeiling(mapCoreSensitivity(page.data["sensitivity"]), ceiling)) continue;
-    const title = typeof page.data["title"] === "string" ? page.data["title"] : page.relPath;
-    const snippet = page.body.trim().slice(0, 400);
-    if (snippet.length > 0) summaries.push(`[Canon ${page.relPath}] ${title}: ${snippet}`);
-    const sources = page.data["sources"];
-    if (Array.isArray(sources)) {
-      for (const src of sources) if (typeof src === "string") sourceIds.push(src);
-    }
-  }
-  return { summaries, sourceIds };
 }
 
 function runStatus(io: CliIo, rest: string[], asJson: boolean): Promise<number> {
@@ -372,35 +301,79 @@ function runStatus(io: CliIo, rest: string[], asJson: boolean): Promise<number> 
   });
 }
 
-function runRecall(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean): Promise<number> {
+function readDomain(parsed: ParsedArgs): string | undefined {
+  const domain = parsed.options.get("--domain");
+  if (domain !== undefined && isExperimentDomain(domain) && domain !== HARNESS_EXPERIMENT_DOMAIN) {
+    throw new UsageError("use --domain harness-sim for experiments");
+  }
+  return domain;
+}
+
+async function memoryAuthorizerFactory(ctx: ReadVaultContext, writingSnapshot = false) {
+  const [{ createEngramEvidenceAuthorizer }, { OWNER }] = await Promise.all([
+    import("@kizuki/core/internal"), import("@kizuki/core"),
+  ]);
+  return () => {
+    const base = { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER };
+    const recall = createEngramEvidenceAuthorizer({ ...base, sourcePurpose: "recall" });
+    if (!writingSnapshot) return recall;
+    const derive = createEngramEvidenceAuthorizer({ ...base, sourcePurpose: "derive" });
+    return (candidate: Parameters<typeof recall>[0]) => recall(candidate) && derive(candidate);
+  };
+}
+
+/** Observe the selected store and ledger until the projection is ready
+ * for output. The registry reader checks its own file and SQLite commit. */
+function beginMemoryRead(ctx: ReadVaultContext, io: CliIo) {
+  const checkLedger = guardLedgerRead(ctx.db);
+  const config = loadMemtConfig(ctx.vaultPath, io.env);
+  return {
+    config,
+    finish() {
+      ctx.assertCurrent();
+      if (loadMemtConfig(ctx.vaultPath, io.env).registryPath !== config.registryPath) {
+        throw new Error("memory registry changed");
+      }
+      checkLedger();
+    },
+  };
+}
+
+async function memoryAuthorizer(ctx: ReadVaultContext) {
+  return (await memoryAuthorizerFactory(ctx))();
+}
+
+async function runRecall(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean): Promise<number> {
   if (rest.length !== 1 || !rest[0]?.trim()) throw new UsageError(MEMT_SUBCOMMANDS.recall.usage);
   const query = rest[0];
-  const domain = parsed.options.get("--domain");
+  const domain = readDomain(parsed);
   const scopeKey = parsed.options.get("--scope-key");
   const partitionKey = parsed.options.get("--partition");
-  const ceiling = parseEnumOption(parsed.options.get("--ceiling"), MEMT_SENSITIVITIES, "--ceiling", "private");
+  const ceiling = parseCeiling(parsed);
   const limit = parseIntRange(parsed.options.get("--limit"), 10, 1, 50, "--limit");
   const includeSynthesis = !parsed.flags.has("--no-synthesis");
+  const [{ liveReadDaemon }, { OWNER, serveSearch }, { observeRecallSearch }] =
+    await Promise.all([import("./daemon-read"), import("@kizuki/core"), import("@kizuki/core/internal")]);
   const daemon = liveReadDaemon(io);
 
   return withReadVault(
     daemon === undefined ? io : { ...io, vaultOverride: daemon.vaultPath },
     async (ctx) => {
+      const search = observeRecallSearch({
+        db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER,
+        ...(ctx.retrieval !== undefined ? { retrieval: ctx.retrieval } : {}),
+        ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}),
+      });
       const system2Hits: System2EvidenceHit[] = [];
+      let checkPages = (): void => {};
       const searchDegraded: string[] = [];
       try {
         const request = { query, scope: "all" as const, limit };
         const envelope =
           daemon === undefined
-            ? await serveSearch(
-                {
-                  db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER,
-                  ...(ctx.retrieval !== undefined ? { retrieval: ctx.retrieval } : {}),
-                  ...(ctx.retrievalUnavailable ? { retrievalUnavailable: ctx.retrievalUnavailable } : {}),
-                },
-                request,
-              )
+            ? await serveSearch(search.context, request)
             : await daemon.search(request);
+        checkPages = () => search.check(envelope.canon.length, daemon ? envelope.canon : undefined);
         for (const [index, chunk] of envelope.canon.entries()) {
           const sens = mapCoreSensitivity(chunk.sensitivity);
           if (!withinSensitivityCeiling(sens, ceiling)) continue;
@@ -426,12 +399,15 @@ function runRecall(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
       }
 
       ctx.assertCurrent();
-      const config = loadMemtConfig(ctx.vaultPath, io.env);
-      if (!existsSync(config.registryPath)) {
+      const { config, finish } = beginMemoryRead(ctx, io);
+      const experimental = domain === HARNESS_EXPERIMENT_DOMAIN;
+      if (!experimental && !existsSync(config.registryPath)) {
         const fused = fuseHybridRecall({
           system2Hits, experienceHits: [], sensitivityCeiling: ceiling,
           mode: "local-hybrid", degraded: searchDegraded, limit, rrfK: config.rrfK,
         });
+        checkPages();
+        finish();
         return emitOk(
           io, asJson, { subcommand: "recall", query, ceiling, ...fused },
           () => {
@@ -445,22 +421,14 @@ function runRecall(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
         );
       }
 
-      return withEngine(ctx.vaultPath, io.env, async (engine) => {
-        const purgedIds = listPurgedEventIds(ctx.db);
-        if (purgedIds.length > 0) engine.purgeSources(purgedIds);
-        const recalled = await engine.recall({
-          query, sensitivityCeiling: ceiling,
-          ...(domain !== undefined ? { domain } : {}),
-          ...(scopeKey !== undefined ? { scopeKey } : {}),
-          ...(partitionKey !== undefined ? { partitionKey } : {}),
-          system2Hits, limit, includeSynthesis,
-        });
-        ctx.assertCurrent();
+      const render = (recalled: HybridRecallResult, traceOf: (id: string) => EngramTrace | null) => {
+        checkPages();
         const allDegraded = [...new Set([...searchDegraded, ...recalled.degraded])];
         const traced = recalled.items.map((item) => ({
           item,
-          trace: item.experience === undefined ? null : engine.experiences.getTrace(item.experience.id),
+          trace: item.experience === undefined ? null : traceOf(item.experience.id),
         }));
+        finish();
         return emitOk(
           io, asJson,
           {
@@ -484,7 +452,33 @@ function runRecall(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
           allDegraded.length === 0 ? "ok" : "degraded",
           allDegraded,
         );
-      });
+      };
+      const input = {
+        query, sensitivityCeiling: ceiling, system2Hits, limit,
+        ...(scopeKey !== undefined ? { scopeKey } : {}),
+      };
+      if (experimental) {
+        const { result, traces } = recallExperiments(config.registryPath, {
+          ...input, rrfK: config.rrfK, allow: await memoryAuthorizer(ctx),
+        });
+        return render(result, id => traces.get(id) ?? null);
+      }
+      return withEngine(ctx.vaultPath, io.env, async (engine) => {
+        // A read withholds unavailable evidence. Physical purges belong to maintenance.
+        const revision = engine.registryRevision();
+        const refreshEvidence = await memoryAuthorizerFactory(ctx);
+        const recalled = await engine.recall({
+          ...input, includeSynthesis, allowEvidence: refreshEvidence(), refreshEvidence,
+          ...(domain !== undefined ? { domain } : {}),
+          ...(partitionKey !== undefined ? { partitionKey } : {}),
+        });
+        const finalAllow = refreshEvidence();
+        const traces = new Map(recalled.items.flatMap(({ experience }) => experience
+          ? [[experience.id, engine.experiences.getTrace(experience.id, undefined, finalAllow)] as const] : []));
+        engine.assertRecallCurrent(recalled, refreshEvidence());
+        if (engine.registryRevision() !== revision) throw new Error("memory changed during recall. Retry the request");
+        return render(recalled, id => traces.get(id) ?? null);
+      }, true);
     },
     { audit: daemon === undefined, retrieval: daemon === undefined ? "optional" : "none" },
   );
@@ -495,12 +489,15 @@ function runEngram(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
   if (action === undefined || !(ENGRAM_VERBS as readonly string[]).includes(action)) {
     throw new UsageError(MEMT_SUBCOMMANDS.engram.usage);
   }
-  const ceiling = parseEnumOption(parsed.options.get("--ceiling"), MEMT_SENSITIVITIES, "--ceiling", "private");
+  const ceiling = parseCeiling(parsed);
+
+  const visibility = { sensitivityCeiling: ceiling,
+    domain: parsed.options.get("--domain") ?? null, scopeKey: parsed.options.get("--scope-key") ?? null };
 
   if (action === "add") {
     if (expArgs.length !== 0) {
       throw new UsageError(
-        "memt engram add --domain D --condition C --recommendation R [--scope-key S] [--verification V] [--sensitivity L] [--outcome O] [--confidence N] [--citation REF] [--json]",
+        "memt engram add --domain D --condition C --recommendation R [--scope-key S] [--verification V|--verification-stdin] [--sensitivity L] [--outcome O] [--confidence N] [--citation REF] [--json]",
       );
     }
     const domain = parsed.options.get("--domain");
@@ -517,8 +514,9 @@ function runEngram(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
     const citations = parseCitationsOption(parsed.options.get("--citation"));
 
     return runVault(io, (ctx) =>
-      withEngine(ctx.vaultPath, io.env, (engine) => {
+      withEngine(ctx.vaultPath, io.env, async (engine) => {
         const recorded = engine.experiences.recordExperience({
+          allowEvidence:await memoryAuthorizer(ctx),
           domain, scope_key: scopeKey, sensitivity, condition, recommendation,
           ...(verification !== undefined ? { verification } : {}),
           outcome,
@@ -540,14 +538,16 @@ function runEngram(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
     const limit = parseIntRange(parsed.options.get("--limit"), 50, 1, 200, "--limit");
     const onlyUninternalized = parsed.flags.has("--uninternalized");
     return runVault(io, async (ctx) => {
-      const reg = loadMemtConfig(ctx.vaultPath, io.env).registryPath;
+      const { config: { registryPath: reg }, finish } = beginMemoryRead(ctx, io);
+      const allowEvidence = await memoryAuthorizer(ctx);
       const listed = !existsSync(reg)
         ? []
         : withReadOnlyBank(reg, (bank) => {
-            const filter = { ...(domain !== undefined ? { domain } : {}), sensitivityCeiling: ceiling, limit };
+            const filter = { allowEvidence, ...(domain !== undefined ? { domain } : {}), sensitivityCeiling: ceiling, limit };
             const list = onlyUninternalized ? bank.getUninternalizedExperiences(filter) : bank.listExperiences(filter);
-            return list.map((exp) => ({ ...exp, trace: bank.getTrace(exp.id) }));
+            return list.map((exp) => ({ ...exp, trace: bank.getTrace(exp.id, undefined, allowEvidence) }));
           });
+      finish();
       return emitOk(io, asJson, { subcommand: "experience.list", experiences: listed, total: listed.length }, () => {
         if (listed.length === 0) { io.out("0 engrams"); return; }
         for (const exp of listed) {
@@ -565,21 +565,17 @@ function runEngram(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
       throw new UsageError("memt engram search <query> [--domain D] [--scope-key S] [--ceiling L] [--limit N] [--json]");
     }
     const query = expArgs[0];
-    const domain = parsed.options.get("--domain");
+    const domain = readDomain(parsed);
     const scopeKey = parsed.options.get("--scope-key");
     const limit = parseIntRange(parsed.options.get("--limit"), 10, 1, 100, "--limit");
     return runVault(io, async (ctx) => {
-      const reg = loadMemtConfig(ctx.vaultPath, io.env).registryPath;
-      const hits = !existsSync(reg)
-        ? []
-        : withReadOnlyBank(reg, (bank) =>
-            bank.searchExperiences({
-              query, sensitivityCeiling: ceiling,
-              ...(domain !== undefined ? { domain } : {}),
-              ...(scopeKey !== undefined ? { scopeKey } : {}),
-              limit,
-            }),
-          );
+      const { config: { registryPath: reg }, finish } = beginMemoryRead(ctx, io);
+      const hits = searchExperienceRegistry(reg, {
+        query, sensitivityCeiling: ceiling, limit,
+        ...(domain !== undefined ? { domain } : {}),
+        ...(scopeKey !== undefined ? { scopeKey } : {}),
+      }, await memoryAuthorizer(ctx));
+      finish();
       return emitOk(io, asJson, { subcommand: "experience.search", query, hits }, () => {
         if (hits.length === 0) { io.out("0 hits"); return; }
         for (const hit of hits) {
@@ -591,7 +587,7 @@ function runEngram(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
 
   if (action === "verify") {
     if (expArgs.length !== 1 || expArgs[0] === undefined) {
-      throw new UsageError("memt engram verify <id> [--verification V] [--confidence N] [--citation REF] [--outcome O] [--json]");
+      throw new UsageError("memt engram verify <id> [--domain D --scope-key S] [--verification V|--verification-stdin] [--confidence N] [--citation REF] [--outcome O] [--json]");
     }
     const expId = expArgs[0];
     const verification = parsed.options.get("--verification");
@@ -601,20 +597,33 @@ function runEngram(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
     return runVault(io, async (ctx) => {
       const notFoundErr = () => refuse(io, asJson, { subcommand: "experience.verify", id: expId, error: "not_found" }, `engram not found: ${expId}`);
       if (!existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) return notFoundErr();
+      // Owner withdrawal is still available for an inaccessible note. It
+      // grants only an acknowledgement of the requested action.
+      const withdrawing = outcome === "superseded" && !addCitations.length &&
+        verification === undefined && confidence === undefined;
+      const allowEvidence = await memoryAuthorizer(ctx);
+      const checked = { ...visibility, allowEvidence };
       return withEngine(ctx.vaultPath, io.env, (engine) => {
         const markOpts = {
+          visibility:checked,
           ...(verification !== undefined ? { verification } : {}),
           ...(confidence !== undefined ? { confidence } : {}),
           ...(addCitations.length > 0 ? { addCitations } : {}),
         };
-        const updated = !visibleEngram(engine.experiences, expId, ceiling)
-          ? null
-          : outcome === "verified"
+        const updated = outcome === "verified"
             ? engine.experiences.markVerified(expId, markOpts)
             : engine.experiences.recordOutcome(expId, outcome, markOpts);
-        if (updated === null) return notFoundErr();
+        if (updated === null) {
+          // A normal update checks the original citations and any private
+          // support in the writer snapshot. Only the owner can still retire
+          // a held record. Never use that write as authority to disclose it.
+          if (!withdrawing || !engine.experiences.recordOutcome(expId, outcome, { visibility })) return notFoundErr();
+          return emitOk(io, asJson,
+            { subcommand: "experience.verify", experience: { id: expId, outcome } },
+            () => io.out(`verified id=${expId} outcome=${outcome}`));
+        }
         return emitOk(
-          io, asJson, { subcommand: "experience.verify", experience: updated },
+          io, asJson, { subcommand: "experience.verify", experience: recallView(updated) },
           () => io.out(`verified id=${updated.id} outcome=${updated.outcome} confidence=${updated.confidence.toFixed(2)} use_count=${updated.use_count}`),
         );
       });
@@ -625,15 +634,16 @@ function runEngram(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
     const rawIds = parsed.options.get("--ids");
     const rawSession = parsed.options.get("--session");
     if (expArgs.length !== 0 || rawIds === undefined || rawSession === undefined) {
-      throw new UsageError("memt engram used --ids ID[,ID...] --session KEY [--ceiling L] [--json]");
+      throw new UsageError("memt engram used --ids ID[,ID...] --session KEY [--domain D --scope-key S] [--ceiling L] [--json]");
     }
     const ids = parseIdsOption(rawIds);
     const sessionKey = parseSessionOption(rawSession);
     return runVault(io, async (ctx) => {
       const notFoundErr = () => refuse(io, asJson, { subcommand: "engram.used", ids, error: "not_found" }, "no engram matches --ids");
       if (!existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) return notFoundErr();
+      const allowEvidence = await memoryAuthorizer(ctx);
       return withEngine(ctx.vaultPath, io.env, (engine) => {
-        const used = engine.experiences.recordUse({ ids, sessionKey, sensitivityCeiling: ceiling });
+        const used = engine.experiences.recordUse({ ids, sessionKey, ...visibility, allowEvidence });
         if (used.unknown.length === ids.length) return notFoundErr();
         return emitOk(
           io, asJson,
@@ -656,8 +666,9 @@ function runEngram(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
     return runVault(io, async (ctx) => {
       const notFoundErr = () => refuse(io, asJson, { subcommand: "engram.standing", id, error: "not_found" }, `engram not found: ${id}`);
       if (!existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) return notFoundErr();
+      const allowEvidence = await memoryAuthorizer(ctx);
       return withEngine(ctx.vaultPath, io.env, (engine) => {
-        const trace = visibleEngram(engine.experiences, id, ceiling) ? engine.experiences.setStanding(id, on) : null;
+        const trace = engine.experiences.setStanding(id, on, new Date(), {...visibility,allowEvidence});
         if (trace === null) return notFoundErr();
         return emitOk(
           io, asJson, { subcommand: "engram.standing", id, standing: on, trace },
@@ -671,14 +682,12 @@ function runEngram(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
     const id = parsed.options.get("--id");
     if (expArgs.length !== 0 || id === undefined) throw new UsageError("memt engram trace --id ID [--ceiling L] [--json]");
     return runVault(io, async (ctx) => {
-      const reg = loadMemtConfig(ctx.vaultPath, io.env).registryPath;
+      const { config: { registryPath: reg }, finish } = beginMemoryRead(ctx, io);
+      const allowEvidence = await memoryAuthorizer(ctx);
       const found = !existsSync(reg)
         ? null
-        : withReadOnlyBank(reg, (bank) => {
-            if (!visibleEngram(bank, id, ceiling)) return null;
-            const trace = bank.getTrace(id);
-            return trace === null ? null : { trace, links: bank.linksOf(id, 20, ceiling) };
-          });
+        : withReadOnlyBank(reg, bank => bank.traceWithLinks(id, 20, {...visibility,allowEvidence}));
+      finish();
       if (found === null) return refuse(io, asJson, { subcommand: "engram.trace", id, error: "not_found" }, `engram not found: ${id}`);
       return emitOk(io, asJson, { subcommand: "engram.trace", id, ...found }, () => {
         const { trace, links } = found;
@@ -702,11 +711,9 @@ function runEngram(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
   return runVault(io, async (ctx) => {
     const notFoundErr = () => refuse(io, asJson, { subcommand: "engram.link", from, to, error: "not_found" }, "engram not found: --from or --to");
     if (!existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) return notFoundErr();
+    const allowEvidence = await memoryAuthorizer(ctx);
     return withEngine(ctx.vaultPath, io.env, (engine) => {
-      const linked =
-        visibleEngram(engine.experiences, from, ceiling) && visibleEngram(engine.experiences, to, ceiling)
-          ? engine.experiences.addLink({ sourceId: from, targetId: to, relation: linkRelation, formedBy: "cli" })
-          : null;
+      const linked = engine.experiences.addLink({ sourceId: from, targetId: to, relation: linkRelation, formedBy: "cli", visibility:{...visibility,allowEvidence} });
       if (linked === null) return notFoundErr();
       return emitOk(
         io, asJson, { subcommand: "engram.link", created: linked.created, link: linked.link },
@@ -720,22 +727,23 @@ function runQuestions(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boo
   if (rest.length !== 0) throw new UsageError(MEMT_SUBCOMMANDS.questions.usage);
   const scopeKey = parsed.options.get("--scope-key");
   const domain = parsed.options.get("--domain");
-  const ceiling = parseEnumOption(parsed.options.get("--ceiling"), MEMT_SENSITIVITIES, "--ceiling", "private");
+  const ceiling = parseCeiling(parsed);
   const limit = parseIntRange(parsed.options.get("--limit"), 5, 1, MAX_LISTED_QUESTIONS, "--limit");
 
   return runVault(io, async (ctx) => {
     let listed: EngramQuestion[] = [];
     let shown: EngramQuestion | null = null;
     if (existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) {
+      const allowEvidence = await memoryAuthorizer(ctx);
       await withEngine(ctx.vaultPath, io.env, (engine) => {
         listed = engine.openQuestions({
-          sensitivityCeiling: ceiling,
+          sensitivityCeiling: ceiling, allowEvidence,
           ...(scopeKey !== undefined ? { scopeKey } : {}),
           ...(domain !== undefined ? { domain } : {}),
           limit,
         });
         const first = listed[0];
-        shown = first === undefined ? null : engine.surfaceQuestion({ questionId: first.id, sensitivityCeiling: ceiling });
+        shown = first === undefined ? null : engine.surfaceQuestion({ questionId: first.id, sensitivityCeiling: ceiling, allowEvidence });
       });
     }
     const open = listed.map((q) => ({
@@ -768,16 +776,17 @@ function runAnswer(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
     throw new UsageError("--replacement-recommendation goes with --verdict changed, and only with it");
   }
   const sessionKey = parseSessionOption(rawSession);
-  const ceiling = parseEnumOption(parsed.options.get("--ceiling"), MEMT_SENSITIVITIES, "--ceiling", "private");
+  const ceiling = parseCeiling(parsed);
 
   return runVault(io, async (ctx) => {
     const notFoundErr = () => refuse(io, asJson, { subcommand: "answer", question: questionId, error: "not_found" }, `question not found: ${questionId}`);
     if (!existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)) return notFoundErr();
+    const allowEvidence = await memoryAuthorizer(ctx);
     return withEngine(ctx.vaultPath, io.env, (engine) => {
       let answered: AnswerQuestionResult;
       try {
         answered = engine.answerQuestion({
-          questionId,
+          questionId, allowEvidence,
           ...(text !== undefined ? { answer: text } : {}),
           ...(verdict !== undefined ? { verdict } : {}),
           ...(replacementRecommendation !== undefined ? { replacement: { recommendation: replacementRecommendation } } : {}),
@@ -810,8 +819,9 @@ function runAnswer(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolea
 
 function runDream(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean): Promise<number> {
   if (rest.length !== 0) throw new UsageError(MEMT_SUBCOMMANDS.dream.usage);
-  const ceiling = parseEnumOption(parsed.options.get("--ceiling"), MEMT_SENSITIVITIES, "--ceiling", "private");
+  const ceiling = parseCeiling(parsed);
   return runVault(io, async (ctx) => {
+    const { listPurgedEventIds } = await import("@kizuki/core/internal");
     const report: ConsolidateReport = existsSync(loadMemtConfig(ctx.vaultPath, io.env).registryPath)
       ? await withEngine(ctx.vaultPath, io.env, (engine) =>
           engine.consolidate({ purgedSourceRefs: listPurgedEventIds(ctx.db), sensitivityCeiling: ceiling }),
@@ -831,15 +841,18 @@ function runDream(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean
   });
 }
 
-function runBrief(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean): Promise<number> {
+async function runBrief(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean): Promise<number> {
   if (rest.length !== 0) throw new UsageError(MEMT_SUBCOMMANDS.brief.usage);
   const scopeKey = parsed.options.get("--scope-key");
   const domain = parsed.options.get("--domain");
-  const ceiling = parseEnumOption(parsed.options.get("--ceiling"), MEMT_SENSITIVITIES, "--ceiling", "private");
+  const ceiling = parseCeiling(parsed);
+  const [{ BRIEFING_DEFAULT_CHARS }, { createEngramEvidenceAuthorizer }, { OWNER }] = await Promise.all([
+    import("../memt-briefing"), import("@kizuki/core/internal"), import("@kizuki/core"),
+  ]);
   const maxChars = parseIntRange(parsed.options.get("--max-chars"), BRIEFING_DEFAULT_CHARS, 200, 20_000, "--max-chars");
 
   return runVault(io, async (ctx) => {
-    const reg = loadMemtConfig(ctx.vaultPath, io.env).registryPath;
+    const { config: { registryPath: reg }, finish } = beginMemoryRead(ctx, io);
     const allow = createEngramEvidenceAuthorizer(
       { db: ctx.db, vaultPath: ctx.vaultPath, principal: OWNER, sourcePurpose: "session" },
       OWNER,
@@ -851,10 +864,11 @@ function runBrief(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean
             ...(scopeKey !== undefined ? { scopeKey } : {}),
             ...(domain !== undefined ? { domain } : {}),
             maxChars,
-            allow,
+            allowEvidence: allow,
           }),
         )
       : renderEngramBriefing({ standing: [], recent: [], lessons: [], question: null }, maxChars);
+    finish();
     return emitOk(io, asJson, { subcommand: "brief", ...briefing }, () =>
       io.out(briefing.text.length === 0 ? "0 engrams" : briefing.text),
     );
@@ -866,14 +880,18 @@ function runSync(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean)
   const dryRun = parsed.flags.has("--dry-run");
   const domainFilter = parsed.options.get("--domain");
   const explicitPartition = parsed.options.get("--partition");
-  const ceiling = parseEnumOption(parsed.options.get("--ceiling"), MEMT_SENSITIVITIES, "--ceiling", "private");
+  const ceiling = parseCeiling(parsed);
   const minConfidence = parseConfidenceOption(parsed.options.get("--min-confidence"), "--min-confidence");
   const includeCanonSummaries = parsed.flags.has("--include-canon-summaries");
 
   return runVault(io, async (ctx) => {
     const config = loadMemtConfig(ctx.vaultPath, io.env);
-    const purgedIds = listPurgedEventIds(ctx.db);
-    const canon = includeCanonSummaries ? collectCanonSummaries(ctx.vaultPath, ceiling) : { summaries: [], sourceIds: [] };
+    const purgedIds = (await import("@kizuki/core/internal")).listPurgedEventIds(ctx.db);
+    const canon = includeCanonSummaries
+      ? (await import("@kizuki/core/internal")).collectCanonSummaries({
+          db: ctx.db, vaultPath: ctx.vaultPath, principal: (await import("@kizuki/core")).OWNER,
+        }, ceiling === "work" ? "public" : ceiling)
+      : { summaries: [], sourceIds: [] };
 
     const emitDryRun = (
       mode: string,
@@ -914,7 +932,9 @@ function runSync(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean)
               experiences: { purgedIds: [] as readonly string[], purgedCount: 0 },
             };
       const status = await engine.probe({ force: true });
+      const refreshEvidence = await memoryAuthorizerFactory(ctx, true);
       const pending = engine.experiences.getUninternalizedExperiences({
+        allowEvidence: refreshEvidence(),
         ...(domainFilter !== undefined ? { domain: domainFilter } : {}),
         sensitivityCeiling: ceiling,
         ...(minConfidence !== undefined ? { minConfidence } : {}),
@@ -950,7 +970,7 @@ function runSync(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean)
         results.push(
           await engine.internalizePartition({
             partitionKey: plan.partition_key,
-            domain: plan.domain,
+            domain: plan.domain, refreshEvidence,
             sensitivityCeiling: ceiling,
             ...(minConfidence !== undefined ? { minConfidence } : {}),
             ...(canon.summaries.length > 0 ? { summaryTexts: canon.summaries } : {}),
@@ -961,19 +981,47 @@ function runSync(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: boolean)
       }
       const experiencesInternalized = results.reduce((sum, item) => sum + item.experienceIds.length, 0);
       const tokensCommitted = results.reduce((sum, item) => sum + item.tokensCommitted, 0);
+      // Totals account for all committed work. Only the last successful
+      // write per partition can still be its registered generation.
+      const last = new Map(results.filter(item => item.internalized).map(item => [item.partitionKey, item]));
+      const checkLedger = guardLedgerRead(ctx.db);
+      const revision = engine.registryRevision();
+      const publications: Array<() => void> = [];
+      let changed = false;
+      const current = results.filter(item => {
+        if (!item.internalized) return true;
+        if (last.get(item.partitionKey) !== item) return false;
+        try {
+          const checkFiles = engine.assertSnapshotCurrent(item, ceiling, refreshEvidence);
+          if (!checkFiles) throw new Error("snapshot changed before publication");
+          publications.push(checkFiles);
+          return true;
+        } catch (error) {
+          if (!(error instanceof MemTCustodyError)) throw error;
+          changed = true;
+          return false;
+        }
+      });
+      // Validating a later partition can outlive a prior proof. Check the
+      // complete set again without awaiting or repeating any model work.
+      for (const checkFiles of publications) checkFiles();
+      if (engine.registryRevision() !== revision) throw new Error("memory changed during publication. Check snapshot status");
+      checkLedger();
+      if (changed && !asJson) io.err("degraded=snapshot-changed");
       return emitOk(
         io, asJson,
         {
           subcommand: "sync" as const, dry_run: false, mode: "native-gpu" as const, gpu_backend: "online" as const,
-          internalized: results.some((item) => item.internalized),
+          internalized: current.some((item) => item.internalized),
           experiences_internalized: experiencesInternalized,
           tokens_committed: tokensCommitted,
-          internalized_partitions: results,
+          internalized_partitions: current,
           purged,
         },
-        () => io.out(`mode=native-gpu internalized_experiences=${experiencesInternalized} tokens_committed=${tokensCommitted} partitions=${results.length}`),
+        () => io.out(`mode=native-gpu internalized_experiences=${experiencesInternalized} tokens_committed=${tokensCommitted} partitions=${current.length}`),
+        changed ? "degraded" : "ok", changed ? ["snapshot-changed"] : undefined,
       );
-    });
+    }, dryRun);
   });
 }
 
@@ -1030,17 +1078,16 @@ function runSnapshot(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: bool
           `snapshot partition not found: ${target}`,
         );
       }
-      const db = existsSync(config.registryPath) ? new Database(config.registryPath, { readonly: true }) : null;
+      const refreshEvidence = await memoryAuthorizerFactory(ctx);
+      const db = existsSync(config.registryPath) ? openReadOnlyRegistry(config.registryPath).db : null;
       try {
         const registry = db === null ? null : new SnapshotCustodyRegistry({ db });
         const results = candidates.map((record) => {
           const filePath = join(config.snapshotDir, record.snapshot_name);
           try {
-            registry?.assertLoadable(record.partition_key, {
-              allowStale: true,
-              ...(requiredCeiling !== undefined ? { requiredSensitivityCeiling: requiredCeiling } : {}),
-              filePath,
-            });
+            if (!registry) throw new Error("Missing snapshot registry");
+            const bound = registry.bindForRecall(record.partition_key, config.snapshotDir, requiredCeiling ?? "private", refreshEvidence);
+            if (bound.path !== filePath) throw new Error("Snapshot registration changed");
             const fileCheck = validateMemTSnapshotFile(filePath);
             return {
               partition_key: record.partition_key, snapshot_name: record.snapshot_name,
@@ -1076,24 +1123,35 @@ function runSnapshot(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: bool
   if (snapArgs.length !== 0) {
     throw new UsageError("memt snapshot export [--partition P] [--domain D] [--ceiling L] [--out PATH] [--name FILE] [--json]");
   }
-  const partitionKey = parsed.options.get("--partition") ?? parsed.options.get("--domain") ?? "default";
-  const domain = parsed.options.get("--domain") ?? partitionKey;
-  const ceiling = parseEnumOption(parsed.options.get("--ceiling"), MEMT_SENSITIVITIES, "--ceiling", "private");
+  const requiredDomain = readDomain(parsed);
+  if (requiredDomain !== undefined && (!requiredDomain.trim() || requiredDomain.trim() !== requiredDomain || isExperimentDomain(requiredDomain))) {
+    throw new UsageError("snapshot export needs a non-experiment domain");
+  }
+  const partitionKey = parsed.options.get("--partition") ?? requiredDomain ?? "default";
+  const domain = requiredDomain ?? partitionKey;
+  const ceiling = parseCeiling(parsed);
   const outPath = parsed.options.get("--out");
   const snapshotName = parsed.options.get("--name");
 
   return runVault(io, (ctx) =>
     withEngine(ctx.vaultPath, io.env, async (engine) => {
       try {
-        const purgedIds = listPurgedEventIds(ctx.db);
+        const purgedIds = (await import("@kizuki/core/internal")).listPurgedEventIds(ctx.db);
         if (purgedIds.length > 0) engine.purgeSources(purgedIds);
+        const refreshEvidence = await memoryAuthorizerFactory(ctx, true);
+        const bind = () => engine.snapshots.bindForRecall(
+          partitionKey, engine.config.snapshotDir, ceiling, refreshEvidence, requiredDomain,
+        );
+        // Refuse a conflicting alias before probing a model. Recheck the
+        // actual generation again before publication, including offline use.
+        if (requiredDomain !== undefined && engine.snapshots.getSnapshot(partitionKey)?.taint_state === "clean") bind();
         const status = await engine.probe({ force: true });
         let exportedPath: string | null = null;
         let record: MemtSnapshotRecord | null = null;
 
         if (status.mode === "native-gpu") {
           const syncRes = await engine.internalizePartition({
-            partitionKey, domain, sensitivityCeiling: ceiling,
+            partitionKey, domain, sensitivityCeiling: ceiling, refreshEvidence, requireDomainMatch: requiredDomain !== undefined,
             ...(snapshotName !== undefined ? { snapshotName } : {}),
             eventWatermark: latestEventWatermark(ctx.db),
           });
@@ -1102,15 +1160,7 @@ function runSnapshot(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: bool
             record = syncRes.snapshotRecord;
           }
         }
-        if (exportedPath === null) {
-          const existing = engine.snapshots.getSnapshot(partitionKey);
-          if (existing !== null) {
-            const candidatePath = join(engine.config.snapshotDir, existing.snapshot_name);
-            record = engine.snapshots.assertLoadable(partitionKey, { requiredSensitivityCeiling: ceiling, filePath: candidatePath });
-            exportedPath = candidatePath;
-          }
-        }
-        if (exportedPath === null || record === null) {
+        if (!exportedPath && !engine.snapshots.getSnapshot(partitionKey)) {
           const msg =
             status.mode === "native-gpu"
               ? `no experiences or existing snapshot available for partition '${partitionKey}'`
@@ -1118,13 +1168,11 @@ function runSnapshot(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: bool
           return refuse(io, asJson, { subcommand: "snapshot.export", partition_key: partitionKey, error: msg }, msg);
         }
 
-        let finalPath = exportedPath;
-        if (outPath !== undefined) {
-          finalPath = resolve(outPath);
-          mkdirSync(dirname(finalPath), { recursive: true, mode: 0o700 });
-          copyFileSync(exportedPath, finalPath);
-          chmodSync(finalPath, 0o600);
-        }
+        const bound = bind();
+        if (record && JSON.stringify(record) !== JSON.stringify(bound.record)) throw new Error("Snapshot changed");
+        record = bound.record;
+        const finalPath = outPath === undefined ? bound.path : resolve(outPath);
+        if (outPath !== undefined) bound.copyTo(finalPath);
         const validation = validateMemTSnapshotFile(finalPath);
         if (!validation.ok) {
           return refuse(
@@ -1207,30 +1255,19 @@ function runDeployCheck(io: CliIo, parsed: ParsedArgs, rest: string[], asJson: b
   });
 }
 
-export const memtCommand: Command = {
-  name: "memt",
-  usage: "memt <status|recall|engram|questions|answer|dream|brief|sync|snapshot|deploy-check> [options] [--json]",
-  summary:
-    "record, recall, reinforce and consolidate engrams, brief a session, and sync and verify snapshots in the MemT-1.0 native memory layer",
-  schema: MEMT_SCHEMA,
-  async run(io: CliIo, args: string[]): Promise<number> {
-    const parsed = parseArguments(args, { options: [...MEMT_SCHEMA.options], flags: [...MEMT_SCHEMA.flags] });
-    const [typed, ...rest] = parsed.positionals;
-    const subcommand = typed === undefined ? undefined : memtSubcommand(typed);
-    if (subcommand === undefined) throw new UsageError(this.usage);
-    const asJson = parsed.flags.has("--json");
-
-    switch (subcommand) {
-      case "status": return runStatus(io, rest, asJson);
-      case "recall": return runRecall(io, parsed, rest, asJson);
-      case "engram": return runEngram(io, parsed, rest, asJson);
-      case "questions": return runQuestions(io, parsed, rest, asJson);
-      case "answer": return runAnswer(io, parsed, rest, asJson);
-      case "dream": return runDream(io, parsed, rest, asJson);
-      case "brief": return runBrief(io, parsed, rest, asJson);
-      case "sync": return runSync(io, parsed, rest, asJson);
-      case "snapshot": return runSnapshot(io, parsed, rest, asJson);
-      case "deploy-check": return runDeployCheck(io, parsed, rest, asJson);
-    }
-  },
-};
+export function runMemtOperation(
+  io: CliIo, subcommand: MemtSubcommand, parsed: ParsedArgs, rest: string[], asJson: boolean,
+): Promise<number> {
+  switch (subcommand) {
+    case "status": return runStatus(io, rest, asJson);
+    case "recall": return runRecall(io, parsed, rest, asJson);
+    case "engram": return runEngram(io, parsed, rest, asJson);
+    case "questions": return runQuestions(io, parsed, rest, asJson);
+    case "answer": return runAnswer(io, parsed, rest, asJson);
+    case "dream": return runDream(io, parsed, rest, asJson);
+    case "brief": return runBrief(io, parsed, rest, asJson);
+    case "sync": return runSync(io, parsed, rest, asJson);
+    case "snapshot": return runSnapshot(io, parsed, rest, asJson);
+    case "deploy-check": return runDeployCheck(io, parsed, rest, asJson);
+  }
+}

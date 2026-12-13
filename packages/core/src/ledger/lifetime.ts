@@ -27,10 +27,15 @@ interface Ownership {
   readonly close: Database["close"];
   /** Insertion-ordered by SQL; more than one statement only under nested iteration. */
   readonly queries: Map<string, LiveStatement[]>;
+  /** Bun can implement query(sql) by calling the public prepare(sql). */
+  preparingQuery: boolean;
   /** Cached statements whose iterate() is wrapped, with the SQL that caches them. */
   readonly shared: WeakMap<LiveStatement, string>;
   /** Iterations in flight per cached statement. */
   readonly iterating: Map<LiveStatement, number>;
+  /** Prepared cursors need not belong to the query cache. A caller may
+   * reuse or finalize its statement after breaking out of iteration. */
+  readonly cursors: Set<WeakRef<LiveStatement>>;
   readonly abandoned: FinalizationRegistry<Iteration>;
   readonly statements: Set<WeakRef<LiveStatement>>;
   readonly seen: WeakSet<LiveStatement>;
@@ -45,7 +50,22 @@ export const QUERY_CACHE_LIMIT = 512;
 
 const SWEEP_FLOOR = 1024;
 
-function track(owner: Ownership, statement: LiveStatement): void {
+/** Autocommit alone does not exclude an old WAL snapshot. A partially
+ * stepped SELECT holds one even when Database.inTransaction is false.
+ * Only handles observed since open can attest to an idle statement set. */
+export function ledgerCursorsSettled(db: Database): boolean {
+  const owner = ownership.get(db);
+  if (!owner) return false;
+  for (const statement of owner.iterating.keys()) if (!statement.isFinalized) return false;
+  for (const ref of owner.cursors) {
+    const statement = ref.deref();
+    if (statement && !statement.isFinalized) return false;
+    owner.cursors.delete(ref);
+  }
+  return true;
+}
+
+function track(owner: Ownership, statement: LiveStatement, prepared: boolean): void {
   if (owner.seen.has(statement)) return;
   owner.seen.add(statement);
   // Finalized statements need no closing; dropping their references lets a
@@ -55,6 +75,7 @@ function track(owner: Ownership, statement: LiveStatement): void {
       const tracked = reference.deref();
       if (tracked !== undefined && !tracked.isFinalized) continue;
       owner.statements.delete(reference);
+      owner.cursors.delete(reference);
       if (tracked !== undefined) owner.collected.unregister(tracked);
     }
     owner.sweepAt = Math.max(SWEEP_FLOOR, owner.statements.size * 2);
@@ -62,6 +83,7 @@ function track(owner: Ownership, statement: LiveStatement): void {
   const reference = new WeakRef(statement);
   owner.statements.add(reference);
   owner.collected.register(statement, reference, statement);
+  observeIteration(owner, statement, reference, prepared);
 }
 
 function uncache(owner: Ownership, statement: LiveStatement): void {
@@ -88,9 +110,7 @@ function settle(owner: Ownership, iteration: Iteration, exhausted: boolean): voi
   statement.finalize();
 }
 
-function share(owner: Ownership, sql: string, statement: LiveStatement): void {
-  if (owner.shared.has(statement)) return;
-  owner.shared.set(statement, sql);
+function observeIteration(owner: Ownership, statement: LiveStatement, ref: WeakRef<LiveStatement>, owned: boolean): void {
   const iterate = statement.iterate as Iterate;
   function* run(this: LiveStatement, iteration: Iteration, params: unknown[]): Generator<unknown, void, undefined> {
     iteration.state = "running";
@@ -101,7 +121,55 @@ function share(owner: Ownership, sql: string, statement: LiveStatement): void {
       exhausted = true;
     } finally { settle(owner, iteration, exhausted); }
   }
+  // Bun leaves a prepared SELECT stepped after iterator.return(). Its
+  // caller still owns it and may reuse it instead of finalizing it. A
+  // successful get/all/values/raw/run resets just this statement. Install
+  // observers before callers can bind a callback. Cached queries follow
+  // settle() instead and never need these wrappers.
+  let stepped = false;
+  function reset(): void {
+    owner.cursors.delete(ref);
+    stepped = false;
+  }
+  if (owned) {
+    for (const method of ["get", "all", "values", "raw", "run"] as const) {
+      const consume = Reflect.get(statement, method);
+      if (typeof consume !== "function") continue;
+      Reflect.set(statement, method, function complete(this: LiveStatement) {
+        if (this !== statement) {
+          const receiver = Reflect.get(this, method);
+          if (receiver === complete) throw new TypeError("invalid statement receiver");
+          return Reflect.apply(receiver, this, arguments);
+        }
+        const result = arguments.length === 0 ? consume.call(this)
+          : arguments.length === 1 ? consume.call(this, arguments[0])
+          : Reflect.apply(consume, this, arguments);
+        if (stepped) reset();
+        return result;
+      });
+    }
+  }
+  function* prepared(this: LiveStatement, params: unknown[]): Generator<unknown, void, undefined> {
+    // A bind error before the first row starts no new cursor. A resumed
+    // iterator may step again after a separate consumer reset the same SQL.
+    for (const row of Reflect.apply(iterate, this, params)) {
+      if (!stepped) {
+        owner.cursors.add(ref);
+        stepped = true;
+      }
+      yield row;
+    }
+    if (stepped) reset();
+  }
   function sharedIterate(this: LiveStatement, ...params: unknown[]): Generator<unknown, void, undefined> {
+    // A method borrowed with call() steps the receiver, even when it
+    // belongs to a different connection. Its own observer must own the hold.
+    if (this !== statement) {
+      const receiver = this.iterate as Iterate;
+      if (receiver === sharedIterate) throw new TypeError("invalid statement receiver");
+      return Reflect.apply(receiver, this, params) as Generator<unknown, void, undefined>;
+    }
+    if (owned) return prepared.call(this, params);
     const iteration: Iteration = { statement: this, state: "pending" };
     const generator = Reflect.apply(run, this, [iteration, params]) as Generator<unknown, void, undefined>;
     owner.abandoned.register(generator, iteration, iteration);
@@ -120,11 +188,11 @@ export function manageDatabaseLifetime(db: Database): Database {
   const statements = new Set<WeakRef<LiveStatement>>();
   const state: Ownership = {
     prepare: db.prepare, query: db.query, close: db.close,
-    queries: new Map(), shared: new WeakMap(), iterating: new Map(),
+    preparingQuery: false, queries: new Map(), shared: new WeakMap(), iterating: new Map(), cursors: new Set(),
     // A collection callback has no caller to report to; close() finalizes anything left.
     abandoned: new FinalizationRegistry(iteration => { try { settle(state, iteration, false); } catch { /* close() retries */ } }),
     statements, seen: new WeakSet(),
-    collected: new FinalizationRegistry(reference => { statements.delete(reference); }),
+    collected: new FinalizationRegistry(reference => { statements.delete(reference); state.cursors.delete(reference); }),
     sweepAt: SWEEP_FLOOR,
   };
   ownership.set(db, state);
@@ -132,7 +200,7 @@ export function manageDatabaseLifetime(db: Database): Database {
     prepare: { configurable: true, writable: true, value: function prepare(this: Database, ...args: Parameters<Database["prepare"]>) {
       const owner = ownership.get(this);
       const statement = Reflect.apply(owner?.prepare ?? state.prepare, this, args) as LiveStatement;
-      if (owner !== undefined) track(owner, statement);
+      if (owner !== undefined && !owner.preparingQuery) track(owner, statement, true);
       return statement;
     } },
     query: { configurable: true, writable: true, value: function query(this: Database, sql: string) {
@@ -140,11 +208,17 @@ export function manageDatabaseLifetime(db: Database): Database {
       if (owner === undefined) return Reflect.apply(state.query, this, [sql]);
       const pool = owner.queries.get(sql);
       if (pool !== undefined) for (const cached of pool) if (!cached.isFinalized && !owner.iterating.has(cached)) return cached;
-      // Bun validates, and its own query() prepares through the tracked prepare above.
-      let statement = Reflect.apply(owner.query, this, [sql]) as LiveStatement;
-      // Bun may return its cached statement while an outer loop still iterates it.
-      if (owner.iterating.has(statement)) statement = this.prepare(sql) as LiveStatement;
-      share(owner, sql, statement);
+      // Track the result once, even when Bun goes through our prepare().
+      const previous = owner.preparingQuery;
+      let statement: LiveStatement;
+      owner.preparingQuery = true;
+      try {
+        statement = Reflect.apply(owner.query, this, [sql]) as LiveStatement;
+        // A nested query can hit the statement still used by its outer loop.
+        if (owner.iterating.has(statement)) statement = this.prepare(sql) as LiveStatement;
+      } finally { owner.preparingQuery = previous; }
+      track(owner, statement, false);
+      owner.shared.set(statement, sql);
       const live = pool?.filter(cached => !cached.isFinalized) ?? [];
       live.push(statement);
       owner.queries.delete(sql);
@@ -159,6 +233,7 @@ export function manageDatabaseLifetime(db: Database): Database {
       if (owner !== undefined) {
         owner.queries.clear();
         owner.iterating.clear();
+        owner.cursors.clear();
         for (const reference of owner.statements) {
           const statement = reference.deref();
           if (statement === undefined) { owner.statements.delete(reference); continue; }

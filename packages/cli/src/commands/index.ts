@@ -9,7 +9,7 @@ export interface CliIo {
   out(line: string): void;
   err(line: string): void;
   prompt(question: string, opts?: { secret?: boolean }): Promise<string>;
-  readStdin?(maxBytes: number): Promise<string>;
+  readStdin?(maxBytes: number, decoding?: "strict-utf8"): Promise<string>;
 }
 
 export interface CommandHelpSchema {
@@ -190,7 +190,7 @@ const memtCommand = lazy({
   name: "memt", usage: "memt <status|recall|engram|questions|answer|dream|brief|sync|snapshot|deploy-check> [options] [--json]",
   summary: "record, recall, reinforce and consolidate engrams, brief a session, and sync and verify snapshots in the MemT-1.0 native memory layer",
   schema: MEMT_SCHEMA,
-}, () => import("./memt").then((m) => m.memtCommand));
+}, () => import("./memt-entry").then((m) => m.memtCommand));
 
 const ontologyCommand = lazy({
   name: "ontology", usage: "ontology <status|compile|search|term|path|check|certify|export|import> [options] [--json]",

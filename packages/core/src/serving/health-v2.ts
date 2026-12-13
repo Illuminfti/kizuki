@@ -2,13 +2,15 @@ import { countClaims, countPendingRetrievalOps } from "../claims/store";
 import { listConnections } from "../ledger/connections";
 import { count } from "../ledger/ledger";
 import { tableExists } from "../ledger/schema";
+import { sourcePolicyEpoch, type SourceGrantLookup } from "../ledger/source-grants";
+import { createSourceGrantLookup } from "./ledger";
 import { loadConfiguredRetrieval } from "../retrieval/config";
 import { lastExtractedAt } from "../serve/doctor-extraction";
 import { extractBacklog } from "../serve/doctor-rails";
 import { EXTRACT_BACKLOG_CAP } from "../serve/types";
 import { authorizedEventSql } from "../world/policy-sql";
 import type { Sensitivity, Tool } from "../agents";
-import type { CanonIndex } from "./canon";
+import type { CanonOverview } from "./canon";
 import { asSensitivity, asTaint, eligible, isUnconstrainedOwnerGrant, loadCanon, pageDecision } from "./canon";
 import type { MemtHealthSnapshot, ServeContext } from "./types";
 
@@ -141,20 +143,26 @@ function readVectorLayer(ctx: ServeContext): HealthV2Data["vector_layer"] {
   };
 }
 
-function scopedPendingRetrievalOps(ctx: ServeContext, servablePageIds: readonly string[]): number {
+function scopedPendingRetrievalOps(
+  ctx: ServeContext, servablePageIds: readonly string[], verifySource: (key:string)=>void,
+): number {
   if (!tableExists(ctx.db, "retrieval_ops")) return 0;
   if (ctx.principal.kind === "owner") return countPendingRetrievalOps(ctx.db);
-  const permitted = authorizedEventSql(ctx);
+  const permitted = authorizedEventSql(ctx,true);
   const where = permitted.clauses.join(" AND ");
-  const eventPending = ctx.db.query<{ n: number }, (string | number)[]>(
-    `SELECT COUNT(*) AS n FROM retrieval_ops
-     WHERE state = 'pending'
-       AND doc_id LIKE 'event:%'
-       AND EXISTS (
-         SELECT 1 FROM events
-         WHERE events.event_id = substr(retrieval_ops.doc_id, 7) AND ${where}
-       )`,
-  ).get(...permitted.bindings)?.n ?? 0;
+  const bound = sourcePolicyEpoch(ctx.db)>0 && tableExists(ctx.db,"source_event_bindings");
+  const groups = ctx.db.query<{source_key:string|null; n:number},(string|number)[]>(
+    `SELECT ${bound ? "b.source_key" : "NULL"} AS source_key,count(*) AS n
+       FROM retrieval_ops op JOIN events ON events.event_id=substr(op.doc_id,7)
+       ${bound ? "LEFT JOIN source_event_bindings b ON b.event_id=events.event_id" : ""}
+      WHERE op.state='pending' AND op.doc_id LIKE 'event:%' AND ${where}
+      GROUP BY 1`,
+  ).iterate(...permitted.bindings);
+  let eventPending = 0;
+  for (const row of groups) {
+    if (row.source_key!==null) verifySource(row.source_key);
+    eventPending += row.n;
+  }
   const pagePending = servablePageIds.length === 0
     ? 0
     : (ctx.db.query<{ n: number }, [string]>(
@@ -169,8 +177,9 @@ function scopedPendingRetrievalOps(ctx: ServeContext, servablePageIds: readonly 
 export function buildHealthV2(
   ctx: ServeContext,
   viewSummary: ScopedViewSummary | null,
-  preloadedIndex?: CanonIndex,
+  preloadedIndex?: CanonOverview,
   precomputedServablePageIds?: readonly string[],
+  grantOf: SourceGrantLookup = createSourceGrantLookup(ctx.db),
 ): HealthV2Data {
   const index = preloadedIndex ?? loadCanon(ctx);
   const grant = ctx.principal.grant;
@@ -205,10 +214,18 @@ export function buildHealthV2(
       };
 
   const unrestricted = ctx.selection === undefined && isUnconstrainedOwnerGrant(ctx, grant);
-  const scope = unrestricted ? undefined : authorizedEventSql(ctx);
+  // Narrow type or selection probes can already use their own indexes.
+  // Preserve their plans and the source receipts witnessing a capped count.
+  const scope = unrestricted ? undefined : {
+    ...authorizedEventSql(ctx, true),
+    prefilterBindings: grant.types === null && ctx.selection === undefined,
+  };
+  const verifySource = (key:string) => {
+    if (grantOf(key)?.status !== "active") throw new Error("invalid backlog source");
+  };
   const backlog = {
-    extract_events: extractBacklog(ctx.db, EXTRACT_BACKLOG_CAP, undefined, scope),
-    pending_retrieval_ops: scopedPendingRetrievalOps(ctx, servablePageIds),
+    extract_events: extractBacklog(ctx.db, EXTRACT_BACKLOG_CAP, undefined, scope, scope ? verifySource : undefined),
+    pending_retrieval_ops: scopedPendingRetrievalOps(ctx, servablePageIds,verifySource),
   };
   if (backlog.extract_events >= EXTRACT_BACKLOG_CAP) counts.counts_capped = true;
   const rails = readRailsV2(ctx);

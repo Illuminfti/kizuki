@@ -523,14 +523,14 @@ describe("engrams over memt_experience, memt_recall and context_packet", () => {
       confidence: 0.9,
     });
 
-    // Distill a lesson from a fading engram that cites "event:ev_purged_lesson_src"
+    // Distill from a live source, then withdraw that exact evidence.
     const lessonSrcId = seedOld(engine, {
       domain: "kettle",
       sensitivity: "personal",
       condition: "source engram slated for lesson cascade purge",
       recommendation: "distill and then purge source",
       outcome: "observed",
-      citations: ["event:ev_purged_lesson_src"],
+      citations: ["event:" + running.eventId],
     });
     const pass = ok(await call(owner, "memt_experience", { action: "consolidate" }));
     expect(pass["purged"]).toBe(0);
@@ -563,7 +563,7 @@ describe("engrams over memt_experience, memt_recall and context_packet", () => {
     running.db.query(
       `INSERT INTO event_purges (receipt_id, event_id, connector_id, reason, purged_at)
        VALUES (?, ?, 'fixture', 'owner_erasure', '2026-10-02T00:02:00Z')`,
-    ).run("rcpt_purge_lsrc", "ev_purged_lesson_src");
+    ).run("rcpt_purge_lsrc", running.eventId);
 
     const secondPass = ok(await call(agent, "memt_experience", { action: "consolidate" }));
     expect(secondPass["purged"]).toBe(3);
@@ -680,4 +680,50 @@ describe("engrams over memt_experience, memt_recall and context_packet", () => {
     const futureMd = (futurePkt["data"] as { result: { data: { packetMd: string } } }).result.data.packetMd;
     expect(futureMd).not.toContain("live cited event guidance");
   });
+});
+
+for (const mode of ["list", "answer", "propose-only"] as const) {
+  test("question visibility and writes follow current evidence: "+mode, async () => {
+    const {running,engine}=liveWithEngine();
+    const client=await connect(running.agent("reader-private"),engine);
+    const id=seedOld(engine,{domain:"archive",sensitivity:"personal",condition:"suppress withdrawn message",
+      recommendation:"retain no stale prompt", outcome:"observed",citations:["event:"+running.eventId]});
+    engine.experiences.consolidate();
+    const question=engine.openQuestions({sensitivityCeiling:"private"}).find(q=>q.experienceId===id)!;
+    expect(question.surfacedCount).toBe(0);
+    if (mode==="propose-only") {
+      setGrant(running.db,"reader-private",{ceiling:"private",tools:["propose"]});
+    } else {
+      running.db.query("INSERT INTO event_purges(receipt_id,event_id,connector_id,reason,purged_at) VALUES ('q-held',?,'fixture','held',datetime('now'))").run(running.eventId);
+    }
+    const result=await call(client,"memt_experience",mode==="list" ? {action:"questions",limit:1} :
+      {action:"answer",id:question.id,answer:"This recommendation must not be stored if evidence has been withdrawn."});
+    if (mode==="list") expect(ok(result).questions).toEqual([]);
+    else expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("suppress withdrawn message");
+    expect(engine.openQuestions({sensitivityCeiling:"private"}).find(q=>q.id===question.id)?.surfacedCount).toBe(0);
+    expect(engine.experiences.searchExperiences({query:"withdrawn",sensitivityCeiling:"private"}).some(
+      hit=>hit.experience.recommendation.includes("must not be stored"))).toBe(false);
+  });
+}
+
+test("unavailable evidence never consumes the procedural packet quota", async () => {
+  const {running,engine}=liveWithEngine();
+  const client=await connect(running.owner(),engine);
+  const fields={domain:"fixture",scope_key:"general",sensitivity:"personal" as const, outcome:"observed" as const};
+  engine.experiences.recordExperience({...fields,condition:"fennel distant example across many independent systems",
+    recommendation:"read the living record",confidence:0.71});
+  const query = "fennel garlic thyme turnip";
+  for(let i=0;i<64;i++) engine.experiences.recordExperience({...fields,scope_key:"isolated-"+i,condition:query,recommendation:"fennel held "+i,
+    confidence:1,citations:["evt:held_context"]});
+  running.db.query("INSERT INTO event_purges(receipt_id,event_id,connector_id,reason,purged_at) VALUES ('ctx-held',?,'fixture','held',datetime('now'))").run("held_context");
+  const unfiltered=engine.experiences.searchExperiences({query,sensitivityCeiling:"private",outcomes:["verified","observed"],limit:12});
+  expect(unfiltered).toHaveLength(12);
+  expect(unfiltered.every(hit=>hit.experience.citations.includes("evt:held_context"))).toBe(true);
+  const response=await call(client,"context_packet",{purpose:"session",query,budget_tokens:2000});
+  expect(response.isError, response.content[0]?.text).toBeUndefined();
+  const packet=ok(response);
+  const text=(packet["data"] as {packet_md:string}).packet_md;
+  expect(text).not.toContain("fennel held");
+  expect(text).toContain("Do: read the living record");
 });

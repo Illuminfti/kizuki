@@ -202,9 +202,7 @@ export class LocalHttpEmbeddingPort implements EmbeddingPort {
     return this.resolved;
   }
 
-  countTokens(text: string): number {
-    return estimateTokens(text);
-  }
+  readonly countTokens = estimateTokens;
 
   embedQuery(texts: readonly string[]): Promise<Float32Array[]> {
     return this.enqueue(() => this.embedQueriesCached(texts));

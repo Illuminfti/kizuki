@@ -97,3 +97,23 @@ describe("canonicalizeRfc3339Utc", () => {
     expect(left! < "2026-06-01T17:00:00.000000001Z").toBe(true);
   });
 });
+
+test("compact UTC validation matches the offset grammar at every digit and calendar boundary", () => {
+  for (const utc of ["0001-01-01T00:00:00Z", "2000-02-29t23:59:60.999z", "2099-12-31T23:59:59.000Z"]) {
+    for (let i = 0; i < utc.length - 1; i++) {
+      for (const ch of ["0", "1", "3", "5", "6", "9", " ", "+", "-", "t", "z", "\n", "/", ":", "３", "\0", "\ud800"]) {
+        const sample = utc.slice(0, i) + ch + utc.slice(i + 1);
+        expect(isRfc3339(sample)).toBe(isRfc3339(sample.slice(0, -1) + "+00:00"));
+      }
+    }
+  }
+  for (let y = 0; y <= 9999; y++) {
+    const prefix = String(y).padStart(4, "0") + "-02-29T00:00:00";
+    const leap = y > 0 && y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+    expect(isRfc3339(prefix + "Z")).toBe(leap);
+    expect(isRfc3339(prefix + ".001z")).toBe(leap);
+  }
+  for (let i = 0; i < 10; ++i) {
+    expect(isRfc3339("2024-12-31t23:59:60." + "0".repeat(i) + "z")).toBe(i > 0);
+  }
+});

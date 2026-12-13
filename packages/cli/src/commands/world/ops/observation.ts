@@ -1,6 +1,6 @@
-import { isWorldWireToken, type Observation } from "@kizuki/core/world";
+import type { Observation } from "@kizuki/core/world";
 import { clean } from "../../../output";
-import { KNOWN_OPTIONS, KNOWN_BOUNDS, temporalInput } from "./shared";
+import { isWorldWireToken, KNOWN_OPTIONS, KNOWN_BOUNDS, temporalInput } from "./shared";
 import type { WorldCliOp } from "./types";
 export const observationCli: WorldCliOp<Observation> = {
   usage: "--admission TOKEN | --observation TOKEN",

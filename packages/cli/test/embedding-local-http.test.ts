@@ -8,7 +8,7 @@ import {
 } from "../../embed-local-http/test/semantic";
 import { startFakeServer } from "../../embed-local-http/test/helpers";
 import type { FakeServer } from "../../embed-local-http/test/helpers";
-import { openVaultDb } from "../src/context";
+import { openVaultDb } from "../src/open-vault-db";
 import { openConfiguredRetrieval } from "../src/retrieval-runtime";
 import { recordedPage } from "../../core/test/helpers/recorded-page";
 import { createHelpers, fixtureConsent } from "./helpers";

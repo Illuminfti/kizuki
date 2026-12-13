@@ -288,7 +288,7 @@ test('browser owner enrollment uses native SignInIo with false TTY flags and ret
         await host.close();
     }
 });
-import { accept, applyCanonWrite, createBudgetTracker, insertClaim, resolveTarget } from '@kizuki/core';
+import { accept, applyCanonWrite, createBudgetTracker, insertClaim, registerConnection, resolveTarget, revokeSourceGrant, setSourceGrant } from '@kizuki/core';
 import { openLedger } from '@kizuki/core/testing';
 import { existsSync } from 'node:fs';
 test('app activity and undo route through the existing native receipted writer', async () => {
@@ -441,6 +441,9 @@ test('memt_status and memt_experiences stay strictly read-only on an untouched v
         });
         const initialExp = await call('memt_experiences', {});
         expect(initialExp).toEqual({ ok: true, data: { experiences: [], domains: [], truncated: false, mode: 'list' } });
+        expect(await call('memt_experiences', { query: 'needle' })).toEqual({
+            ok: true, data: { experiences: [], domains: [], truncated: false, mode: 'search' },
+        });
         // Strictly read-only: inspecting an untouched vault must never create registry.sqlite.
         expect(existsSync(registryPath)).toBe(false);
         const serialized = JSON.stringify([initialStatus, initialExp]);
@@ -448,7 +451,19 @@ test('memt_status and memt_experiences stay strictly read-only on an untouched v
             expect(serialized).not.toContain(leaked);
         }
 
-        // Seed synthetic experiences and snapshot custody records.
+        // A visible event citation must resolve in the live ledger.
+        const ledger = openLedger(join(setup.vault, '.kizuki', 'kizuki.db'));
+        let citation: string;
+        try {
+            const at = '2026-11-25T10:00:00Z';
+            const event = accept(ledger, {
+                schema: 'kizuki.event/v1', connector_id: 'synthetic', source_record_id: 'canary-drill',
+                kind: 'note', occurred_at: at, observed_at: at, text: 'Synthetic canary rollback drill',
+                sensitivity_hint: 'public', deleted: false, subjects: [], attachments: [], metadata: {},
+            });
+            if (event.status !== 'stored') throw Error('fixture event refused');
+            citation = 'event:' + event.event.event_id;
+        } finally { ledger.close(); }
         const memtDb = openMemtRegistryDb(registryPath);
         try {
             const bank = new ExperienceBank({ db: memtDb });
@@ -462,7 +477,7 @@ test('memt_status and memt_experiences stay strictly read-only on an untouched v
                 verification: 'Verified across two staging drills',
                 outcome: 'verified',
                 confidence: 0.94,
-                citations: ['event:syn-1'],
+                citations: [citation],
             });
             bank.recordExperience({
                 domain: 'testing',
@@ -486,7 +501,7 @@ test('memt_status and memt_experiences stay strictly read-only on an untouched v
             bank.recordExperience({
                 domain: 'harness-sim',
                 scope_key: 'sim-workspace',
-                sensitivity: 'work',
+                sensitivity: 'private',
                 condition: 'canary rollback',
                 recommendation: 'synthetic project evidence',
                 outcome: 'verified',
@@ -494,7 +509,7 @@ test('memt_status and memt_experiences stay strictly read-only on an untouched v
             custody.registerSnapshot({
                 partition_key: 'default',
                 sensitivity_ceiling: 'work',
-                source_ids: ['event:syn-1'],
+                source_ids: [citation],
                 snapshot_name: 'snap-default-v1.safetensors',
                 identity_sha256: 'a'.repeat(64),
                 event_watermark: '2026-11-25T10:00:00.000Z',
@@ -533,6 +548,7 @@ test('memt_status and memt_experiences stay strictly read-only on an untouched v
         expect(publicOnly.ok).toBe(true);
         expect(publicOnly.data.experiences).toHaveLength(1);
         expect(publicOnly.data.experiences[0].domain).toBe('deploy');
+        expect(publicOnly.data.experiences[0].citations).toEqual([citation]);
         expect(publicOnly.data.domains).toEqual(['deploy']);
 
         const verifiedOnly = await call('memt_experiences', { outcome: 'verified' });
@@ -553,6 +569,60 @@ test('memt_status and memt_experiences stay strictly read-only on an untouched v
     } finally {
         await host.close();
     }
+});
+
+test.each(['list', 'search'])('memt_experiences %s checks live evidence before limiting rows, domains and links', async mode => {
+    const setup = h.tempVault();
+    const host = createAppHost({ env: setup.env, vaultOverride: setup.vault, stdinIsTTY: false, stdoutIsTTY: false, stderrIsTTY: false, out() {}, err() {}, prompt: async () => '' });
+    const read = async (domain?: string) => {
+        const body = JSON.stringify({ query: mode === 'search' ? 'needle' : '', domain, limit: 1 });
+        const response = await host.handle(new Request('http://127.0.0.1/app/v1/memt_experiences', { method: 'POST', body }));
+        expect(response.status).toBe(200);
+        return (await response.json() as any).data;
+    };
+    const ledger = openLedger(join(setup.vault, '.kizuki', 'kizuki.db'));
+    const db = openMemtRegistryDb(defaultMemtRegistryPath(setup.vault));
+    try {
+        const source_key = '01HZY000000000000000000001';
+        registerConnection(ledger, 'synthetic', source_key);
+        const grant = setSourceGrant(ledger, {
+            source_key, expected_revision: 0, operation_id: 'fixture-grant',
+            policy: { ...policy, purposes: ['capture', 'recall'] },
+        });
+        const bank = new ExperienceBank({ db });
+        const record = (domain: string, citations: string[]) => bank.recordExperience({
+            domain, citations, scope_key: 'sim-fixture', sensitivity: 'private', condition: 'needle',
+            recommendation: 'Synthetic note', now: '2026-11-25T00:00:00Z',
+        }).experience.id;
+        const live = bank.recordExperience({
+            domain: 'visible', scope_key: 'live', sensitivity: 'private',
+            condition: 'Older needle in a longer ordinary note', recommendation: 'Keep this note visible',
+            now: '2026-11-24T00:00:00Z',
+        }).experience.id;
+        // More than the domain limit and the lexical candidate limit sort ahead of the visible row.
+        for (let i = 0; i < 65; i++) {
+            const id = record('expired-' + i, ['source:' + source_key]);
+            if (i === 0) bank.addLink({ sourceId: live, targetId: id, relation: 'supports', formedBy: 'fixture' });
+        }
+        record('missing', ['event:unknown']);
+        // Older imports may predate canonical domain validation.
+        const legacy = record('harness-sim', []);
+        db.query("UPDATE experiences SET domain = 'Harness-Sim' WHERE id = ?").run(legacy);
+        db.query("UPDATE experiences SET citations_json = '[42]' WHERE id = ?").run(record('malformed', []));
+        const versions = () => [db, ledger].map(conn => conn.query<{ data_version: number }, []>('PRAGMA data_version').get()!.data_version);
+        const before = versions();
+        expect((await read('expired-0')).experiences[0].trace.link_count).toBe(1);
+        revokeSourceGrant(ledger, { source_key, expected_revision: grant.revision, operation_id: 'fixture-revoke' });
+
+        const result = await read();
+        expect(result).toMatchObject({ mode, truncated: false, domains: ['visible'], experiences: [{ id: live, trace: { link_count: 0 } }] });
+        expect('score' in result.experiences[0]).toBe(mode === 'search');
+        expect('created_at' in result.experiences[0]).toBe(false);
+        for (const hidden of ['expired-0', 'missing', 'malformed', 'Harness-Sim']) {
+            expect(await read(hidden)).toEqual({ mode, truncated: false, domains: ['visible'], experiences: [] });
+        }
+        expect(versions()).toEqual(before);
+    } finally { db.close(); ledger.close(); await host.close(); }
 });
 
 test('memt_experiences pushes outcome filters into SQL past 250 newer rows, aligns search and list on superseded rows, and fails closed on corrupt registry', async () => {

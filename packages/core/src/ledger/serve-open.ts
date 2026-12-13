@@ -2,14 +2,14 @@ import { Database } from "bun:sqlite";
 import { initAgents } from "../agents/schema";
 import { initGraph } from "../graph/schema";
 import { initSearch } from "../search/schema";
-import { SOURCE_BACKFILL_SCHEMA_VERSION } from "../world/tables/versions";
+import { LEDGER_SCHEMA_VERSION } from "../world/tables/versions";
 import { ensureLedgerSchema } from "./db";
 import { assertServableLedger } from "./integrity";
 import { manageDatabaseLifetime } from "./lifetime";
 import { LEDGER_BUSY_TIMEOUT_MAX_MS, LEDGER_BUSY_TIMEOUT_MS } from "./limits";
 import { configureLedgerWalLifecycle } from "./wal-lifecycle";
 
-export const LEDGER_SCHEMA_VERSION = SOURCE_BACKFILL_SCHEMA_VERSION;
+export { LEDGER_SCHEMA_VERSION };
 
 const WRITER_CACHE_SIZE_KIB = -16_384;
 const SERVING_CACHE_SIZE_KIB = -8_192;

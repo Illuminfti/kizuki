@@ -1,4 +1,4 @@
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdirSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { countRetrievalDocuments, readRetrievalDocuments, rebuildRetrieval } from "../../src/retrieval/rebuild";
@@ -17,7 +17,8 @@ import { validEvent } from "../fixtures";
 import type { RetrievalDoc, RetrievalPort, RetrievalQuery } from "../../src/contracts/retrieval";
 import type { Fixture } from "../serving/helpers";
 import { tryWriteFlock } from "../../src/serve/flock";
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
+import { searchDb, storedEvent, tempVault } from "../search/helpers";
 import { createFts5RetrievalPort, FTS5_RETRIEVAL_DESCRIPTOR } from "../../src/retrieval";
 import { temporaryPortContext } from "../contracts/fixtures";
 let fixture: Fixture | undefined;
@@ -129,6 +130,129 @@ test("the default rebuild reconstructs its existing lexical floor", async () => 
   expect(result).toMatchObject({ backend: "sqlite-floor", floor_documents: actual });
 });
 
+
+test("full lexical repair regenerates damaged postings without replacing exact FTS content", async () => {
+  const source = searchDb();
+  const vault = tempVault();
+  const stale = "phantomterm stale copy";
+  const fresh = "correctterm fresh copy";
+  try {
+    storedEvent(source, "lexical-repair", { text: fresh });
+    const before = await rebuildRetrieval(source, vault.path);
+    source.query("UPDATE search_docs SET body=?").run(stale);
+    // Simulate damaged postings in a disposable copy. The phrase is stored
+    // once as plain text, separately from its tokenized index entries.
+    const image = source.serialize();
+    const offset = image.indexOf(stale);
+    expect(offset).toBeGreaterThan(0);
+    expect(image.lastIndexOf(stale)).toBe(offset);
+    expect(image.write(fresh, offset)).toBe(Buffer.byteLength(stale));
+    const db = Database.deserialize(image);
+    const writes = spyOn(db, "exec");
+    try {
+      const hits = (word: string) => db.query("SELECT rowid FROM search_docs WHERE search_docs MATCH ?").all(word);
+      expect(db.query("SELECT body FROM search_docs").get()).toEqual({ body: fresh });
+      expect(hits("phantomterm")).toHaveLength(1);
+      expect(hits("correctterm")).toEqual([]);
+      const original = snapshotSearch(db);
+      db.exec(`CREATE TEMP TRIGGER abort_stamp BEFORE UPDATE ON derived_meta WHEN NEW.layer='search'
+               BEGIN SELECT RAISE(ABORT, 'synthetic stamp failure'); END`);
+      await expect(rebuildRetrieval(db, vault.path)).rejects.toThrow("synthetic stamp failure");
+      expect(snapshotSearch(db)).toEqual(original);
+      expect(hits("phantomterm")).toHaveLength(1);
+      expect(hits("correctterm")).toEqual([]);
+      db.exec("DROP TRIGGER abort_stamp");
+      const after = await rebuildRetrieval(db, vault.path);
+      expect(after.generation).not.toBe(before.generation);
+      expect(hits("phantomterm")).toEqual([]);
+      expect(hits("correctterm")).toHaveLength(1);
+      db.exec("INSERT INTO search_docs(search_docs, rank) VALUES ('integrity-check', 1)");
+      expect(writes.mock.calls.some(([sql]) => sql === "DELETE FROM search_docs")).toBe(false);
+    } finally {
+      writes.mockRestore();
+      db.close();
+    }
+  } finally {
+    source.close();
+    vault.dispose();
+  }
+});
+
+test("full lexical repair removes orphaned postings when FTS content is missing", async () => {
+  const source = searchDb();
+  const vault = tempVault();
+  try {
+    storedEvent(source, "lexical-orphan", { text: "correctterm" });
+    await rebuildRetrieval(source, vault.path);
+    source.exec("UPDATE search_docs SET body='phantomterm'");
+    // Restore only the empty content page in a disposable one-row image.
+    // The FTS index still contains the original row's postings and sizes.
+    const image = source.serialize();
+    const { rootpage } = source.query<{ rootpage: number }, []>(
+      "SELECT rootpage FROM main.sqlite_schema WHERE name='search_docs_content'",
+    ).get()!;
+    const { page_size } = source.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+    source.exec("DELETE FROM search_docs");
+    const start = (rootpage - 1) * page_size;
+    source.serialize().copy(image, start, start, start + page_size);
+    const db = Database.deserialize(image);
+    try {
+      const hits = (word: string) => db.query("SELECT rowid FROM search_docs WHERE search_docs MATCH ?").all(word);
+      expect(db.query("SELECT rowid FROM search_docs").all()).toEqual([]);
+      expect(hits("phantomterm")).toEqual([{ rowid: 1 }]);
+      await rebuildRetrieval(db, vault.path);
+      expect(hits("phantomterm")).toEqual([]);
+      expect(hits("correctterm")).toEqual([{ rowid: 1 }]);
+      db.exec("INSERT INTO search_docs(search_docs, rank) VALUES ('integrity-check', 1)");
+    } finally {
+      db.close();
+    }
+  } finally {
+    source.close();
+    vault.dispose();
+  }
+});
+
+test("full lexical repair restores exact rowids, missing, extra, swapped and stale content", async () => {
+  fixture = await serveFixture();
+  const { db, vaultPath } = fixture;
+  await rebuildRetrieval(db, vaultPath);
+  const rows = () => db.query("SELECT rowid, * FROM search_docs ORDER BY rowid").all();
+  const original = rows();
+  const damage = [
+    "DELETE FROM search_docs WHERE rowid=1",
+    "INSERT INTO search_docs(rowid,doc_id,body) VALUES (-1,'stray','phantomterm')",
+    "UPDATE search_docs SET rowid=9007199254740993 WHERE rowid=1",
+    "UPDATE search_docs SET doc_id=(SELECT d.doc_id FROM search_documents d WHERE d.rowid=3-search_docs.rowid) WHERE rowid IN (1,2)",
+    "UPDATE search_docs SET provenance='[]',path='changed',subjects=NULL WHERE rowid=1",
+    "UPDATE search_docs SET body=CAST(body AS BLOB) WHERE rowid=1",
+    "UPDATE search_docs SET title='stale' WHERE rowid=1; UPDATE search_documents SET title='stale' WHERE rowid=1",
+  ];
+  for (const sql of damage) {
+    db.exec(sql);
+    expect(rows()).not.toEqual(original);
+    await rebuildRetrieval(db, vaultPath, undefined, { layer: "search" });
+    expect(rows()).toEqual(original);
+    expect(db.query("SELECT rowid, * FROM search_documents ORDER BY rowid").all()).toEqual(original);
+    db.exec("INSERT INTO search_docs(search_docs, rank) VALUES ('integrity-check', 1)");
+  }
+});
+
+test("full lexical repair rolls back content, postings and generation on a failed stamp", async () => {
+  fixture = await serveFixture();
+  const { db, vaultPath } = fixture;
+  await rebuildRetrieval(db, vaultPath);
+  db.exec("UPDATE search_docs SET body='phantomterm' WHERE rowid=1");
+  const original = snapshotSearch(db);
+  db.exec(`CREATE TEMP TRIGGER abort_stamp BEFORE UPDATE ON derived_meta WHEN NEW.layer='search'
+           BEGIN SELECT RAISE(ABORT, 'synthetic stamp failure'); END`);
+  await expect(rebuildRetrieval(db, vaultPath)).rejects.toThrow("synthetic stamp failure");
+  expect(snapshotSearch(db)).toEqual(original);
+  expect(db.query("SELECT rowid FROM search_docs WHERE search_docs MATCH 'phantomterm'").all()).toEqual([{ rowid: 1 }]);
+  db.exec("DROP TRIGGER abort_stamp");
+  await rebuildRetrieval(db, vaultPath);
+  expect(db.query("SELECT rowid FROM search_docs WHERE search_docs MATCH 'phantomterm'").all()).toEqual([]);
+});
 
 test("selected port reports its validated corpus including readable claims separately from floor rows", async () => {
   fixture = await serveFixture();

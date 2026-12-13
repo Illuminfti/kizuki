@@ -8,9 +8,9 @@
  */
 export const TOKENIZER_ID = "kizuki:utf8-bytes-v1";
 
-export function estimateTokens(text: string): number {
-  return Buffer.byteLength(text, "utf8");
-}
+// Keep the built-in function identity. Retrieval can safely specialize
+// this exact counter without making assumptions about a tokenizer ID.
+export const estimateTokens: (text: string) => number = Buffer.byteLength;
 
 /** The longest Unicode-safe prefix that fits the byte budget. */
 export function truncateToTokens(text: string, budget: number): string {

@@ -1,7 +1,6 @@
-import { isWorldWireToken } from "@kizuki/core/world";
 import type { HistoryPage } from "@kizuki/core/world";
 import { clean } from "../../../output";
-import { KNOWN_OPTIONS, KNOWN_BOUNDS, temporalInput, coverageLine } from "./shared";
+import { isWorldWireToken, KNOWN_OPTIONS, KNOWN_BOUNDS, temporalInput, coverageLine } from "./shared";
 import type { WorldCliOp } from "./types";
 export const historyCli: WorldCliOp<HistoryPage> = {
   usage: "--ref TOKEN [--known-at TIME | --snapshot TOKEN] [--valid-at TIME] [--prior-view TOKEN]",

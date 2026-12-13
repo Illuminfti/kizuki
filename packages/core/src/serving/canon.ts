@@ -21,6 +21,7 @@ import { eventIdFromReference } from "../retrieval/ids";
 import { isHeld } from "../ledger/purge";
 import { tableExists } from "../ledger/schema";
 import {
+  canonAdmissionFailures,
   createCanonPageCache,
   isLiveCanonPage,
   listCanonPagesReport,
@@ -53,6 +54,9 @@ export interface CanonIndex {
   withheld: SkippedPage[];
 }
 
+/** Membership and durable holds only. No authority tier is exposed by this view. */
+export type CanonOverview = Omit<CanonIndex, "authority" | "byId" | "byPath">;
+
 export { sensitivity as asSensitivity };
 
 /** A frontmatter value only when it is a string; every other shape is absent. */
@@ -61,7 +65,7 @@ export function stringField(page: CanonPage, key: string): string | null {
   return typeof value === "string" ? value : null;
 }
 
-/** RFC 0002 §10.5: a page carries `clean` produced prose or `quoted` capture. */
+/** RFC 0002 `10.5: a page carries `clean` produced prose or `quoted` capture. */
 export function asTaint(value: unknown): PageTaint | null {
   return typeof value === "string" &&
     (PAGE_TAINTS as readonly string[]).includes(value)
@@ -96,6 +100,7 @@ interface AuthorityMemo {
 }
 interface VaultMemo {
   pages: CanonPageCache;
+  admission: CanonPageCache;
   authorities: Map<string, AuthorityMemo>;
 }
 
@@ -143,7 +148,7 @@ interface CachedCanonAssembly {
 let ownerCanonDbCache = new WeakMap<Database, OwnerCanonDbCache>();
 let ownerCanonAssemblyByDb = new WeakMap<Database, Map<string, CachedCanonAssembly>>();
 let ownerLiveEventsByDb = new WeakMap<Database, { stamp: string; events: Map<string, boolean> }>();
-const readOnlyAssemblyByIndex = new WeakMap<CanonIndex, CachedCanonAssembly>();
+const readOnlyAssemblyByIndex = new WeakMap<CanonOverview, CachedCanonAssembly>();
 let memoIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
 export interface OwnerDbStampState {
@@ -170,7 +175,7 @@ export function isUnconstrainedOwnerGrant(ctx: ServeContext, grant: Grant): bool
 }
 
 /** Internal hook for read-only index digest caching (never set on mutable loadCanon indexes). */
-export function getReadOnlyCanonView(index: CanonIndex): ReadOnlyCanonView | null {
+export function getReadOnlyCanonView(index: CanonOverview): ReadOnlyCanonView | null {
   return readOnlyAssemblyByIndex.get(index)?.readOnlyView ?? null;
 }
 
@@ -332,7 +337,10 @@ function boundCanonPageCache(cache: CanonPageCache): void {
       evicted = true;
     }
   }
-  if (evicted) cache.lastWalk = undefined;
+  if (evicted) {
+    cache.lastWalk = undefined;
+    cache.lastAdmission = undefined;
+  }
 }
 
 function vaultMemo(vaultPath: string): VaultMemo {
@@ -341,7 +349,7 @@ function vaultMemo(vaultPath: string): VaultMemo {
   const known = memos.get(key);
   if (known !== undefined) return known;
   if (memos.size >= MEMO_VAULTS) memos.delete(memos.keys().next().value!);
-  const created: VaultMemo = { pages: createCanonPageCache(), authorities: new Map() };
+  const created: VaultMemo = { pages: createCanonPageCache(), admission: createCanonPageCache(), authorities: new Map() };
   memos.set(key, created);
   return created;
 }
@@ -392,7 +400,7 @@ function deniedCanonPaths(ctx: ServeContext): Set<string> {
     `).get()!;
     return new Set(JSON.parse(row.paths) as string[]);
   }
-  const source = ctx.principal.kind === "owner" ? null : sourceServingSql(ctx.db, { owner: false, purpose: ctx.sourcePurpose ?? "recall", deny_classes: denyClasses }, ceiling);
+  const source = ctx.principal.kind === "owner" ? null : sourceServingSql(ctx.db, { owner: false, bulk: true, purpose: ctx.sourcePurpose ?? "recall", deny_classes: denyClasses }, ceiling);
   const deniedSource = source === null ? "0" : `EXISTS (
     SELECT 1 FROM json_each(r.provenance) p WHERE NOT EXISTS (
       SELECT 1 FROM events WHERE events.event_id=CASE WHEN p.value LIKE 'event:%' THEN substr(p.value,7) ELSE p.value END
@@ -516,10 +524,60 @@ function resolveAuthorities(
  * `system_health` reports it. Schema-invalid and oversized files are withheld
  * and reported by doctor.
  */
-export function loadCanon(
-  ctx: ServeContext,
-  options: { readonly include_archived?: boolean; readonly read_only?: boolean } = {},
-): CanonIndex {
+export function loadCanon(ctx: ServeContext, options: CanonOptions = {}): CanonIndex {
+  return readCanon(ctx, options, true);
+}
+
+/**
+ * An event-only query never ranks or releases a page. An admitted identity
+ * claim can still name one, so keep the complete, hash-bound reader available
+ * for that case. Check syntax, duplicate IDs, walk limits and incomplete
+ * directories on every request without retaining unrelated page bodies.
+ */
+export function ledgerSearchCanon(ctx: ServeContext): CanonIndex {
+  const generation = canonReadGeneration(ctx.db);
+  assertCanonReadAdmission(ctx);
+  const { admission } = vaultMemo(ctx.vaultPath);
+  const fatal = canonAdmissionFailures(ctx.vaultPath, admission, deniedCanonPaths(ctx));
+  if (!admission.unchanged) boundCanonPageCache(admission);
+  if (fatal.length > 0) throw new CanonUnreadableError(fatal);
+  assertCanonReadAdmission(ctx);
+  if (canonReadGeneration(ctx.db) !== generation) throw new ServeError("held", "canon changed during request; retry");
+  let snapshot: CanonIndex | undefined;
+  const pages = (): CanonIndex => {
+    if (snapshot === undefined) {
+      const current = loadCanon(ctx, { read_only: true });
+      if (current.generation !== generation) throw new ServeError("held", "canon changed during request; retry");
+      snapshot = current;
+    }
+    return snapshot;
+  };
+  return {
+    sourceContext: ctx, generation,
+    get pages() { return pages().pages; },
+    get byId() { return pages().byId; },
+    get byPath() { return pages().byPath; },
+    get holds() { return pages().holds; },
+    get deniedPaths() { return pages().deniedPaths; },
+    get authority() { return pages().authority; },
+    get withheld() { return pages().withheld; },
+  };
+}
+
+interface CanonOptions { readonly include_archived?: boolean; readonly read_only?: boolean }
+
+/** Agent health verifies revision bases in pageDecision. Skip building a
+ * second full resolver for projection tiers that the count never reads.
+ * Keep the owner's existing cross-call snapshot and its invalidation rules. */
+export function loadHealthCanon(ctx: ServeContext): CanonOverview {
+  return ctx.principal.kind === "owner"
+    ? loadCanon(ctx, { read_only: true, include_archived: true })
+    : readCanon(ctx, { read_only: true }, false);
+}
+
+function readCanon(ctx: ServeContext, options: CanonOptions, full: true): CanonIndex;
+function readCanon(ctx: ServeContext, options: CanonOptions, full: false): CanonOverview;
+function readCanon(ctx: ServeContext, options: CanonOptions, full: boolean): CanonOverview {
   const isOwnerFast = ctx.principal.kind === "owner" && ctx.selection === undefined;
   const ownerStateBefore = isOwnerFast ? ownerDbStampState(ctx.db, true) : null;
   const ownerStampBefore = ownerStateBefore?.stamp ?? null;
@@ -638,18 +696,6 @@ export function loadCanon(
     return index;
   }
 
-  let authorityMemo = memo.authorities.get(scopeKey);
-  if (authorityMemo === undefined) {
-    if (memo.authorities.size >= MEMO_SCOPES) memo.authorities.delete(memo.authorities.keys().next().value!);
-    authorityMemo = { authorityStamp: "", authority: new Map() };
-    memo.authorities.set(scopeKey, authorityMemo);
-  }
-  const byId = new Map<string, CanonPage>();
-  const byPath = new Map<string, CanonPage>();
-  for (const page of report.pages) {
-    byId.set(page.id, page);
-    byPath.set(page.relPath, page);
-  }
   const unconstrainedOwner = isUnconstrainedOwnerGrant(ctx, grant);
   const permitted = unconstrainedOwner
     ? report.pages.filter((page) => !denied.has(page.relPath) && sensitivity(page.data["sensitivity"]) !== null)
@@ -672,6 +718,22 @@ export function loadCanon(
       ) WHERE page_path IN (SELECT value FROM json_each(?))
     `).all(JSON.stringify(permitted.map(page => page.relPath))) : [];
     holdsSet = new Set(holds.map(hold => hold.page_path));
+  }
+  if (!full) {
+    // Never publish the partial view into either full-index cache.
+    return { sourceContext: ctx, generation, pages: report.pages, deniedPaths: denied, holds: holdsSet, withheld };
+  }
+  let authorityMemo = memo.authorities.get(scopeKey);
+  if (authorityMemo === undefined) {
+    if (memo.authorities.size >= MEMO_SCOPES) memo.authorities.delete(memo.authorities.keys().next().value!);
+    authorityMemo = { authorityStamp: "", authority: new Map() };
+    memo.authorities.set(scopeKey, authorityMemo);
+  }
+  const byId = new Map<string, CanonPage>();
+  const byPath = new Map<string, CanonPage>();
+  for (const page of report.pages) {
+    byId.set(page.id, page);
+    byPath.set(page.relPath, page);
   }
   const authorityCacheable = !isOwnerFast || (ownerStateAfter?.cacheable ?? false);
   const authority = resolveAuthorities(ctx.db, authorityMemo, permitted, ownerStampAfter, authorityCacheable);
@@ -757,17 +819,48 @@ export function pageScope(ctx: ServeContext, page: CanonPage, grant?: Grant): Se
   return scopeForSources(ctx, page, stringArray(page.data["sources"]).map(eventIdFromReference), grant);
 }
 
+function sourceFacts(ctx: ServeContext, page: CanonPage, ids: readonly string[], grant?: Grant) {
+  const span = grant !== undefined && grant.since === null && grant.until === null ? null : sourceSpan(ctx.db, ids);
+  const classes = grant !== undefined && denyClassesOf(grant).length === 0
+    ? [] : [...new Set([...classesOfPage(ctx.db, page), ...classesOfEvents(ctx.db, ids)])];
+  return { span, classes };
+}
+
+type PageFacts = {
+  ids: readonly string[];
+  hash: string;
+  facts: ReturnType<typeof sourceFacts>;
+};
+const healthFacts = new WeakMap<ServeContext, { pages: Map<CanonPage, PageFacts>; remaining: number }>();
+
+/** One synchronous agent projection. Share raw class and occurrence facts,
+ * never the decision or a raised label. A retry starts with an empty map. */
+export function withHealthPageFacts<T>(ctx: ServeContext, project: () => T): T {
+  if (!ctx.db.inTransaction || ctx.principal.kind !== "agent" || ctx.selection !== undefined ||
+      ctx.worldReadBudget !== undefined || healthFacts.has(ctx)) return project();
+  healthFacts.set(ctx, { pages: new Map(), remaining: 65_536 });
+  try { return project(); }
+  finally { healthFacts.delete(ctx); }
+}
+
 function scopeForSources(ctx: ServeContext, page: CanonPage, ids: readonly string[], grant?: Grant): Servable {
   const type = stringField(page, "type");
-  const span = grant !== undefined && grant.since === null && grant.until === null ? null : sourceSpan(ctx.db, ids);
+  const batch = grant === ctx.principal.grant ? healthFacts.get(ctx) : undefined;
+  const prior = batch?.pages.get(page);
+  const same = prior !== undefined && prior.hash === page.contentHash &&
+    prior.ids.length === ids.length && ids.every((id,i) => prior.ids[i] === id);
+  const facts = same ? prior.facts : sourceFacts(ctx, page, ids, grant);
+  if (!prior && batch && batch.remaining >= 1 + ids.length) {
+    batch.pages.set(page, { ids, hash: page.contentHash, facts });
+    batch.remaining -= 1 + ids.length;
+  }
   return {
     id: page.id,
     sensitivity: stringField(page, "sensitivity"),
     ...(type === null ? {} : { type }),
     subjects: stringArray(page.data["subjects"]),
-    ...(span === null ? {} : { occurred_span: span }),
-    classes: grant !== undefined && denyClassesOf(grant).length === 0
-      ? [] : [...new Set([...classesOfPage(ctx.db, page), ...classesOfEvents(ctx.db, ids)])],
+    ...(facts.span === null ? {} : { occurred_span: facts.span }),
+    classes: facts.classes,
   };
 }
 
@@ -831,7 +924,7 @@ export interface CanonReadAccess {
  * DB counter queries. Must never outlive a synchronous call phase.
  */
 export function createPageReadAccess(
-  index: CanonIndex,
+  index: CanonOverview,
   grant: Grant,
   grantOf?: SourceGrantLookup,
 ): CanonReadAccess {
@@ -1037,7 +1130,7 @@ function cloneDecision(decision: ReturnType<typeof pageSnapshotDecision>): Retur
 }
 
 export function pageDecision(
-  index: CanonIndex,
+  index: CanonOverview,
   grant: Grant,
   page: CanonPage,
   read?: CanonReadAccess,

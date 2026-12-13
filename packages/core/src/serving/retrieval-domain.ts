@@ -8,7 +8,7 @@ import type { SearchOptions } from "../search/query";
 import { isRfc3339 } from "../util/time";
 import { stringArray, type CanonPage } from "../vault/pages";
 import { assessWalkEvidence } from "../vault/provenance";
-import { createPageReadAccess, eligible, loadCanon, ownerDbStampState, pageDecision, registerServingCacheTrimmer, type CanonIndex, type CanonReadAccess } from "./canon";
+import { createPageReadAccess, eligible, ledgerSearchCanon, loadCanon, ownerDbStampState, pageDecision, registerServingCacheTrimmer, type CanonIndex, type CanonReadAccess } from "./canon";
 import { grantCacheKey, visibleCanonStamp } from "./index-health";
 import { currentQuotedSource, eventDecision } from "./ledger";
 import { searchableText } from "./search-match";
@@ -20,9 +20,11 @@ const CONTENT_BYTES = 4 * 1024 * 1024;
 const MAX_OWNER_DOMAIN_CACHE = 16;
 const OWNER_WALK_BATCH_THRESHOLD = 64;
 
-const ownerDomainCache = new Map<string, RetrievalDomain>();
+// SQLite data_version is local to one connection. An independent open
+// can have the same counters even if the vault's ledger was replaced.
+let ownerDomainCaches = new WeakMap<ServeContext["db"], Map<string, RetrievalDomain>>();
 registerServingCacheTrimmer(() => {
-  ownerDomainCache.clear();
+  ownerDomainCaches = new WeakMap();
 });
 export interface RetrievalReleaseBounds { readonly canon: number; readonly event?: number; }
 export interface RetrievalDomain {
@@ -73,16 +75,22 @@ export function collectRetrievalDomain(ctx: ServeContext, options: SearchOptions
     ...(options.types === undefined ? {} : { types: options.types }), ...(options.subjects === undefined ? {} : { subjects: options.subjects }),
     ...(options.since === undefined ? {} : { since: options.since }), ...(options.until === undefined ? {} : { until: options.until }) };
   const scoped = { ...ctx, principal: { ...ctx.principal, grant } };
-  const index = loadCanon(scoped, { read_only: true });
+  const index = options.scope === "ledger" ? ledgerSearchCanon(scoped) : loadCanon(scoped, { read_only: true });
   const isOwnerFast = ctx.principal.kind === "owner" && ctx.selection === undefined;
+  let ownerDomainCache: Map<string, RetrievalDomain> | undefined;
   let ownerCacheKey: string | null = null;
-  let ownerCacheable = false;
   if (isOwnerFast) {
     const dbState = ownerDbStampState(ctx.db, true);
-    const canonStamp = dbState.stamp === null ? null : visibleCanonStamp(scoped, grant, index, true);
-    if (dbState.stamp !== null && canonStamp !== null) {
+    const canonStamp = dbState.stamp === null || options.scope === "ledger"
+      ? dbState.stamp
+      : visibleCanonStamp(scoped, grant, index, true);
+    if (dbState.cacheable && dbState.stamp !== null && canonStamp !== null) {
+      ownerDomainCache = ownerDomainCaches.get(ctx.db);
+      if (ownerDomainCache === undefined) {
+        ownerDomainCache = new Map();
+        ownerDomainCaches.set(ctx.db, ownerDomainCache);
+      }
       ownerCacheKey = `${resolve(ctx.vaultPath)}|${options.scope ?? "both"}|${ctx.sourcePurpose ?? "recall"}|${bounds.canon}|${bounds.event ?? ""}|${grantCacheKey(scoped, grant)}|${canonStamp}`;
-      ownerCacheable = dbState.cacheable;
       const hit = ownerDomainCache.get(ownerCacheKey);
       if (hit !== undefined) {
         return { ...hit, options: { ...options }, grant, bounds };
@@ -90,7 +98,7 @@ export function collectRetrievalDomain(ctx: ServeContext, options: SearchOptions
     }
   }
   const finish = (result: RetrievalDomain): RetrievalDomain => {
-    if (ownerCacheable && ownerCacheKey !== null) {
+    if (ownerDomainCache !== undefined && ownerCacheKey !== null) {
       if (ownerDomainCache.size >= MAX_OWNER_DOMAIN_CACHE) {
         ownerDomainCache.delete(ownerDomainCache.keys().next().value!);
       }
@@ -142,6 +150,7 @@ export function collectRetrievalDomain(ctx: ServeContext, options: SearchOptions
   }
   if (options.scope !== "canon" && ids.length <= MAX_RETRIEVAL_DOCUMENT_SCOPE) {
     const selected = timelineSelection(ctx.db, { ceiling: grant.ceiling, limit: MAX_RETRIEVAL_DOCUMENT_SCOPE + 1 - ids.length,
+      ...(ctx.selection === undefined ? {} : { selection: ctx.selection }),
       source: sourceScope(ctx, grant), currentVersionsOnly: true,
       ...(grant.types === null ? {} : { kinds: grant.types }), ...(grant.subjects === null ? {} : { subjects: grant.subjects }),
       ...(grant.since === null ? {} : { since: grant.since }), ...(grant.until === null ? {} : { until: grant.until }) });

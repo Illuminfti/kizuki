@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -212,7 +212,7 @@ describe("MemT-1.0 MCP tools & context_packet integration", () => {
     const engine = createMemtEngine(running.vaultPath);
     cleanups.push(() => engine.close());
 
-    engine.experiences.recordExperience({
+    const { experience } = engine.experiences.recordExperience({
       domain: "kettle-ops",
       scope_key: "ada",
       sensitivity: "public",
@@ -226,18 +226,35 @@ describe("MemT-1.0 MCP tools & context_packet integration", () => {
     const snapDir = defaultMemtSnapshotDir(running.vaultPath);
     mkdirSync(snapDir, { recursive: true, mode: 0o700 });
     const snapBytes = buildMinimalSafetensorsBuffer({ identity: "sha-test-1" });
-    writeFileSync(join(snapDir, "ops.safetensors"), snapBytes);
-    engine.snapshots.registerSnapshot({
-      partition_key: "ops-clean",
-      sensitivity_ceiling: "public",
-      source_ids: [running.eventId],
-      snapshot_name: "ops.safetensors",
-      identity_sha256: "sha-test-1",
-      event_watermark: "2026-03-01T00:00:00Z",
-      taint_state: "clean",
-    });
+    const output = engine.snapshots.stageExport("ops-clean", snapDir, "ops.safetensors");
+    let committed = false;
+    try {
+      writeFileSync(output.stagedPath, snapBytes, { mode: 0o600 });
+      const { digest } = output.validate("sha-test-1");
+      const record = engine.snapshots.registerSnapshot({
+        partition_key: "ops-clean",
+        sensitivity_ceiling: "public",
+        source_ids: [running.eventId],
+        snapshot_name: "ops.safetensors",
+        identity_sha256: "sha-test-1",
+        event_watermark: "2026-03-01T00:00:00Z",
+        taint_state: "clean",
+      });
+      expect(engine.experiences.markInternalized([experience.id], record.snapshot_name)).toBe(1);
+      output.publish(record, digest, engine.snapshots.memberDigest(record.snapshot_name));
+      committed = true;
+    } finally { output.finish(committed); }
 
     const personalClient = await connectWithMemt(running.agent("reader-personal"), engine);
+
+    // Registration and a valid file alone cannot prove the training inputs.
+    const receipt = join(snapDir, "ops.safetensors.proof");
+    renameSync(receipt, receipt + ".held");
+    const unsigned = payloadOf(await call(personalClient, "memt_snapshot", {
+      action: "check", partition_key: "ops-clean",
+    }));
+    expect(unsigned).toMatchObject({ loadable: false, code: "stale" });
+    renameSync(receipt + ".held", receipt);
 
     const checkClean = payloadOf(
       await call(personalClient, "memt_snapshot", {

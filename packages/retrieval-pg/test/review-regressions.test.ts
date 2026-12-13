@@ -35,8 +35,12 @@ test("failed required embeddings retain the entire old active index", async () =
     await port.upsert([SYNTHETIC_DOCS[0]!]);
     const query = { ...SYNTHETIC_QUERY, mode: "vector" as const };
     const before = await port.search(query);
-    embedding.failAfter = embedding.calls;
-    await expect(port.rebuildFromDocuments([{ ...SYNTHETIC_DOCS[0]!, doc_id: "page:replacement" }])).rejects.toThrow();
+    const calls = embedding.calls;
+    embedding.failAfter = calls;
+    // A rename alone reuses the active vector. Require an actual new input.
+    await expect(port.rebuildFromDocuments([{ ...SYNTHETIC_DOCS[0]!, doc_id: "page:replacement",
+      text: "Previously unseen replacement body." }])).rejects.toThrow();
+    expect(embedding.calls).toBeGreaterThan(calls);
     embedding.failAfter = null;
     expect((await port.search(query)).hits.map(hit => hit.doc_id)).toEqual(before.hits.map(hit => hit.doc_id));
     expect((await port.search(SYNTHETIC_QUERY)).hits.map(hit => hit.doc_id)).toEqual([SYNTHETIC_DOCS[0]!.doc_id]);
@@ -86,8 +90,11 @@ test("late embedding failure preserves old vectors and rebuild metadata", async 
   try {
     await port.upsert([SYNTHETIC_DOCS[0]!]);
     const before = readFileSync(join(fixture.ctx.data_dir, "engine.json"), "utf8");
-    embedding.failAfter = embedding.calls + 1;
-    await expect(port.rebuildFromDocuments([{ ...SYNTHETIC_DOCS[0]!, doc_id: "page:new" }])).rejects.toThrow();
+    const calls = embedding.calls;
+    embedding.failAfter = calls + 1;
+    await expect(port.rebuildFromDocuments([{ ...SYNTHETIC_DOCS[0]!, doc_id: "page:new",
+      text: "Fresh first span followed by several other previously unseen tokens." }])).rejects.toThrow();
+    expect(embedding.calls).toBeGreaterThan(calls + 1);
     embedding.failAfter = null;
     expect((await port.search({ ...SYNTHETIC_QUERY, mode: "vector" })).hits.map(hit => hit.doc_id)).toEqual(["page:grace"]);
     expect(readFileSync(join(fixture.ctx.data_dir, "engine.json"), "utf8")).toBe(before);

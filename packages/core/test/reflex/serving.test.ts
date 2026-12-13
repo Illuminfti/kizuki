@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { join } from "node:path";
 import { revokeAgent } from "../../src/agents";
+import { openLedgerRead } from "../../src/ledger/read-context";
+import { serveHealth } from "../../src/serving/health";
+import { hardenLedgerFile } from "../../src/vault/init";
 import type { SystemOnePort, SystemOneRequest, SystemOneResponse } from "../../src/contracts/systemone";
 import { bindSourceEvent, bindSourceModelPort, setSourceGrant } from "../../src/ledger/source-grants";
 import type { SourceGrantPolicy } from "../../src/ledger/source-grants";
@@ -37,6 +41,35 @@ test("unconfigured is explicit unknown, not an affirmative no-model fallback", a
   expect(report.reason).toBe("not_configured"); expect(report.findings[0]!.verdict).toBe("unknown");
   expect(report.metrics.dispatched_batches).toBe(0); expect(report.authority).toBe("advisory_only");
 });
+test("bound event audits tolerate unrelated commits and refuse a removed event", async () => {
+  hardenLedgerFile(join(f.vaultPath, ".kizuki/kizuki.db"));
+  const reader = openLedgerRead(f.vaultPath, { audit: true });
+  const principal = { ...f.owner(), db: reader.db };
+  const id = f.events.public!;
+  try {
+    const count = () => f.db.query<{ n: number }, []>(
+      "SELECT count(*) n FROM agent_audit WHERE tool='context_packet'",
+    ).get()!.n;
+    const before = count();
+    const active = assessReflex(principal, request([id]));
+    serveHealth(f.owner());
+    const report = await active;
+    expect(report.coverage.readable_events).toBe(1);
+    expect(report.reason).toBe("not_configured");
+    expect(report.evidence[0]?.event_id).toBe(id);
+    expect(count()).toBe(before + 1);
+    const relabeled = assessReflex(principal, request([id]));
+    f.db.query("UPDATE events SET sensitivity_hint='private' WHERE event_id=?").run(id);
+    await expect(relabeled).rejects.toThrow("changed");
+    f.db.query("UPDATE events SET sensitivity_hint='public' WHERE event_id=?").run(id);
+    const removed = assessReflex(principal, request([id]));
+    storeEvent(f.db, "rec-public", "2026-02-28T10:00:00Z", "the public kettle is on", "person:ada", "public", true);
+    await expect(removed).rejects.toThrow("changed");
+    expect(count()).toBe(before + 3);
+    expect((await assessReflex(principal, request([id]))).coverage.readable_events).toBe(0);
+  } finally { reader.close(); }
+});
+
 test("epoch-zero legacy read access is never new model-egress consent", async () => {
   let calls = 0;
   const report = await assessReflex(f.owner(), request([f.events.public!]), { systemone: fake(async req => { calls++; return response(req); }) });

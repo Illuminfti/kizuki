@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PortError } from "../../core/src/contracts/ports";
@@ -6,18 +6,16 @@ import type { RetrievalPort } from "../../core/src/contracts/retrieval";
 import { withControlWait } from "../../core/src/ledger/busy";
 import { ConnectionStateStore, createConnectionStateReader } from "../../core/src/ledger/connection-state";
 import type { ConnectionStateReader } from "../../core/src/ledger/connection-state";
-import { LEDGER_SCHEMA_VERSION, openLedger } from "../../core/src/ledger/db";
+import { LEDGER_SCHEMA_VERSION } from "../../core/src/world/tables/versions";
 import { inspectLedgerIdentity, LedgerIdentityError } from "../../core/src/ledger/identity";
 import { ledgerAccepted, readLedgerMark, sealLedger } from "../../core/src/ledger/mark";
 import { LedgerReadError, ledgerNotReadyError, openReadyLedgerRead } from "../../core/src/ledger/read-context";
 import type { LedgerReadContext } from "../../core/src/ledger/read-context";
-import { initSearch } from "../../core/src/search/schema";
 import { readServeIntent } from "../../core/src/serve/intent";
 import { withLeaseHeldRefusal } from "../../core/src/serve/lease-held";
 import { assertBoundVaultId, ensureVaultId, readVaultId } from "../../core/src/serve/vault-id";
 import { assertVaultControl } from "../../core/src/vault/init";
 import { INVOCATION, shellQuote } from "./runtime";
-import { inspectConfiguredRetrieval, loadConfiguredEmbedding, openConfiguredRetrieval } from "./retrieval-runtime";
 import type { CliIo } from "./commands/index";
 import {
   type KizukiConfig,
@@ -171,12 +169,6 @@ export function assertVault(path: string): string {
   return absolutePath;
 }
 
-export function openVaultDb(vaultPath: string): Database {
-  const db = openLedger(join(vaultPath, ".kizuki", "kizuki.db"));
-  initSearch(db);
-  return db;
-}
-
 export interface VaultContext {
   configPath: string;
   vaultPath: string;
@@ -207,6 +199,7 @@ async function withOpenVault<T>(
   path: string,
   resolved: string,
 ): Promise<T> {
+  const { openVaultDb } = await import("./open-vault-db");
   const vaultPath = assertVault(resolved);
   const db = openVaultDb(vaultPath);
   const store = new ConnectionStateStore(join(vaultPath, ".kizuki"));
@@ -215,6 +208,7 @@ async function withOpenVault<T>(
     assertWriterFloor(vaultPath, db);
     let retrievalUnavailable: true | undefined;
     if (options.retrieval !== "none") {
+      const { openConfiguredRetrieval } = await import("./retrieval-runtime");
       try { retrieval = await openConfiguredRetrieval(vaultPath); }
       catch (error) {
         // A live host may hold the optional engine. Reads still use the ledger floor;
@@ -273,9 +267,12 @@ async function withOpenReadVault<T>(
     // `optional` declares a configured engine unavailable without touching it. `bound` is for
     // the reads that rank by vector: it binds the engine when it is free, and a live host that
     // holds it leaves that read on the ledger floor with the answer saying so.
-    let retrievalUnavailable = options.retrieval !== undefined && options.retrieval !== "none" && inspectConfiguredRetrieval(vaultPath);
-    if (retrievalUnavailable && options.retrieval === "bound" && loadConfiguredEmbedding(vaultPath).id !== "kizuki.embedding.none") {
-      try { retrieval = await openConfiguredRetrieval(vaultPath); retrievalUnavailable = false; }
+    const runtime = options.retrieval !== undefined && options.retrieval !== "none"
+      ? await import("./retrieval-runtime")
+      : undefined;
+    let retrievalUnavailable = runtime?.inspectConfiguredRetrieval(vaultPath) === true;
+    if (runtime && retrievalUnavailable && options.retrieval === "bound" && runtime.loadConfiguredEmbedding(vaultPath).id !== "kizuki.embedding.none") {
+      try { retrieval = await runtime.openConfiguredRetrieval(vaultPath); retrievalUnavailable = false; }
       catch (error) {
         if (!(error instanceof PortError) || !error.retryable ||
             !["lease_required", "timeout", "unavailable"].includes(error.code)) throw error;

@@ -1,5 +1,8 @@
 import type { Database } from "bun:sqlite";
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { registryStamp } from "./history";
+import { chmodSync, copyFileSync, mkdirSync, constants, writeFileSync, closeSync, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readSync, rmSync, unlinkSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { admitsEvidence, type EvidenceCheck } from "./evidence";
 import {
   chunked,
   expandSourceRefTargets,
@@ -10,6 +13,7 @@ import {
   requireSensitivity,
   resolveRegistryDb,
   safeSensitivity,
+  sha256Hex,
   sqlPlaceholders,
   withinSensitivityCeiling,
 } from "./db";
@@ -41,7 +45,7 @@ export type MemTSnapshotValidationResult =
 
 export type MemTCustodyErrorCode =
   | "not_found" | "purged_invalidated" | "stale"
-  | "sensitivity_exceeded" | "identity_mismatch" | "invalid_snapshot_file";
+  | "sensitivity_exceeded" | "identity_mismatch" | "invalid_snapshot_file" | "evidence_withheld";
 
 export class MemTCustodyError extends Error {
   readonly code: MemTCustodyErrorCode;
@@ -82,6 +86,7 @@ export interface AssertLoadableOptions {
   readonly expectedIdentitySha256?: string;
   readonly filePath?: string;
   readonly allowStale?: boolean;
+  readonly allowEvidence?: EvidenceCheck;
 }
 
 export interface InvalidateSnapshotsResult {
@@ -322,6 +327,65 @@ export function buildMinimalSafetensorsBuffer(options: BuildMinimalSafetensorsOp
   return out;
 }
 
+// An artifact can contain several generations of procedures. The model
+// configuration identifies a format, not a particular generation. Bind the
+// exact file and all current members to a separate private, fixed-size receipt.
+// Receipt bytes contain only a digest. Older readers ignore the companion.
+function fileVersion(partitionKey: string, path: string): string {
+  const file = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!file?.isFile()) throw new MemTCustodyError("invalid_snapshot_file", partitionKey, "Missing snapshot");
+  return [file.dev, file.ino, file.size, file.ctimeNs, file.mtimeNs].join(":");
+}
+
+function fileDigest(path: string): string {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const hash = new Bun.CryptoHasher("sha256");
+    const buffer = Buffer.allocUnsafe(256 * 1024);
+    for (;;) {
+      const n = readSync(fd, buffer, 0, buffer.length, null);
+      if (n === 0) return hash.digest("hex");
+      hash.update(buffer.subarray(0, n));
+    }
+  } finally { closeSync(fd); }
+}
+
+// A row digest alone cannot rule out free text in a trained generation.
+// Only new chains trained exclusively on these rows assert that fact.
+function receiptFor(record: MemtSnapshotRecord, artifact: string, members: string, membersOnly = false) {
+  const format = membersOnly ? "memt.snapshot/members-v2" : "memt.snapshot/v1";
+  return sha256Hex(JSON.stringify([format, record, artifact, members]));
+}
+
+function readReceipt(path: string): string | null {
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size !== 64) return null;
+      const buffer = Buffer.allocUnsafe(64);
+      return readSync(fd, buffer, 0, 64, 0) === 64 ? buffer.toString("utf8") : null;
+    } finally { closeSync(fd); }
+  } catch { return null; }
+}
+
+// The tensor bytes are streamed before taking the writer lock. After linking,
+// the inode's ctime changes, so verify again on first use of each generation.
+function bindSnapshotFile(partitionKey: string, path: string, identity: string, previous?: { version: string; digest: string }) {
+  const version = fileVersion(partitionKey, path);
+  const validation = validateMemTSnapshotFile(path);
+  if (!validation.ok) throw new MemTCustodyError("invalid_snapshot_file", partitionKey, "Invalid snapshot");
+  if (validation.identity.replace(/^sha256:/, "") !== identity) {
+    throw new MemTCustodyError("identity_mismatch", partitionKey, "Snapshot identity changed");
+  }
+  const check = () => {
+    if (fileVersion(partitionKey, path) !== version) throw new MemTCustodyError("stale", partitionKey, "Snapshot file changed");
+  };
+  const digest = previous?.version === version ? previous.digest : fileDigest(path);
+  check();
+  return { version, digest, check };
+}
+
 interface SnapshotRow {
   partition_key: string;
   sensitivity_ceiling: string;
@@ -358,6 +422,36 @@ export class SnapshotCustodyRegistry {
 
   constructor(options: SnapshotCustodyRegistryOptions) {
     ({ db: this.db, ownsDb: this.ownsDb } = resolveRegistryDb(options));
+  }
+
+  // One file digest, never model bytes, retained only on this registry.
+  private lastFile?: { version: string; digest: string };
+
+  /** Only fields actually sent to the model and their provenance count.
+   * Using a procedure may change its rank but cannot change its wording. */
+  memberDigest(snapshotName: string | null, additional: readonly string[] = []): string {
+    return this.members(snapshotName, additional).digest;
+  }
+
+  private members(snapshotName: string | null, additional: readonly string[] = []) {
+    const hash = new Bun.CryptoHasher("sha256");
+    // The partition key is an alias. Only a nonempty, single-domain set
+    // of rows in this exact generation can satisfy a domain filter.
+    let domain: string | null | undefined;
+    const rows = this.db.query<{ domain: string }, [string | null, string]>(
+      `SELECT id, domain, scope_key, sensitivity, condition, recommendation, verification,
+              outcome, citations_json, created_at
+         FROM experiences
+        WHERE internalized_in_snapshot = ? OR id IN (SELECT value FROM json_each(?))
+        ORDER BY id`,
+    );
+    for (const row of rows.iterate(snapshotName, JSON.stringify(additional))) {
+      if (domain === undefined) domain = row.domain;
+      else if (domain !== row.domain) domain = null;
+      hash.update(JSON.stringify(row));
+      hash.update("\n");
+    }
+    return { digest: hash.digest("hex"), domain };
   }
 
   registerSnapshot(input: RegisterSnapshotInput): MemtSnapshotRecord {
@@ -411,8 +505,12 @@ export class SnapshotCustodyRegistry {
     };
   }
 
+  private snapshotRow(partitionKey: string): SnapshotRow | null {
+    return this.db.query<SnapshotRow, [string]>("SELECT * FROM memt_snapshots WHERE partition_key = ?").get(partitionKey);
+  }
+
   getSnapshot(partitionKey: string): MemtSnapshotRecord | null {
-    const row = this.db.query<SnapshotRow, [string]>("SELECT * FROM memt_snapshots WHERE partition_key = ?").get(partitionKey);
+    const row = this.snapshotRow(partitionKey);
     return row === null ? null : rowToSnapshotRecord(row);
   }
 
@@ -429,6 +527,51 @@ export class SnapshotCustodyRegistry {
         ? this.db.query<SnapshotRow, [string]>("SELECT * FROM memt_snapshots WHERE taint_state = ? ORDER BY updated_at DESC").all(filter.taintState)
         : this.db.query<SnapshotRow, []>("SELECT * FROM memt_snapshots ORDER BY updated_at DESC").all();
     return rows.map(rowToSnapshotRecord);
+  }
+
+  /** Called inside the bank's correction transaction, before changing the row.
+   * Keep the old bytes and receipt. Only a verified rows-only generation owned
+   * by this domain can safely return its whole batch to the ordinary queue.
+   * An alias, a mixed generation or unknown custody keeps its membership. */
+  invalidateMember(
+    snapshot: string, domain: string, dir: string | undefined, now: string,
+    ceiling: MemtSensitivity, allow: EvidenceCheck,
+  ): string | null {
+    if (!this.db.inTransaction) throw new Error("Member correction requires a transaction");
+    const rows = this.db.query<SnapshotRow, [string]>(
+      "SELECT * FROM memt_snapshots WHERE snapshot_name = ?",
+    ).all(snapshot);
+    let release = false;
+    if (dir && rows.length === 1 && rows[0]!.partition_key === domain && rows[0]!.taint_state === "clean") {
+      try {
+        const { record } = this.bindForRecall(domain, dir, ceiling, () => allow, domain);
+        // Caller-supplied support can extend the citation union even without
+        // a summary. Omit no provenance that the rows cannot reconstruct.
+        const unsupported = new Set(record.source_ids);
+        const members = this.db.query<{ citations_json: string }, [string]>(
+          "SELECT citations_json FROM experiences WHERE internalized_in_snapshot = ?",
+        );
+        for (const row of members.iterate(snapshot)) {
+          for (const source of parseStringArrayJson(row.citations_json)) unsupported.delete(source.trim());
+        }
+        release = unsupported.size === 0;
+      } catch (error) {
+        // A missing file, old receipt or denied source must not prevent a
+        // local correction. Leave those pointers in custody for inspection.
+        if (!(error instanceof MemTCustodyError) && !(error instanceof Error && "path" in error && "errno" in error)) throw error;
+      }
+    }
+    for (const row of rows) {
+      if (row.taint_state === "clean" && !this.markStale(row.partition_key, now)) {
+        throw new Error("Snapshot invalidation failed");
+      }
+    }
+    if (!release) return snapshot;
+    this.db.query("UPDATE experiences SET internalized_in_snapshot = NULL WHERE internalized_in_snapshot = ?").run(snapshot);
+    if (this.db.query("SELECT 1 FROM experiences WHERE internalized_in_snapshot = ? LIMIT 1").get(snapshot)) {
+      throw new Error("Snapshot membership changed");
+    }
+    return null;
   }
 
   markStale(partitionKey: string, now: string = new Date().toISOString()): boolean {
@@ -471,8 +614,15 @@ export class SnapshotCustodyRegistry {
     function fail(code: MemTCustodyErrorCode, msg: string): never {
       throw new MemTCustodyError(code, partitionKey, msg);
     }
-    const record = this.getSnapshot(partitionKey);
-    if (record === null) fail("not_found", `MemT snapshot partition '${partitionKey}' is not registered`);
+    const row = this.snapshotRow(partitionKey);
+    if (row === null) fail("not_found", `MemT snapshot partition '${partitionKey}' is not registered`);
+    // A partition only stores a union of citations. It cannot certify that
+    // every individual document has its own qualifying live event.
+    if (options.allowEvidence && (!options.allowEvidence({ citations: [] }) ||
+        !admitsEvidence(options.allowEvidence, row.source_ids_json))) {
+      fail("evidence_withheld", "MemT snapshot evidence unavailable");
+    }
+    const record = rowToSnapshotRecord(row);
     if (record.taint_state === "purged_invalidated") {
       fail("purged_invalidated", `MemT snapshot partition '${partitionKey}' was invalidated by a source purge and cannot be loaded until rebuilt cleanly`);
     }
@@ -492,6 +642,126 @@ export class SnapshotCustodyRegistry {
       }
     }
     return record;
+  }
+
+  /** A snapshot name alone does not pin the file or its provenance. Retain
+   * only the binding for this single request, never a permission decision. */
+  bindForRecall(partitionKey: string, dir: string, ceiling: MemtSensitivity, fresh: () => EvidenceCheck, requiredDomain?: string) {
+    const current = (allowEvidence: EvidenceCheck) => this.assertLoadable(partitionKey, {
+      requiredSensitivityCeiling: ceiling, allowEvidence,
+    });
+    const record = current(fresh());
+    const path = join(dir, record.snapshot_name);
+    if (basename(path) !== record.snapshot_name) {
+      throw new MemTCustodyError("invalid_snapshot_file", partitionKey, "Invalid snapshot name");
+    }
+    const receiptPath = path + ".proof";
+    const receipt = readReceipt(receiptPath);
+    const stale = () => new MemTCustodyError("stale", partitionKey, "Snapshot generation cannot be verified");
+    if (receipt === null) throw stale();
+    const file = bindSnapshotFile(partitionKey, path, record.identity_sha256, this.lastFile);
+    this.lastFile = { version: file.version, digest: file.digest };
+    const saved = JSON.stringify(record);
+    let membersOnly = false;
+    let stamp: string | undefined;
+    const checkFiles = () => {
+      if (readReceipt(receiptPath) !== receipt) throw stale();
+      file.check();
+    };
+    const check = (allowEvidence = fresh()) => {
+      const verify = () => {
+        if (JSON.stringify(current(allowEvidence)) !== saved) throw stale();
+        const now = registryStamp(this.db);
+        if (stamp !== now) {
+          const members = this.members(record.snapshot_name);
+          membersOnly = receipt === receiptFor(record, file.digest, members.digest, true);
+          if (!membersOnly && receipt !== receiptFor(record, file.digest, members.digest)) throw stale();
+          if (requiredDomain !== undefined && (!membersOnly || members.domain !== requiredDomain)) {
+            throw new MemTCustodyError("evidence_withheld", partitionKey, "Snapshot cannot establish the requested domain");
+          }
+        }
+        return now;
+      };
+      // Never retain proof from a caller-owned transaction that may roll back.
+      if (this.db.inTransaction) {
+        stamp = undefined;
+        verify();
+      } else {
+        stamp = this.db.transaction(verify).deferred();
+      }
+      checkFiles();
+    };
+    check();
+    const copyTo = (destination: string) => {
+      check();
+      if (resolve(destination) === resolve(path)) return;
+      const parent = dirname(destination);
+      mkdirSync(parent, { recursive: true, mode: 0o700 });
+      const tmp = mkdtempSync(join(parent, ".export-"));
+      const target = join(tmp, "snapshot");
+      try {
+        copyFileSync(path, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+        chmodSync(target, 0o600);
+        if (fileDigest(target) !== file.digest) throw stale();
+        check();
+        // Destination appears complete or not at all. Never replace a
+        // registered generation, a user's file, or another concurrent export.
+        linkSync(target, destination);
+      } finally { rmSync(tmp, { recursive: true, force: true }); }
+    };
+    return { record, path, check, checkFiles, copyTo, membersOnly };
+  }
+
+  /** The backend never writes a registered path. Each attempt owns a private
+   * staging directory, including retries with the same requested filename. */
+  stageExport(partitionKey: string, dir: string, name: string) {
+    const path = join(dir, name);
+    const collision = () => new MemTCustodyError("stale", partitionKey, "Snapshot name is already in use");
+    if (!name.trim() || basename(path) !== name) {
+      throw new MemTCustodyError("invalid_snapshot_file", partitionKey, "Invalid snapshot name");
+    }
+    if (this.getSnapshotByName(name) || lstatSync(path, { throwIfNoEntry: false })) throw collision();
+    const staging = mkdtempSync(join(dir, ".publish-"));
+    const stagedPath = join(staging, name);
+    const receiptPath = path + ".proof";
+    const stagedProof = stagedPath + ".proof";
+    if (lstatSync(receiptPath, { throwIfNoEntry: false })) {
+      rmSync(staging, { recursive: true, force: true });
+      throw collision();
+    }
+    const link = (source: string, target: string) => {
+      try { linkSync(source, target); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") throw collision();
+        throw error;
+      }
+    };
+    const undoLink = (source: string, target: string) => {
+      const file = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+      const staged = lstatSync(source, { bigint: true, throwIfNoEntry: false });
+      if (file && staged && file.dev === staged.dev && file.ino === staged.ino) unlinkSync(target);
+    };
+    let linked = false;
+    let sealed = false;
+    return {
+      path, stagedPath,
+      validate: (identity: string) => bindSnapshotFile(partitionKey, stagedPath, identity),
+      publish: (record: MemtSnapshotRecord, digest: string, members: string, membersOnly = false) => {
+        writeFileSync(stagedProof, receiptFor(record, digest, members, membersOnly), { flag: "wx", mode: 0o600 });
+        link(stagedPath, path);
+        linked = true;
+        link(stagedProof, receiptPath);
+        sealed = true;
+      },
+      finish: (committed: boolean) => {
+        try {
+          if (!committed) {
+            if (sealed) undoLink(stagedProof, receiptPath);
+            if (linked) undoLink(stagedPath, path);
+          }
+        } finally { rmSync(staging, { recursive: true, force: true }); }
+      },
+    };
   }
 
   deleteSnapshot(partitionKey: string): boolean {

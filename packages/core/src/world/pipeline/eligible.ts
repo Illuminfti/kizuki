@@ -2,14 +2,14 @@ import { groundingDigest, validateWorldAdmissionProofs, witnessEventIds, type Gr
 import { mintOccurrenceId } from "../../claims/occurrences";
 import { authorize, OWNER } from "../../agents";
 import { auditRowChanges } from "../../agents/audit";
-import type { Database } from "bun:sqlite";
+import type { WorldClaimBasis } from "../../canon/world-receipt";
+import type { Database, Statement } from "bun:sqlite";
 import { compareRfc3339 } from "../../agents/time";
 import { semanticKey, supportKey } from "../../claims/claim-v2-keys";
 import { fromClaimV2SemanticRow } from "../../claims/claim-v2-rows";
 import { ClaimError } from "../../claims/errors";
 import { isRegisteredPredicate } from "../../claims/predicates";
 import { rawSubjectNamespace, type ClaimMeaning, type ClaimV2Assertion, type ClaimV2Semantic, type QualifiedSuppliedRef, type RawSubjectRef } from "../../contracts/claim-v2";
-import type { CaptureEvent } from "../../contracts/event";
 import type { ClaimKind } from "../../contracts/proposal";
 import { isUtf16TextBoundary } from "../../contracts/producer-v2";
 import {
@@ -17,22 +17,25 @@ import {
   parseWorldAdmission,
   type WorldAdmission,
 } from "../../contracts/world-admission";
-import { getWorldVocabularySpec } from "../../contracts/world-vocabulary";
+import { activeWorldRegistry, getWorldVocabularySpec, WORLD_REGISTRY } from "../../contracts/world-vocabulary";
 import { qualifiedPersonInterest } from "../../contracts/world-vocab/person";
-import { eventFromRow, type EventRow } from "../../ledger/event-record";
+import { verifyEvidenceRow, type EvidenceEvent, type EventRow } from "../../ledger/event-record";
 import { tableExists } from "../../ledger/schema";
 import { inspectSourceGrant, type SourceGrant, type SourceGrantLookup } from "../../ledger/source-grants";
-import { eventDecision, readServableEvents, type ServableEvent } from "../../serving/ledger";
+import { authorizeEventsBatch, eventDecision, readServableEvents, type ServableEvent } from "../../serving/ledger";
 import type { ServeContext } from "../../serving/types";
 import type { WorldValidQuery } from "../../serving/world-view";
-import { canonicalJson } from "../../util/hash";
+import { canonicalJson, sha256Hex } from "../../util/hash";
 import { isUlid } from "../../util/ulid";
 import { assertionEndpoints } from "../allocation";
-import { AUTHORITY_CLAIM_MIN_ROOTS, hasAuthorityTerm, heldUntilCorroborated, IDENTITY_PREDICATES } from "../corroboration";
+import { authorizedClaimSql, authorizedSupportSql } from "../policy-sql";
+import { AUTHORITY_CLAIM_MIN_ROOTS, hasAuthorityTerm, heldClaimSql, heldUntilCorroborated, IDENTITY_PREDICATES } from "../corroboration";
 import { knownState, knownSupportSql, type KnownCutoff } from "../known/cutoff";
 import { charge, chargeBytes, WORLD_CLAIM_VERIFICATION_LIMIT, WorldClaimBudgetError, WorldProjectionBudgetError, type ReadBudget } from "./frame";
 
 const MAX_SUPPORTS = 32;
+const MAX_RECEIPT_PAIRS = 256;
+const MAX_RECEIPT_BATCH_BYTES = 8 * 1024 * 1024;
 const OWNER_CACHE_MAX = 8_192;
 const PURE_PARSE_CACHE_MAX = 8_192;
 type SqlPredicate = { sql: string; bindings: (string | number)[] };
@@ -40,7 +43,8 @@ type CachedEventLookup = {
   readonly content_hash: string;
   readonly source_key: string | null;
   readonly native_valid: number;
-  readonly identity: CaptureEvent | null;
+  readonly identity: EvidenceEvent | null;
+  readonly fingerprint: string | null;
 };
 type ClaimMetaRow = {
   readonly status: string;
@@ -50,11 +54,13 @@ type ClaimMetaRow = {
   readonly semantic_payload: string | null;
 };
 type SupportEventRef = { event_id: string; event_content_hash: string };
+type PinnedSupport = { row: Support; held: boolean; permitted: SqlPredicate };
 type ReadReuse = {
   readonly grantOf: SourceGrantLookup;
   readonly supportSql: Map<string, SqlPredicate>;
   readonly claims: Map<string, ClaimMetaRow | null>;
   readonly supports: Map<string, Support[]>;
+  readonly receiptSupports?: { wire: string; scope: string; exact: ReadonlyMap<string, PinnedSupport> };
   readonly supportEvents: Map<string, SupportEventRef[]>;
   readonly allocations: Map<string, Set<string>>;
   readonly events: Map<string, CachedEventLookup | null>;
@@ -222,13 +228,24 @@ function createReadReuse(db: Database): ReadReuse {
   };
 }
 
-function getOrCreateTxReuse(budget: ReadBudget, db: Database): ReadReuse {
+// These are the current, parsed grant and caller filters. Order differences
+// can only force a scalar proof. The canonical namespace is made once at
+// batch construction, and raw bytes are held only for this read transaction.
+function receiptWire(ctx: ServeContext): string {
+  return JSON.stringify([ctx.principal, ctx.sourcePurpose ?? "recall", ctx.selection ?? null]);
+}
+
+function getOrCreateTxReuse(budget: ReadBudget, ctx: ServeContext): ReadReuse {
+  const db = ctx.db;
   let byDb = txReadReuse.get(budget);
   if (byDb === undefined) {
     byDb = new WeakMap();
     txReadReuse.set(budget, byDb);
   }
   let reuse = byDb.get(db);
+  // A different consumer must not inherit the original batch's event
+  // decisions, even if its agent id and grant epoch happen to be equal.
+  if (reuse?.receiptSupports && reuse.receiptSupports.wire !== receiptWire(ctx)) return createReadReuse(db);
   if (reuse === undefined) {
     reuse = createReadReuse(db);
     byDb.set(db, reuse);
@@ -263,7 +280,7 @@ export function prefetchWorldClaims(
       : Math.max(0, WORLD_CLAIM_VERIFICATION_LIMIT - budget.claimVerifications);
   if (remaining <= 1) return;
 
-  const reuse = getOrCreateTxReuse(budget, ctx.db);
+  const reuse = getOrCreateTxReuse(budget, ctx);
   const scopeKey = supportScopeKey(ctx, undefined);
   const uniqueIds: string[] = [];
   const seen = new Set<string>();
@@ -320,6 +337,16 @@ export function prefetchWorldClaims(
     }
   }
 
+  prefetchSupportFacts(ctx, reuse, fetchedSupportKeys);
+}
+
+function verifiedLookup(db: Database, row: JoinedEventRow): CachedEventLookup {
+  const fields = { content_hash: row.content_hash, source_key: row.binding_source_key, native_valid: row.native_valid };
+  try { return { ...fields, ...verifyEvidenceRow(row, db) }; }
+  catch { return { ...fields, identity: null, fingerprint: null }; }
+}
+
+function prefetchSupportFacts(ctx: ServeContext, reuse: ReadReuse, fetchedSupportKeys: string[]): void {
   if (fetchedSupportKeys.length === 0) return;
   const uniqueSupportKeys = [...new Set(fetchedSupportKeys)];
   const supportKeysJson = JSON.stringify(uniqueSupportKeys);
@@ -378,21 +405,178 @@ export function prefetchWorldClaims(
       )
       .all(JSON.stringify(missingEvents));
     for (const row of eventRows) {
-      let identity: CaptureEvent | null = null;
-      try {
-        identity = eventFromRow(row, ctx.db);
-      } catch {
-        identity = null;
-      }
-      reuse.events.set(row.event_id, {
-        content_hash: row.content_hash,
-        source_key: row.binding_source_key,
-        native_valid: row.native_valid,
-        identity,
-      });
+      reuse.events.set(row.event_id, verifiedLookup(ctx.db, row));
     }
   }
   lookupServableEvents(ctx.db, allEventIds, reuse);
+}
+
+function eventDecisionPrefix(ctx: ServeContext): string {
+  const principal = ctx.principal;
+  return `${principal.kind === "owner" ? "owner" : `${principal.agent.agent_id}:${principal.grant_epoch}`}|${ctx.sourcePurpose ?? "recall"}|`;
+}
+
+type ReceiptRow = Support & ClaimMetaRow & { claim_id: string; held: number };
+
+/** A single health projection owns this cursor. Reuse compiled SQL only.
+ * Bind the current authority and requested pairs on every execution. */
+export class ReceiptPairCursor {
+  private slot?: { db: Database; sql: string; rows: Statement<ReceiptRow, (string | number)[]> };
+
+  prepare(db: Database, sql: string) {
+    if (this.slot?.db === db && this.slot.sql === sql) return this.slot.rows;
+    this.clear();
+    const rows = db.prepare<ReceiptRow, (string | number)[]>(sql);
+    this.slot = { db, sql, rows };
+    return rows;
+  }
+
+  clear() {
+    const current = this.slot;
+    delete this.slot;
+    current?.rows.finalize();
+  }
+
+  [Symbol.dispose]() { this.clear(); }
+}
+
+/**
+ * Inside one scoped health snapshot, load the exact support selected by each
+ * receipt, including a key beyond the 33-row discovery window. Corroboration
+ * always considers all currently permitted supports, including unselected ones.
+ * Missing, complex or oversized candidates retain the ordinary proof path.
+ */
+export function prefetchWorldReceiptClaims(
+  ctx: ServeContext, bases: readonly (readonly WorldClaimBasis[])[],
+  cursor?: ReceiptPairCursor,
+): (() => ReadBudget) | undefined {
+  if (ctx.principal.kind !== "agent" || !ctx.db.inTransaction ||
+      ctx.selection !== undefined || ctx.worldReadBudget !== undefined) return;
+  const pairs: [string, string][] = [];
+  for (const basis of bases) for (const item of basis) {
+    if (item.supports.length !== 1 || pairs.length >= MAX_RECEIPT_PAIRS) return;
+    pairs.push([item.claim_id, item.supports[0]!.support_key]);
+  }
+  if (pairs.length < 2) return;
+
+  const reuse = createReadReuse(ctx.db);
+  const wire = receiptWire(ctx);
+  const scope = sha256Hex(supportScopeKey(ctx, undefined));
+  const claim = authorizedClaimSql(ctx, "c");
+  // Build the ordinary field mask once for the selected batch. An unpinned
+  // sibling still uses the scalar predicate, as does each fallback read.
+  const selected = authorizedSupportSql(ctx, "s", true);
+  const permitted = knownSupportSql(ctx);
+  // The outer WHERE proves this exact support key. Recheck the full policy
+  // for every other support before counting corroboration or authority terms.
+  const held = heldClaimSql("c", {
+    ...permitted,
+    sql: `(s.support_key=json_extract(j.value,'$[1]') OR (${permitted.sql}))`,
+  });
+  const exact = new Map<string, PinnedSupport>();
+  const supportKeys: string[] = [];
+  const owner = cursor ?? new ReceiptPairCursor();
+  const rows = owner.prepare(ctx.db, `
+    SELECT c.claim_id,c.status,c.kind,c.asserted_at,c.is_world_typed,m.payload AS semantic_payload,
+           s.support_origin,s.support_key,s.source_key,s.grant_revision,s.anchors,s.admission,s.admitted_at,
+           ${held.sql} AS held
+      FROM json_each(?) j
+      CROSS JOIN claim_v2_support s ON s.support_key=json_extract(j.value,'$[1]')
+      CROSS JOIN claims c ON c.claim_id=s.claim_id
+      LEFT JOIN claim_v2_semantics m ON m.claim_id=c.claim_id
+     WHERE c.claim_id=json_extract(j.value,'$[0]') AND c.status='live' AND (${claim.sql}) AND (${selected.sql})`);
+  let bytes = 0;
+  let complete = false;
+  try {
+    for (const item of rows.iterate(...held.bindings, JSON.stringify(pairs), ...claim.bindings, ...selected.bindings)) {
+      const { claim_id, status, kind, asserted_at, is_world_typed, semantic_payload, held: isHeld, ...row } = item;
+      bytes += Buffer.byteLength(row.admission) + Buffer.byteLength(row.anchors) + Buffer.byteLength(semantic_payload ?? "");
+      if (bytes > MAX_RECEIPT_BATCH_BYTES) return;
+      reuse.claims.set(claim_id, { status, kind, asserted_at, is_world_typed, semantic_payload });
+      exact.set(`${scope}\0${claim_id}\0${row.support_key}`, { row, held: isHeld !== 0, permitted });
+      supportKeys.push(row.support_key);
+    }
+    complete = true;
+  } finally {
+    // An abandoned Bun iterator can otherwise retain the read snapshot.
+    if (!cursor || !complete) owner.clear();
+  }
+  if (supportKeys.length === 0) return;
+  // Bound event and allocation fanout before the shared bulk loaders allocate.
+  const inputs = ctx.db.query<{ refs: number; bytes: number; allocations: number }, [string]>(`
+    WITH requested AS (SELECT value AS support_key FROM json_each(?))
+    SELECT count(*) AS refs, coalesce(sum(octet_length(e.connector_id)+octet_length(e.source_record_id)+
+      octet_length(e.text)+octet_length(e.metadata)+
+      octet_length(e.subjects)+octet_length(e.attachments)),0) AS bytes,
+      (SELECT count(*) FROM requested r CROSS JOIN semantic_allocations a USING(support_key)) AS allocations
+    FROM requested r CROSS JOIN claim_v2_support_events se USING(support_key)
+    CROSS JOIN events e ON e.event_id=se.event_id`).get(JSON.stringify(supportKeys))!;
+  if (inputs.refs > 512 || inputs.allocations > 1024 || inputs.bytes > MAX_RECEIPT_BATCH_BYTES) return;
+  prefetchSupportFacts(ctx, reuse, supportKeys);
+  const facts = [...reuse.servableEvents.values()].filter((e): e is ServableEvent => e !== null);
+  const prefix = eventDecisionPrefix(ctx);
+  for (const [id, decision] of authorizeEventsBatch(ctx, ctx.principal.grant, facts, reuse.grantOf)) {
+    reuse.eventDecisions.set(prefix + id, decision.allow);
+  }
+  return () => {
+    // Grounding pins charge on first use, so even their cache is page-local.
+    const budget: ReadBudget = { bytes: 0, verifiedClaims: new WeakMap() };
+    txReadReuse.set(budget, new WeakMap([[ctx.db, { ...reuse, receiptSupports: { wire, scope, exact }, groundingReads: new Map() }]]));
+    return budget;
+  };
+}
+
+/**
+ * Return the exact content inputs for one source-only proof. The batch has
+ * already run authorizedClaimSql, knownSupportSql and the full hold aggregate
+ * in this read transaction. Recheck the claim grant and each newly loaded
+ * event here. A digest hit can replace only immutable validation, never a
+ * missing, denied, historical or unverified input.
+ */
+export function receiptContentKey(
+  ctx: ServeContext, item: WorldClaimBasis, budget: ReadBudget,
+): { digest: string; admission: string } | undefined {
+  if (ctx.principal.kind !== "agent" || !ctx.db.inTransaction || ctx.selection !== undefined ||
+      ctx.principal.grant.subjects !== null || item.supports.length !== 1 ||
+      budget.claimVerifications !== undefined || activeWorldRegistry() !== WORLD_REGISTRY) return;
+  const reuse = txReadReuse.get(budget)?.get(ctx.db);
+  if (!reuse?.receiptSupports || reuse.receiptSupports.wire !== receiptWire(ctx)) return;
+  const { scope } = reuse.receiptSupports;
+  const expected = item.supports[0]!;
+  const pinned = reuse.receiptSupports.exact.get(`${scope}\0${item.claim_id}\0${expected.support_key}`);
+  const claim = reuse.claims.get(item.claim_id);
+  if (!pinned || pinned.held || !claim || claim.status !== "live" || claim.is_world_typed !== 1 ||
+      typeof claim.semantic_payload !== "string" || pinned.row.support_origin !== "source" ||
+      !Number.isSafeInteger(pinned.row.grant_revision)) return;
+  // This specialization excludes subject-constrained grants. Only type and
+  // occurrence time can constrain this public claim independently of events.
+  if (!authorize({ ...ctx.principal.grant, ceiling: "private" }, {
+    id: item.claim_id, sensitivity: "public", type: claim.kind, occurred_at: claim.asserted_at,
+  }).allow) return;
+  const { row } = pinned;
+  const refs = reuse.supportEvents.get(row.support_key);
+  const allocations = reuse.allocations.get(row.support_key);
+  if (!refs?.length || refs.length > 64 || !allocations?.size) return;
+  const prefix = eventDecisionPrefix(ctx);
+  const identities: string[] = [];
+  for (const ref of refs) {
+    const current = reuse.events.get(ref.event_id);
+    if (!current?.identity || current.identity.deleted || current.source_key !== row.source_key ||
+        current.content_hash !== ref.event_content_hash || !reuse.servableEvents.get(ref.event_id) ||
+        reuse.eventDecisions.get(prefix + ref.event_id) !== true) return;
+    // Many claims can rely on a very large event. The fresh fingerprint
+    // includes every column and native referent, even the full source text.
+    if (!current.fingerprint) return;
+    identities.push(current.fingerprint);
+  }
+  // SQL records here are bounded, strict and transaction-private. Include
+  // both receipt keys, all evidence bytes read by the endpoint/anchor checks,
+  // and every allocation, even when the ledger's revision did not change.
+  const digest = sha256Hex(JSON.stringify([
+    scope, item.claim_id, item.semantic_key, expected.support_key, expected.admission_hash,
+    claim, row, refs, identities, [...allocations],
+  ]));
+  return { digest, admission: row.admission };
 }
 
 const EVENT_WITH_BINDING_SQL = `
@@ -427,18 +611,7 @@ function lookupEventVerified(
     reuse?.events.set(eventId, null);
     return null;
   }
-  let identity: CaptureEvent | null = null;
-  try {
-    identity = eventFromRow(row, db);
-  } catch {
-    identity = null;
-  }
-  const entry: CachedEventLookup = {
-    content_hash: row.content_hash,
-    source_key: row.binding_source_key,
-    native_valid: row.native_valid,
-    identity,
-  };
+  const entry = verifiedLookup(db, row);
   reuse?.events.set(eventId, entry);
   return entry;
 }
@@ -545,8 +718,9 @@ export function eligibleWorldClaim(
   if (caches !== undefined && cache === undefined) {
     cache = new Map(); caches.set(ctx.db, cache);
   }
-  const reuse = cache !== undefined ? getOrCreateTxReuse(budget, ctx.db) : undefined;
+  const reuse = cache !== undefined ? getOrCreateTxReuse(budget, ctx) : undefined;
   const key = cache === undefined ? "" : (() => {
+    if (reuse?.receiptSupports) return JSON.stringify([claimId, reuse.receiptSupports.scope, valid, options]);
     const fastOwnerSimple =
       ctx.principal.kind === "owner" &&
       ctx.selection === undefined &&
@@ -651,7 +825,7 @@ function isQualifiedSuppliedRef(ref: RawSubjectRef): ref is QualifiedSuppliedRef
 /**
  * Exact reuse-backed equivalent of `validateWorldEndpointProofs` for v1 source
  * admissions: avoids re-querying `events` and `source_event_bindings` or
- * re-running `eventFromRow` when `reuse` already holds verified events.
+ * re-running `verifyEvidenceRow` when `reuse` already holds verified events.
  */
 function validateV1SourceEndpointsWithReuse(
   db: Database,
@@ -661,7 +835,7 @@ function validateV1SourceEndpointsWithReuse(
   reuse: ReadReuse,
 ): boolean {
   const allAnchors = [...semantic.anchors, ...semantic.perspective.anchors];
-  const cited: { anchor: (typeof allAnchors)[number]; event: CaptureEvent; sourceKey: string | null }[] = [];
+  const cited: { anchor: (typeof allAnchors)[number]; event: EvidenceEvent; sourceKey: string | null }[] = [];
   for (let i = 0; i < allAnchors.length; i += 1) {
     const anchor = allAnchors[i]!;
     const stored = lookupEventVerified(db, anchor.event_id, reuse);
@@ -795,25 +969,23 @@ function readEligibleWorldClaim(
   const rawSourceKeys = new Set<string>();
   // Custody selects only the receipt's exact bounded keys. The full admission,
   // immutable event identity and CURRENT source policy are still proved below.
-  const permitted = proof === "receipt_custody" ? { sql: "length(s.admission)<=524288", bindings: [] } : cachedKnownSupportSql(ctx, options.cutoff, reuse);
+  const pinned = reuse?.receiptSupports && proof === undefined && !options.historical &&
+      options.cutoff === undefined && options.supportKeys?.length === 1
+    ? reuse.receiptSupports.exact.get(`${reuse.receiptSupports.scope}\0${claimId}\0${options.supportKeys[0]}`)
+    : undefined;
+  const permitted = proof === "receipt_custody"
+    ? { sql: "length(s.admission)<=524288", bindings: [] }
+    : pinned?.permitted ?? cachedKnownSupportSql(ctx, options.cutoff, reuse);
   const grantOf = reuse?.grantOf ?? createReadReuse(ctx.db).grantOf;
   const prefetchedSupportsKey =
     reuse !== undefined && proof !== "receipt_custody" && options.cutoff === undefined && options.supportKeys === undefined
       ? `${supportScopeKey(ctx, undefined)}\0${claimId}`
       : null;
-  const supportRows =
-    prefetchedSupportsKey !== null && reuse!.supports.has(prefetchedSupportsKey)
-      ? reuse!.supports.get(prefetchedSupportsKey)!
-      : ctx.db
-          .query<
-            Support,
-            (string | number)[]
-          >(`SELECT s.* FROM claim_v2_support s WHERE claim_id=? AND ${permitted.sql}${options.supportKeys === undefined ? "" : " AND support_key IN (SELECT value FROM json_each(?))"} ORDER BY support_key LIMIT ${MAX_SUPPORTS + 1}`)
-          .all(claimId, ...permitted.bindings, ...(options.supportKeys === undefined ? [] : [JSON.stringify(options.supportKeys)]));
-  const decisionPrefix =
-    reuse === undefined
-      ? ""
-      : `${ctx.principal.kind === "owner" ? "owner" : `${ctx.principal.agent.agent_id}:${ctx.principal.grant_epoch}`}|${ctx.sourcePurpose ?? "recall"}|`;
+  const prepared = pinned ? [pinned.row] : prefetchedSupportsKey === null ? undefined : reuse?.supports.get(prefetchedSupportsKey);
+  const supportRows = prepared ?? ctx.db.query<Support, (string | number)[]>(
+    `SELECT s.* FROM claim_v2_support s WHERE claim_id=? AND ${permitted.sql}${options.supportKeys === undefined ? "" : " AND support_key IN (SELECT value FROM json_each(?))"} ORDER BY support_key LIMIT ${MAX_SUPPORTS + 1}`,
+  ).all(claimId, ...permitted.bindings, ...(options.supportKeys === undefined ? [] : [JSON.stringify(options.supportKeys)]));
+  const decisionPrefix = reuse === undefined ? "" : eventDecisionPrefix(ctx);
   for (const row of supportRows) {
     if (row.support_origin === "native_owner") rawHasNative = true;
     rawSourceKeys.add(row.source_key);
@@ -1019,7 +1191,7 @@ function readEligibleWorldClaim(
           reuse.heldClaims.set(heldKey, held);
           if (held) return null;
         }
-      } else if (heldUntilCorroborated(ctx.db, claimId, permitted)) {
+      } else if (pinned?.held ?? heldUntilCorroborated(ctx.db, claimId, permitted)) {
         return null;
       }
     }

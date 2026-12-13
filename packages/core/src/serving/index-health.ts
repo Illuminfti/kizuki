@@ -1,3 +1,4 @@
+import { hasSearchDocumentIds } from "../search/schema";
 import { resolve } from "node:path";
 import type { Database } from "bun:sqlite";
 import { authorize, sensitivity, denyClassesOf, type Grant } from "../agents";
@@ -5,7 +6,7 @@ import { readDerivedMeta } from "../derived-meta";
 import { sourceEventsAllowed, sourcePolicyEpoch, sourceSensitivity, type SourceGrantLookup, type SourcePurpose } from "../ledger/source-grants";
 import { tableExists } from "../ledger/schema";
 import { eventIdFromReference } from "../retrieval/ids";
-import { timelineSelection } from "../query/timeline";
+import { hasMissingLedgerIndex } from "../query/timeline";
 import type { ServeContext } from "./types";
 import type { CanonPage } from "../vault/pages";
 import { stringArray } from "../vault/pages";
@@ -21,6 +22,7 @@ import {
   pageDecision,
   pageScope,
   type CanonIndex,
+  type CanonOverview,
 } from "./canon";
 import type { CanonAccessPhase } from "./canon-access";
 import { principalName } from "./gate";
@@ -90,7 +92,7 @@ function computePageDigest(permitted: readonly CanonPage[], holds: ReadonlySet<s
 export function visibleCanonStamp(
   ctx: ServeContext,
   grant: Grant,
-  index: CanonIndex,
+  index: CanonOverview,
   allowReadTransaction = false,
 ): string | null {
   if (!allowReadTransaction && ctx.db.inTransaction) return null;
@@ -279,13 +281,13 @@ function loadIndexedCanonSet(
   pages: readonly CanonPage[],
 ): Set<string> {
   const indexedCanon = new Set<string>();
-  const hasContentShadow = tableExists(db, "search_docs_content");
+  const hasContentShadow = hasSearchDocumentIds(db);
   if (ownerFullCorpus) {
     let rows: { path: string; doc_id: string }[];
     if (hasContentShadow) {
       try {
         rows = db.query<{ path: string; doc_id: string }, []>(
-          "SELECT sd.path, sd.doc_id FROM search_documents sd JOIN search_docs_content c ON c.id = sd.rowid WHERE sd.scope='canon' AND c.c0 = sd.doc_id",
+          "SELECT sd.path, sd.doc_id FROM search_documents sd JOIN main.search_docs_content c ON c.id = sd.rowid WHERE sd.scope='canon' AND c.c0 = sd.doc_id",
         ).all();
       } catch {
         rows = db.query<{ path: string; doc_id: string }, []>(
@@ -305,7 +307,7 @@ function loadIndexedCanonSet(
   if (hasContentShadow) {
     try {
       stmt = db.query<{ path: string; doc_id: string }, [string]>(
-        "SELECT sd.path, sd.doc_id FROM search_documents sd JOIN search_docs_content c ON c.id = sd.rowid WHERE sd.scope='canon' AND sd.doc_id IN (SELECT value FROM json_each(?)) AND c.c0 = sd.doc_id",
+        "SELECT sd.path, sd.doc_id FROM search_documents sd JOIN main.search_docs_content c ON c.id = sd.rowid WHERE sd.scope='canon' AND sd.doc_id IN (SELECT value FROM json_each(?)) AND c.c0 = sd.doc_id",
       );
     } catch {
       stmt = db.query<{ path: string; doc_id: string }, [string]>(
@@ -634,14 +636,15 @@ export function visibleLedgerIndexMissing(ctx: ServeContext, grant: Grant): bool
     const cached = missingCache.get(cacheKey);
     if (cached !== undefined) return cached;
   }
-  const missing = timelineSelection(ctx.db, {
-    ceiling: grant.ceiling, limit: 1, missingSearchIndex: true,
+  const missing = hasMissingLedgerIndex(ctx.db, {
+    ...(ctx.selection === undefined ? {} : { selection: ctx.selection }),
+    ceiling: grant.ceiling,
     ...(grant.types === null ? {} : { kinds: grant.types }),
     ...(grant.subjects === null ? {} : { subjects: grant.subjects }),
     ...(grant.since === null ? {} : { since: grant.since }),
     ...(grant.until === null ? {} : { until: grant.until }),
     source: { owner: ctx.principal.kind === "owner", purpose: ctx.sourcePurpose ?? "recall", deny_classes: denyClassesOf(grant) },
-  }).length > 0;
+  });
   if (cacheKey !== null && ownerState?.cacheable === true && missingCache !== null) {
     lruSet(missingCache, cacheKey, missing, MAX_INDEX_HEALTH_CACHE);
   }

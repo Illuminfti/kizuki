@@ -7,11 +7,24 @@ import { allocateRef, ref, type RefScope } from "./common";
 import { rawSubjectMembership } from "../../query/selection";
 export { rawSubjectMembership } from "../../query/selection";
 
+// A connector can collect many independent sources. Drive the lookup by
+// (source_key,event_id), then check the exact namespace, subject and full
+// event policy. The binding is unique per event, including for grouped reads.
+const BOUND_EVENTS = "source_event_bindings member CROSS JOIN events ON events.event_id=member.event_id";
+const BOUND_NAMESPACE = "events.connector_id=? AND member.source_key=?";
 function permittedMembership(scope: RefScope, raw: RawSubjectRef) {
   const exact = rawSubjectMembership(raw);
   if (exact === null) return null;
   const policy = authorizedEventSql(scope.ctx);
-  return { sql: `${exact.sql} AND ${policy.clauses.join(" AND ")}`, bindings: [...exact.bindings, ...policy.bindings] };
+  const where = `${exact.sql} AND ${policy.clauses.join(" AND ")}`;
+  const bindings = [...exact.bindings, ...policy.bindings];
+  if (raw.kind !== "occurrence" && "namespace" in raw) {
+    // Keep the canonical selection predicate. The extra key only narrows
+    // the outer loop, including for a caller without a subject restriction.
+    return { sql: `FROM ${BOUND_EVENTS} WHERE ${where} AND member.source_key=?`,
+      bindings: [...bindings, raw.namespace.source_key] };
+  }
+  return { sql: `FROM events WHERE ${where}`, bindings };
 }
 /**
  * Answers already given inside one reference transaction. A packet or an
@@ -62,8 +75,8 @@ function permittedSubjectIds(scope: RefScope, namespace: { connector_id: string;
 }
 function subjectScan(scope: RefScope, namespace: { connector_id: string; source_key: string }) {
   const policy = authorizedEventSql(scope.ctx);
-  const sql = `SELECT DISTINCT json_extract(subject_item.value,'$.subject_id') AS id FROM events, json_each(events.subjects) subject_item
-    WHERE events.connector_id=? AND EXISTS(SELECT 1 FROM source_event_bindings b WHERE b.event_id=events.event_id AND b.source_key=?)
+  const sql = `SELECT DISTINCT json_extract(subject_item.value,'$.subject_id') AS id FROM ${BOUND_EVENTS} CROSS JOIN json_each(events.subjects) subject_item
+    WHERE ${BOUND_NAMESPACE}
     AND typeof(json_extract(subject_item.value,'$.subject_id'))='text' AND ${policy.clauses.join(" AND ")}`;
   const bindings = [namespace.connector_id, namespace.source_key, ...policy.bindings];
   return { sql, bindings, statement: JSON.stringify(["subjects", scope.ns.id, sql, bindings]) };
@@ -76,13 +89,13 @@ function preparedSubjectIds(scope: RefScope, namespace: { connector_id: string; 
   return memo.byStatement.get(subjectScan(scope, namespace).statement) as ReadonlySet<string> | undefined;
 }
 function issuePermitted(scope: RefScope, raw: RawSubjectRef, members: NonNullable<ReturnType<typeof permittedMembership>>): RawSubjectWireRef | null {
-  if (scope.ctx.db.query(`SELECT 1 FROM events WHERE ${members.sql} LIMIT 1`).get(...members.bindings) === null) return null;
+  if (scope.ctx.db.query(`SELECT 1 ${members.sql} LIMIT 1`).get(...members.bindings) === null) return null;
   const { ctx, ns } = scope, token = subjectTarget(scope, raw);
   // Only permitted exact memberships are materialized. This is one set-based
   // operation; no hidden event text or event list enters the serving process.
   ctx.db.query(`INSERT OR IGNORE INTO world_wire_raw_subject_members(namespace_id,wire_ref,event_id,source_key)
     SELECT ?,?,events.event_id,coalesce((SELECT source_key FROM source_event_bindings b WHERE b.event_id=events.event_id),'')
-    FROM events WHERE ${members.sql} ORDER BY events.event_id`).run(ns.id, token, ...members.bindings);
+    ${members.sql} ORDER BY events.event_id`).run(ns.id, token, ...members.bindings);
   return ref("raw_subject", token);
 }
 /** The subject's wire identity in this namespace, allocated on first issue. */
@@ -141,8 +154,8 @@ function issueSubjectGroup(scope: RefScope, namespace: { connector_id: string; s
   const policy = authorizedEventSql(scope.ctx);
   scope.ctx.db.query(`INSERT OR IGNORE INTO world_wire_raw_subject_members(namespace_id,wire_ref,event_id,source_key)
     SELECT ?,json_extract(wanted.value,'$[0]'),events.event_id,coalesce((SELECT source_key FROM source_event_bindings b WHERE b.event_id=events.event_id),'')
-    FROM events CROSS JOIN json_each(events.subjects) subject_item CROSS JOIN json_each(?) wanted
-    WHERE events.connector_id=? AND EXISTS(SELECT 1 FROM source_event_bindings b WHERE b.event_id=events.event_id AND b.source_key=?)
+    FROM ${BOUND_EVENTS} CROSS JOIN json_each(events.subjects) subject_item CROSS JOIN json_each(?) wanted
+    WHERE ${BOUND_NAMESPACE}
       AND json_extract(subject_item.value,'$.subject_id')=json_extract(wanted.value,'$[1]') AND ${policy.clauses.join(" AND ")}
     ORDER BY wanted.key, events.event_id`).run(scope.ns.id, JSON.stringify(pending.map(item => [item.token, (item.raw as { id: string }).id])),
     namespace.connector_id, namespace.source_key, ...policy.bindings);
@@ -162,7 +175,7 @@ export function resolveRawSubjectRef(scope: RefScope, value: ScopedRef): RawSubj
   try { raw = JSON.parse(row.raw_ref); } catch { return null; }
   if (!rawRef(raw) || row.raw_key !== sha256Hex(rawSubjectRefKey(raw))) return null;
   const members = permittedMembership(scope, raw);
-  if (members === null || scope.ctx.db.query(`SELECT 1 FROM events WHERE ${members.sql} LIMIT 1`).get(...members.bindings) === null) return null;
+  if (members === null || scope.ctx.db.query(`SELECT 1 ${members.sql} LIMIT 1`).get(...members.bindings) === null) return null;
   // New independent captures extend custody without changing the wire identity.
   return issueRawSubjectRef(scope, raw) === null ? null : raw;
 }

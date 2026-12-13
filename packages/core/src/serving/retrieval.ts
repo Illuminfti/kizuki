@@ -3,7 +3,7 @@ import { sourcePolicyEpoch, isLocalSourcePort } from "../ledger/source-grants";
 import { DOCUMENT_SCOPE_CAPABILITY, validateGraphResult, validateRetrievalResult } from "../contracts/retrieval";
 import type { RetrievalDocKind, RetrievalPort, RetrievalQuery } from "../contracts/retrieval";
 import type { GraphEdge, GraphEdgeKind } from "../graph/graph";
-import { bareRetrievalId } from "../retrieval/ids";
+import { bareRetrievalId, isNamespacedRetrievalId } from "../retrieval/ids";
 import { loadEmbeddingSelection } from "../serve/config";
 import type { SearchOptions } from "../search/query";
 import type { ServeContext } from "./types";
@@ -71,9 +71,11 @@ export async function retrievalCandidates(
   const domainLabels = domain?.partial ? ["retrieval-domain-partial"] : [];
   const unsupported = wanted === "hybrid" && !scoped ? ["retrieval-vector-unavailable"] : [];
   const request: RetrievalQuery = {
-    text: query, mode, scope: { kinds,
-      ...(domain === undefined ? {} : { documents: domain.documents }),
-      ...(options.subjects === undefined ? {} : { subjects: options.subjects }),
+    text: query, mode, scope: { kinds: [...kinds],
+      // Keep the publication proof and narrowed grant independent from
+      // mutable input handed to a provider, including nested metadata.
+      ...(domain === undefined ? {} : { documents: structuredClone(domain.documents) }),
+      ...(options.subjects === undefined ? {} : { subjects: [...options.subjects] }),
       ...(options.since === undefined ? {} : { since: options.since }),
       ...(options.until === undefined ? {} : { until: options.until }),
     },
@@ -97,7 +99,11 @@ export async function retrievalCandidates(
       return { ids: [], ...(domain === undefined ? {} : { semantic: domain }), degraded: ["retrieval-unavailable", "retrieval-invalid-response", ...vectorUnavailable] };
     }
     return {
-      ids: validated.hits.map((hit) => hit.doc_id),
+      // A port nominates identities, never a broader corpus. Both its
+      // declared kind and the namespace must agree with the request.
+      ids: validated.hits
+        .filter((hit) => kinds.includes(hit.kind) && isNamespacedRetrievalId(hit.doc_id, hit.kind))
+        .map((hit) => hit.doc_id),
       ...(domain === undefined ? {} : { semantic: domain }),
       // Provider strings are not a public diagnostic channel.
       degraded: [
