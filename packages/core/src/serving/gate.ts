@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { isLedgerBusy } from "../ledger/busy";
+import { withTableSnapshot } from "../ledger/schema";
 import { purgeReadEpoch } from "../derived-holds";
 import { canonReadGeneration } from "../canon/write-intent";
 import { sourcePolicyEpoch } from "../ledger/source-grants";
@@ -893,7 +894,7 @@ function gated<T, C extends ResponseContract, V = T | null, Q extends readonly u
       try {
         const served = run({ ctx: live, at });
         const commitRecheck = () =>
-          withReadPublication(live.db, () => {
+          withReadPublication(live.db, () => withTableSnapshot(live.db, () => {
             const current = liveContext(live);
             if (current === null) throw new ServeError("unknown_agent", "unknown agent");
             if (!toolAllowed(current.principal.grant, tool)) throw new ServeError("tool_not_granted", "tool not granted");
@@ -901,7 +902,7 @@ function gated<T, C extends ResponseContract, V = T | null, Q extends readonly u
             const final = recheck({ ctx: fresh, at }, served);
             validatePublication(fresh, tool, final);
             return envelopeOf<T, C, V, Q>(fresh, tool, args, at, finishAudit, final, contract);
-          });
+          }));
         return live.principal.kind === "owner" && isReadOnlyTool(tool)
           ? withCommittedAuditChanges(live.db, commitRecheck)
           : commitRecheck();
@@ -940,7 +941,7 @@ function gated<T, C extends ResponseContract, V = T | null, Q extends readonly u
         let prior: { before: GateEpochs; served: Served<T> } | undefined;
         for (let attempt=0;;attempt++) {
           if (bound) assertSettledRead(live.db);
-          const snapshot = live.db.transaction(() => {
+          const snapshot = live.db.transaction(() => withTableSnapshot(live.db, () => {
             assertPublicationAuthority(ctx, live);
             const before = readGateEpochs(live.db, { ...epochOpts, captureToken: health || bound });
             const call = { ctx: read, at };
@@ -949,10 +950,10 @@ function gated<T, C extends ResponseContract, V = T | null, Q extends readonly u
             if (!recheck) throw new ServeError("error", "missing health projection");
             live.requestCanon?.clear();
             return { before, served: recheck(call,prior.served) };
-          }).deferred();
+          })).deferred();
           const {before,served} = snapshot;
           if (bound) assertSettledRead(live.db);
-          const publish = () => {
+          const publish = () => withTableSnapshot(live.db, () => {
             checkEpochs(before,readGateEpochs(live.db,epochOpts));
             assertPublicationAuthority(ctx, live);
             if ((health || bound) && !snapshotUnchanged(live.db, before)) {
@@ -960,7 +961,7 @@ function gated<T, C extends ResponseContract, V = T | null, Q extends readonly u
               validatePublication(live, tool, served);
             }
             return envelopeOf<T, C, V, Q>(live, tool, args, at, finishAudit, served, contract);
-          };
+          });
           const commitSnapshotRead = () => withReadPublication(live.db, publish);
           // Skip even the lock attempt when already stale, except for
           // the final authorization check before a retryable refusal.
@@ -1032,11 +1033,11 @@ async function gatedAsync<T, C extends ResponseContract, V = T | null, Q extends
     try {
       const served = await run({ ctx: live, at });
       const commitAsyncV2 = () =>
-        withReadPublication(live.db, () => {
+        withReadPublication(live.db, () => withTableSnapshot(live.db, () => {
           assertPublicationAuthority(ctx, live);
           validatePublication(live, tool, served);
           return envelopeOf<T, C, V, Q>(live, tool, args, at, finishAudit, served, contract);
-        });
+        }));
       return live.principal.kind === "owner" && isReadOnlyTool(tool)
         ? withCommittedAuditChanges(live.db, commitAsyncV2)
         : commitAsyncV2();

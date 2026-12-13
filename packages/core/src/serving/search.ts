@@ -1,4 +1,4 @@
-import { currentSemanticNomination, type RetrievalDomain } from "./retrieval-domain";
+import { filterCurrentSemanticNominations } from "./retrieval-domain";
 import { normalizeReadArgs, type SearchArgsV2 } from "./v2/read-input";
 import { searchableText, servedTextMatcher } from "./search-match";
 import type { Database } from "bun:sqlite";
@@ -44,8 +44,8 @@ import {
   ownerCannotHaveDeniedEvents,
   quotedChunk,
   readServableEvents,
+  WITHHELD_SCAN_BOUND,
 } from "./ledger";
-import { WITHHELD_SCAN_BOUND } from "./query-events";
 import { isQuestionQuery } from "../search/relax";
 import { ServeError } from "./types";
 import type { CanonChunk, QuotedChunk, ServeContext, ResponseContract, ResponseEnvelope } from "./types";
@@ -214,7 +214,7 @@ function classify(
   readAccess: CanonReadAccess,
   grantOf: SourceGrantLookup,
   matches?: ReturnType<typeof servedTextMatcher>["matches"],
-  semantic?: RetrievalDomain,
+  verifiedSemantic?: ReadonlySet<string>,
   withheldOnly = false,
 ): Classification {
   const result: Classification = { canon: [], quoted: [], withheld: [] };
@@ -313,7 +313,7 @@ function classify(
         result.withheld.push({ id: page.id, reason: decision.reason });
         continue;
       }
-      if (matches !== undefined && !currentSemanticNomination(index.sourceContext, index, semantic, hit.doc_id) && !matches(
+      if (matches !== undefined && verifiedSemantic?.has(hit.doc_id) !== true && !matches(
         searchableText(typeof page.data["title"] === "string" ? page.data["title"] : "", undefined, index.sourceContext.servingSecrets),
         searchableText(page.body, LEDGER_EXCERPT, index.sourceContext.servingSecrets),
       )) continue;
@@ -332,7 +332,7 @@ function classify(
       if (decision !== undefined) result.withheld.push({ id: quoted.event_id, reason: decision.reason });
       continue;
     }
-    if (matches !== undefined && !currentSemanticNomination(index.sourceContext, index, semantic, hit.doc_id) && !matches("", searchableText(quoted.text, fullText ? undefined : LEDGER_EXCERPT, index.sourceContext.servingSecrets))) continue;
+    if (matches !== undefined && verifiedSemantic?.has(hit.doc_id) !== true && !matches("", searchableText(quoted.text, fullText ? undefined : LEDGER_EXCERPT, index.sourceContext.servingSecrets))) continue;
     seen.add(hit.doc_id);
     result.quoted.push({ event_id: quoted.event_id, source: quoted, sensitivity: decision.sensitivity });
   }
@@ -616,13 +616,16 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
         runRankedLoop();
       }
       if (!question) {
+      const verifiedSemantic = nominated.semantic === undefined
+        ? undefined
+        : filterCurrentSemanticNominations(ctx, index, nominated.semantic, nominated.ids, readAccess, grantOf);
       absorbClassification(
         classified,
         classify(
           ctx.db,
           index,
           narrowed,
-          nominated.ids.filter(id => nominated.semantic === undefined || currentSemanticNomination(ctx, index, nominated.semantic, id)).map((doc_id) => ({
+          (verifiedSemantic === undefined ? nominated.ids : nominated.ids.filter(id => verifiedSemantic.has(id))).map((doc_id) => ({
             doc_id,
             scope: doc_id.startsWith("page:") ? "canon" : "ledger",
           } as const)),
@@ -631,7 +634,7 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
           readAccess,
           grantOf,
           matcher?.matches,
-          nominated.semantic,
+          verifiedSemantic,
         ),
         quoteCollector,
       );

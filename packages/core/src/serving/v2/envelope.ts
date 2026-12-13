@@ -5,6 +5,7 @@ import { loadCanon } from "../canon";
 import { resolvePrincipal } from "../../agents";
 import type { Tool } from "../../agents";
 import { isLedgerBusy } from "../../ledger/busy";
+import { withTableSnapshot } from "../../ledger/schema";
 import { issueWorldRef, worldNamespace } from "../../world/references";
 import { ledgerBusyServeError } from "../gate";
 import { ENVELOPE_V2_SCHEMA, ServeError } from "../types";
@@ -23,18 +24,19 @@ export function sealEnvelope<
 >(ctx: ServeContext, tool: K, at: string, canon: C, quoted: Q, data: T, message?: "dry_run"): EnvelopeV2<unknown, K, readonly import("../../contracts/scoped-tools").CanonChunkV2[], readonly (import("../../contracts/scoped-tools").QuotedChunkV2 | import("../../world/ops/evidence-types").WorldQuotedEvidence)[]> {
   try {
     return ctx.db
-      .transaction((): EnvelopeV2<unknown, K, readonly import("../../contracts/scoped-tools").CanonChunkV2[], readonly (import("../../contracts/scoped-tools").QuotedChunkV2 | import("../../world/ops/evidence-types").WorldQuotedEvidence)[]> => {
+      .transaction((): EnvelopeV2<unknown, K, readonly import("../../contracts/scoped-tools").CanonChunkV2[], readonly (import("../../contracts/scoped-tools").QuotedChunkV2 | import("../../world/ops/evidence-types").WorldQuotedEvidence)[]> => withTableSnapshot(ctx.db, () => {
         const principal = resolvePrincipal(ctx.db, ctx.principal);
         if (principal === null) throw new ServeError("unknown_agent", "unknown agent");
         const ns = worldNamespace(ctx.db, principal);
         const index = canon.length === 0 ? undefined : loadCanon({ ...ctx, principal });
-        prepareChunkReferences({ ctx: { ...ctx, principal }, ns }, canon, tool === "world_view" ? [] : quoted);
+        const scope = { ctx: { ...ctx, principal }, ns };
+        const prepared = prepareChunkReferences(scope, canon, tool === "world_view" ? [] : quoted);
         return {
           schema: ENVELOPE_V2_SCHEMA,
           tool,
           principal: issueWorldRef(ctx.db, ns, "principal", ns.principalId),
           at,
-          canon: canon.map(chunk => projectCanonChunk({ ctx: { ...ctx, principal }, ns }, chunk, index)),
+          canon: canon.map(chunk => projectCanonChunk(scope, chunk, index, prepared)),
           quoted: quoted.map(chunk => {
             // world_view already has a closed evidence expansion contract.
             // Preserve it rather than dropping its bounded span metadata.
@@ -45,11 +47,11 @@ export function sealEnvelope<
                 offset: source.offset, returned: source.returned, total: source.total,
                 truncated: source.truncated === true };
             }
-            return projectQuotedChunk({ ctx: { ...ctx, principal }, ns }, chunk);
+            return projectQuotedChunk(scope, chunk, prepared);
           }),
-          data: projectToolData({ ctx: { ...ctx, principal }, ns }, tool, data, message),
+          data: projectToolData(scope, tool, data, message),
         };
-      })
+      }))
       .immediate();
   } catch (error) {
     if (error instanceof ServeError || !isLedgerBusy(error)) throw error;

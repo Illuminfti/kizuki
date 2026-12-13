@@ -274,17 +274,34 @@ function isStandardDoc(doc: RetrievalDoc): boolean {
   );
 }
 
+function isStandardDocMetadata(meta: RetrievalDocumentScope["metadata"]): boolean {
+  return (
+    Object.keys(meta).length === 9 &&
+    meta.authority !== undefined && meta.doc_id !== undefined && meta.kind !== undefined &&
+    meta.occurred_at !== undefined && meta.provenance !== undefined && meta.sensitivity !== undefined &&
+    meta.subjects !== undefined && meta.taint !== undefined && meta.updated_at !== undefined
+  );
+}
+
+function formatStandardDocMetadata(meta: RetrievalDocumentScope["metadata"]): string {
+  return (
+    `{"authority":${JSON.stringify(meta.authority)},"doc_id":${JSON.stringify(meta.doc_id)},"kind":${JSON.stringify(meta.kind)},` +
+    `"occurred_at":${JSON.stringify(meta.occurred_at)},"provenance":${JSON.stringify(meta.provenance)},` +
+    `"sensitivity":${JSON.stringify(meta.sensitivity)},"subjects":${JSON.stringify(meta.subjects)},` +
+    `"taint":${JSON.stringify(meta.taint)},"updated_at":${JSON.stringify(meta.updated_at)}}`
+  );
+}
+
 function docMetadataCanonical(doc: RetrievalDoc): string {
   if (!isStandardDoc(doc)) {
     const { title: _t, text: _b, ...metadata } = doc;
     return canonicalJson(metadata);
   }
-  return (
-    `{"authority":${JSON.stringify(doc.authority)},"doc_id":${JSON.stringify(doc.doc_id)},"kind":${JSON.stringify(doc.kind)},` +
-    `"occurred_at":${JSON.stringify(doc.occurred_at)},"provenance":${JSON.stringify(doc.provenance)},` +
-    `"sensitivity":${JSON.stringify(doc.sensitivity)},"subjects":${JSON.stringify(doc.subjects)},` +
-    `"taint":${JSON.stringify(doc.taint)},"updated_at":${JSON.stringify(doc.updated_at)}}`
-  );
+  return formatStandardDocMetadata(doc);
+}
+
+function scopeMetadataCanonical(meta: RetrievalDocumentScope["metadata"]): string {
+  return isStandardDocMetadata(meta) ? formatStandardDocMetadata(meta) : canonicalJson(meta);
 }
 
 function canonicalRetrievalDoc(doc: RetrievalDoc): string {
@@ -1315,22 +1332,28 @@ export class NativeRetrievalDb {
       const permittedById = new Map<string, RetrievalDocumentScope>();
       for (const entry of query.scope.documents) permittedById.set(entry.doc_id, entry);
       const allowed = new Set<string>();
+      const lookupStmt = this.db.query<
+        { doc_id: string; title_sha256: string; text_sha256: string; metadata_canonical: string; sensitivity: number | null; kind: RetrievalDocKind; subjects: string; occurred_at_ms: number | null },
+        [string]
+      >(
+        `SELECT doc_id, title_sha256, text_sha256, metadata_canonical, sensitivity, kind, subjects, occurred_at_ms
+           FROM retrieval_docs
+          WHERE doc_id IN (SELECT value FROM json_each(?))`,
+      );
       for (const group of chunkSlices([...permittedById.keys()], LOOKUP_CHUNK)) {
-        const rows = this.db
-          .query<
-            { doc_id: string; title_sha256: string; text_sha256: string; metadata_canonical: string; sensitivity: number | null; kind: RetrievalDocKind; subjects: string; occurred_at_ms: number | null },
-            string[]
-          >(`SELECT doc_id, title_sha256, text_sha256, metadata_canonical, sensitivity, kind, subjects, occurred_at_ms
-             FROM retrieval_docs WHERE doc_id IN (${placeholders(group.length)})`)
-          .all(...group);
-        for (const row of rows) {
+        const rows = lookupStmt.all(JSON.stringify(group));
+        for (let i = 0; i < rows.length; i += 1) {
+          const row = rows[i]!;
           if (row.sensitivity === null || row.sensitivity > ceilingNum) continue;
           if (kindSet !== null && !kindSet.has(row.kind)) continue;
           if (sinceMs !== null && (row.occurred_at_ms === null || row.occurred_at_ms < sinceMs)) continue;
           if (untilMs !== null && (row.occurred_at_ms === null || row.occurred_at_ms >= untilMs)) continue;
           const p = permittedById.get(row.doc_id);
-          if (!p || row.title_sha256 !== p.title_sha256 || row.text_sha256 !== p.text_sha256 || row.metadata_canonical !== canonicalJson(p.metadata)) continue;
-          if (subjectSet !== null && !(JSON.parse(row.subjects) as string[]).some((s) => subjectSet.has(s))) continue;
+          if (!p || row.title_sha256 !== p.title_sha256 || row.text_sha256 !== p.text_sha256 || row.metadata_canonical !== scopeMetadataCanonical(p.metadata)) continue;
+          if (subjectSet !== null) {
+            const subjects = Array.isArray(p.metadata.subjects) ? p.metadata.subjects : (JSON.parse(row.subjects) as string[]);
+            if (!subjects.some((s) => subjectSet.has(s))) continue;
+          }
           allowed.add(row.doc_id);
         }
       }

@@ -4,6 +4,7 @@ import { toolAllowed } from "../agents";
 import { compareRfc3339 } from "../agents/time";
 import { getClaim } from "../claims/store";
 import { claimReadSql } from "../claims/read-scope";
+import { withTableSnapshot } from "../ledger/schema";
 import { instantSecondSql, instantNanoSql } from "../query/sql";
 import type { Claim } from "../contracts/proposal";
 import { readCurrentSituations } from "../world/situations";
@@ -17,6 +18,7 @@ import {
 } from "./candidates";
 import type { Piece } from "./candidates";
 import { claimReader } from "./claims";
+import { createSourceGrantLookup } from "./ledger";
 import { instantBoundPair, instantPairSql } from "../query/sql";
 import { oneLine, redactorOf } from "./redact";
 import type { Redactor } from "./redact";
@@ -189,6 +191,12 @@ interface Readable {
   truncated: boolean;
 }
 
+function runReadSnapshot<T>(db: ServeContext["db"], fn: () => T): T {
+  if (db.inTransaction) return withTableSnapshot(db, fn);
+  const tx = db.transaction(() => withTableSnapshot(db, fn));
+  return typeof tx.deferred === "function" ? tx.deferred() : tx();
+}
+
 /** Live claims matching `where`, newest first, that are current at `at` and that `keep` and the reader clear. */
 function readable(
   ctx: ServeContext,
@@ -200,31 +208,33 @@ function readable(
   keep: (claim: Claim) => boolean,
   subjects?: readonly string[],
 ): Readable {
-  const found: Claim[] = [];
-  let scanned = 0;
-  // Keep the owner's existing bounded-window availability diagnostic. Scoped
-  // windows must contain only candidates the caller may actually use.
-  const scoped = ctx.principal.kind === "agent";
-  const valid = scoped ? `AND ${instantPairSql("claims.valid_from")} <= (?,?) AND
-    (claims.valid_to IS NULL OR ${instantPairSql("claims.valid_to")} > (?,?))` : "";
-  const atPair = instantBoundPair(at, "at");
-  const requested = !scoped || subjects === undefined || subjects.length === 0 ? "" :
-    `AND (claims.subject IN (SELECT value FROM json_each(?)) OR (claims.subject IS NULL AND
-      EXISTS(SELECT 1 FROM json_each(claims.subjects) s WHERE s.value IN (SELECT value FROM json_each(?)))))`;
-  const requestedBindings = requested === "" ? [] : [JSON.stringify(subjects), JSON.stringify(subjects)];
-  for (const row of ctx.db
-    .query<{ claim_id: string }, (string | number)[]>(
-      `SELECT claim_id FROM claims WHERE status='live' AND (${where}) AND ${permitted.sql} ${valid} ${requested}
-        ORDER BY ${instantSecondSql("claims.asserted_at")} DESC, ${instantNanoSql("claims.asserted_at")} DESC, claim_id DESC`,
-    )
-    .iterate(...bindings, ...permitted.bindings, ...(scoped ? [...atPair, ...atPair] : []), ...requestedBindings)) {
-    const claim = getClaim(ctx.db, row.claim_id);
-    if (claim === null || !reader.canRead(claim)) continue;
-    scanned += 1;
-    if (current(claim, at) && keep(claim)) found.push(claim);
-    if (found.length === SECTION_ITEMS || scanned === CANDIDATES) break;
-  }
-  return { claims: found, truncated: found.length === 0 && scanned === CANDIDATES };
+  return runReadSnapshot(ctx.db, () => {
+    const found: Claim[] = [];
+    let scanned = 0;
+    // Keep the owner's existing bounded-window availability diagnostic. Scoped
+    // windows must contain only candidates the caller may actually use.
+    const scoped = ctx.principal.kind === "agent";
+    const valid = scoped ? `AND ${instantPairSql("claims.valid_from")} <= (?,?) AND
+      (claims.valid_to IS NULL OR ${instantPairSql("claims.valid_to")} > (?,?))` : "";
+    const atPair = instantBoundPair(at, "at");
+    const requested = !scoped || subjects === undefined || subjects.length === 0 ? "" :
+      `AND (claims.subject IN (SELECT value FROM json_each(?)) OR (claims.subject IS NULL AND
+        EXISTS(SELECT 1 FROM json_each(claims.subjects) s WHERE s.value IN (SELECT value FROM json_each(?)))))`;
+    const requestedBindings = requested === "" ? [] : [JSON.stringify(subjects), JSON.stringify(subjects)];
+    for (const row of ctx.db
+      .query<{ claim_id: string }, (string | number)[]>(
+        `SELECT claim_id FROM claims WHERE status='live' AND (${where}) AND ${permitted.sql} ${valid} ${requested}
+          ORDER BY ${instantSecondSql("claims.asserted_at")} DESC, ${instantNanoSql("claims.asserted_at")} DESC, claim_id DESC`,
+      )
+      .iterate(...bindings, ...permitted.bindings, ...(scoped ? [...atPair, ...atPair] : []), ...requestedBindings)) {
+      const claim = getClaim(ctx.db, row.claim_id);
+      if (claim === null || !reader.canRead(claim)) continue;
+      scanned += 1;
+      if (current(claim, at) && keep(claim)) found.push(claim);
+      if (found.length === SECTION_ITEMS || scanned === CANDIDATES) break;
+    }
+    return { claims: found, truncated: found.length === 0 && scanned === CANDIDATES };
+  });
 }
 
 const marks = (values: readonly string[]) => values.map(() => "?").join(",");
@@ -238,10 +248,12 @@ export function collectSessionPieces(
   ctx: ServeContext,
   request: { at: string; since: string; subjects?: readonly string[]; typed?: boolean },
 ): SessionPieces {
+  const gatherAll = (): SessionPieces => {
   const grant = ctx.principal.grant;
   const reader = claimReader(ctx.db, grant, {
     owner: ctx.principal.kind === "owner",
     purpose: ctx.sourcePurpose ?? "session",
+    grantOf: createSourceGrantLookup(ctx.db),
   }, ctx.selection);
   const permittedSql = claimReadSql(ctx.db, reader.scope);
   const inSubjects = (claim: Claim): boolean =>
@@ -417,52 +429,54 @@ export function collectSessionPieces(
         ? undefined
         : [...request.subjects];
     if (ownerHasKeyedClaims(ctx)) {
-      for (const conflict of loadSubjectConflicts(
-        ctx.db,
-        wanted,
-        reader.canRead,
-        reader.scope,
-      )) {
-        // Members are re-read whole so each carries the taint and sensitivity stamps of its own text.
-        const members = conflict.claims.flatMap((member) => {
-          const claim = getClaim(ctx.db, member.claim_id);
-          return claim === null ? [] : [claim];
-        });
-        const first = members[0];
-        const values = members.map(
-          (member) =>
-            redactor.join([
-              member.polarity === "negative" ? "not " : "",
-              redactor.format(member.object ?? "", (value) => JSON.stringify(clamp(value))),
-              ` [claim:${inline(member.claim_id)}] ${stamps(member)} status=${member.status}`,
-            ]),
-        );
-        lines.push(
-          piece(
-            "uncertain",
-            "## uncertain (contradictions and open questions)",
-            redactor.join([
-              `- conflict key=${inline(conflict.claim_key.slice(0, 12))} live=${members.length} :: `,
-              redactor.format(first?.subject ?? "-", inline), " ",
-              redactor.format(first?.predicate ?? "-", inline), " ",
-              ...values.flatMap((value, index) => index === 0 ? [value] : [" vs ", value]), "\n",
-            ]),
-            members.map((member) => member.claim_id),
-            reader,
-          ),
-        );
-      }
-      for (const gap of loadSubjectGaps(ctx.db, wanted, reader.canRead, reader.scope)) {
-        lines.push(
-          piece(
-            "uncertain",
-            "## uncertain (contradictions and open questions)",
-            `- gap key=${inline(gap.claim_key.slice(0, 12))} ${inline(redactor.text(gap.predicate ?? "-"))} unknown between ${inline(gap.after)} and ${inline(gap.before)}\n`,
-            reader.auditGroup(gap.claim_key).map(item => item.id),
-            reader,
-          ),
-        );
-      }
+      runReadSnapshot(ctx.db, () => {
+        for (const conflict of loadSubjectConflicts(
+          ctx.db,
+          wanted,
+          reader.canRead,
+          reader.scope,
+        )) {
+          // Members are re-read whole so each carries the taint and sensitivity stamps of its own text.
+          const members = conflict.claims.flatMap((member) => {
+            const claim = getClaim(ctx.db, member.claim_id);
+            return claim === null ? [] : [claim];
+          });
+          const first = members[0];
+          const values = members.map(
+            (member) =>
+              redactor.join([
+                member.polarity === "negative" ? "not " : "",
+                redactor.format(member.object ?? "", (value) => JSON.stringify(clamp(value))),
+                ` [claim:${inline(member.claim_id)}] ${stamps(member)} status=${member.status}`,
+              ]),
+          );
+          lines.push(
+            piece(
+              "uncertain",
+              "## uncertain (contradictions and open questions)",
+              redactor.join([
+                `- conflict key=${inline(conflict.claim_key.slice(0, 12))} live=${members.length} :: `,
+                redactor.format(first?.subject ?? "-", inline), " ",
+                redactor.format(first?.predicate ?? "-", inline), " ",
+                ...values.flatMap((value, index) => index === 0 ? [value] : [" vs ", value]), "\n",
+              ]),
+              members.map((member) => member.claim_id),
+              reader,
+            ),
+          );
+        }
+        for (const gap of loadSubjectGaps(ctx.db, wanted, reader.canRead, reader.scope)) {
+          lines.push(
+            piece(
+              "uncertain",
+              "## uncertain (contradictions and open questions)",
+              `- gap key=${inline(gap.claim_key.slice(0, 12))} ${inline(redactor.text(gap.predicate ?? "-"))} unknown between ${inline(gap.after)} and ${inline(gap.before)}\n`,
+              reader.auditGroup(gap.claim_key).map(item => item.id),
+              reader,
+            ),
+          );
+        }
+      });
     }
     if (lines.length === 0 && !worldGranted) reasons.uncertain = "not_granted";
     return lines.slice(0, SECTION_ITEMS);
@@ -492,4 +506,6 @@ export function collectSessionPieces(
     withheld: [...reader.denied.values()],
     degraded,
   };
+  };
+  return request.typed === false ? runReadSnapshot(ctx.db, gatherAll) : gatherAll();
 }

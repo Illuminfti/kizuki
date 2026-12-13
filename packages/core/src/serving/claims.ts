@@ -2,7 +2,7 @@ import { selectedClaimSql, type EvidenceSelection } from "../query/selection";
 import type { Database } from "bun:sqlite";
 import { sourceEventsAllowed, sourceSensitivity, sourcePolicyEpoch, type SourceReadScope } from "../ledger/source-grants";
 import { OWNER } from "../agents";
-import { authorize, sensitivity, SENSITIVITY_ORDER } from "../agents";
+import { authorize, denyClassesOf, sensitivity, SENSITIVITY_ORDER } from "../agents";
 import type { AuditDenial, AuditItem, Grant, Sensitivity, Servable } from "../agents";
 import type { IdentityLink } from "../claims/identity";
 import { getClaim, liveClaimFacts, type ClaimReadFacts } from "../claims/store";
@@ -15,7 +15,7 @@ import type { Claim } from "../contracts/proposal";
 import { isAuthorityTier } from "../contracts/proposal";
 import { isRfc3339 } from "../util/time";
 import { asTaint } from "./canon";
-import { eventDecision, readServableEvents, readSourceFloorsBatch } from "./ledger";
+import { createSourceGrantLookup, eventDecision, readServableEvents, readSourceFloorsBatch } from "./ledger";
 import type { ServableEvent } from "./ledger";
 
 // Match the public proposal evidence budget; imported rows fail closed too.
@@ -139,14 +139,43 @@ export function claimReader(db: Database, grant: Grant, sourceScope: SourceReadS
     return events.get(id) ?? null;
   }
 
+  function preloadEvents(ids: readonly string[]): void {
+    const missing: string[] = [];
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i]!;
+      if (id.length <= MAX_EVIDENCE_ID_CHARS && !events.has(id)) missing.push(id);
+    }
+    if (missing.length === 0) return;
+    const loaded = readServableEvents(db, missing);
+    for (let i = 0; i < missing.length; i += 1) {
+      const id = missing[i]!;
+      events.set(id, loaded.get(id) ?? null);
+    }
+  }
+
   let decisionEpoch = sourcePolicyEpoch(db);
+  let grantOf = sourceScope.grantOf ?? createSourceGrantLookup(db);
+  let scopedSource: SourceReadScope = { ...sourceScope, grantOf };
+  const denyClasses = denyClassesOf(grant);
+
+  function refreshEpoch(): void {
+    const currentEpoch = sourcePolicyEpoch(db);
+    if (decisionEpoch !== currentEpoch) {
+      decisions.clear();
+      readableClaims.clear();
+      grantOf = createSourceGrantLookup(db);
+      scopedSource = { ...sourceScope, grantOf };
+      decisionEpoch = currentEpoch;
+    }
+  }
+
   function canRead(claim: Claim): boolean {
     if (selection !== undefined) {
       const selected = selectedClaimSql(selection);
       if (db.query(`SELECT 1 FROM claims WHERE claim_id=? AND ${selected.sql}`).get(claim.claim_id, ...selected.bindings) === null) return false;
     }
-    if (decisionEpoch !== sourcePolicyEpoch(db)) { decisions.clear(); readableClaims.clear(); decisionEpoch = sourcePolicyEpoch(db); }
-    if (!sourceEventsAllowed(db, claim.provenance, sourceScope)) return false;
+    refreshEpoch();
+    if (!sourceEventsAllowed(db, claim.provenance, scopedSource)) return false;
     const cached = decisions.get(claim.claim_id);
     if (cached !== undefined) return cached;
     const raw = db.query<{ sensitivity: string | null }, [string]>(
@@ -155,9 +184,26 @@ export function claimReader(db: Database, grant: Grant, sourceScope: SourceReadS
     // Storage's legacy null-to-private decode is not permission to serve an
     // unstamped row, even to the owner.
     const stored = sensitivity(raw?.sensitivity);
-    const label = stored === null ? null : sourceSensitivity(db, claim.provenance, stored);
+    const label = stored === null ? null : sourceSensitivity(db, claim.provenance, stored, grantOf);
     if (label !== null) claim.sensitivity = label;
-    const reason = claimDenial(claim, grant, label, classesOfEvents(db, claim.provenance), event);
+    let classes: readonly string[];
+    if (claim.provenance.length <= MAX_EVIDENCE_IDS) {
+      preloadEvents(claim.provenance);
+      let allLive = true;
+      const merged: string[] = [];
+      for (let i = 0; i < claim.provenance.length; i += 1) {
+        const ev = event(claim.provenance[i]!);
+        if (ev === null || ev.classes === undefined) {
+          allLive = false;
+          break;
+        }
+        for (let j = 0; j < ev.classes.length; j += 1) merged.push(ev.classes[j]!);
+      }
+      classes = allLive || denyClasses.length === 0 ? merged : classesOfEvents(db, claim.provenance);
+    } else {
+      classes = denyClasses.length === 0 ? [] : classesOfEvents(db, claim.provenance);
+    }
+    const reason = claimDenial(claim, grant, label, classes, event);
     if (reason !== undefined) denied.set(claim.claim_id, { id: claim.claim_id, reason });
     decisions.set(claim.claim_id, reason === undefined);
     if (reason === undefined) readableClaims.set(claim.claim_id, claim);
@@ -191,6 +237,7 @@ export function claimReader(db: Database, grant: Grant, sourceScope: SourceReadS
       return false;
     };
     if (link.evidence.length === 0 || link.evidence.length > MAX_EVIDENCE_IDS) return deny("held");
+    refreshEpoch();
     let label: Sensitivity = "public";
     for (const id of link.evidence) {
       if (id.length > MAX_EVIDENCE_ID_CHARS) return deny("held");
@@ -200,10 +247,10 @@ export function claimReader(db: Database, grant: Grant, sourceScope: SourceReadS
       // one namespace; unknown/deleted evidence never contributes a label.
       if ((source === null) === (claim === null)) return deny("held");
       const originalLabel = sensitivity(source?.sensitivity ?? claim?.sensitivity);
-      const evidenceLabel = originalLabel === null ? null : sourceSensitivity(db, source !== null ? [source.event_id] : claim!.provenance, originalLabel);
+      const evidenceLabel = originalLabel === null ? null : sourceSensitivity(db, source !== null ? [source.event_id] : claim!.provenance, originalLabel, grantOf);
       if (evidenceLabel === null) return deny("missing_sensitivity");
       if (source !== null) {
-        if (!sourceEventsAllowed(db, [source.event_id], sourceScope)) return deny("held");
+        if (!sourceEventsAllowed(db, [source.event_id], scopedSource)) return deny("held");
         const decision = eventDecision(grant, source);
         if (!decision.allow) return deny(decision.reason);
       }

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EmbeddingSpace } from "../../src/contracts/embedding";
-import type { RetrievalDoc, RetrievalQuery } from "../../src/contracts/retrieval";
+import { retrievalDocumentScope, type RetrievalDoc, type RetrievalDocumentScope, type RetrievalQuery } from "../../src/contracts/retrieval";
 import {
   NativeRetrievalDb,
   canonicalJson,
@@ -216,5 +216,77 @@ describe("NativeRetrievalDb large-corpus & streaming optimizations", () => {
     const { title: _t, text: _b, ...meta } = doc;
     expect(canonicalJson(meta)).toContain('"authority":"connector_evidence"');
     expect(canonicalJson(doc)).toContain('"updated_at":"2026-09-02T12:00:00.000Z"');
+  });
+
+  test("resolveAllowedDocIds fast-path matches canonicalJson across >500 docs and extra metadata keys", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kizuki-native-scope-"));
+    try {
+      const store = new NativeRetrievalDb(dir);
+      store.initialize();
+
+      const docs: RetrievalDoc[] = [];
+      for (let i = 0; i < 620; i += 1) {
+        docs.push(makeDoc(i, { kind: "event", sensitivity: i % 3 === 0 ? "public" : "personal" }));
+      }
+      const extraDoc = {
+        ...makeDoc(999, { kind: "event", sensitivity: "public" }),
+        custom_ext: { z: 1, a: 2 },
+      } as RetrievalDoc;
+      docs.push(extraDoc);
+
+      store.transaction(() => {
+        for (const doc of docs) store.writeDoc(doc, { tokens: 800, overlap: 120, mode: "plain" }, { knownEmpty: true });
+      });
+
+      const scopes: RetrievalDocumentScope[] = docs.map((doc) => {
+        const base = retrievalDocumentScope(doc);
+        if (doc.doc_id === extraDoc.doc_id) {
+          return {
+            ...base,
+            metadata: { ...base.metadata, custom_ext: { a: 2, z: 1 } } as RetrievalDocumentScope["metadata"],
+          };
+        }
+        return base;
+      });
+      // Tamper one scope's text hash and one scope's provenance to confirm strict verification.
+      const tamperedHashId = scopes[10]!.doc_id;
+      scopes[10] = { ...scopes[10]!, text_sha256: "0".repeat(64) };
+      const tamperedProvId = scopes[550]!.doc_id;
+      scopes[550] = { ...scopes[550]!, metadata: { ...scopes[550]!.metadata, provenance: ["ev-forged"] } };
+
+      const allowed = store.resolveAllowedDocIds({
+        text: "retrieval",
+        mode: "lexical",
+        scope: { kinds: ["event"], documents: scopes },
+        ceiling: "personal",
+        limit: 20,
+        deadline_ms: 5000,
+      });
+      expect(allowed).not.toBeNull();
+      expect(allowed!.size).toBe(docs.length - 2);
+      expect(allowed!.has(extraDoc.doc_id)).toBe(true);
+      expect(allowed!.has(tamperedHashId)).toBe(false);
+      expect(allowed!.has(tamperedProvId)).toBe(false);
+
+      // Subject filter works identically with fast-path metadata subjects.
+      const subjectAllowed = store.resolveAllowedDocIds({
+        text: "retrieval",
+        mode: "lexical",
+        scope: { kinds: ["event"], subjects: ["person:p0"], documents: scopes },
+        ceiling: "personal",
+        limit: 20,
+        deadline_ms: 5000,
+      });
+      expect(subjectAllowed).not.toBeNull();
+      expect(subjectAllowed!.size).toBeGreaterThan(0);
+      for (const id of subjectAllowed!) {
+        const matched = docs.find((d) => d.doc_id === id);
+        expect(matched?.subjects).toContain("person:p0");
+      }
+
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

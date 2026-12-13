@@ -2,7 +2,9 @@ import { hasSearchDocumentIds } from "../search/schema";
 import { resolve } from "node:path";
 import type { Database } from "bun:sqlite";
 import { authorize, sensitivity, denyClassesOf, type Grant } from "../agents";
+import { raiseSensitivity } from "../contracts/event";
 import { readDerivedMeta } from "../derived-meta";
+import { classesByEvent } from "../ledger/event-classes";
 import { sourceEventsAllowed, sourcePolicyEpoch, sourceSensitivity, type SourceGrantLookup, type SourcePurpose } from "../ledger/source-grants";
 import { tableExists } from "../ledger/schema";
 import { eventIdFromReference } from "../retrieval/ids";
@@ -26,6 +28,7 @@ import {
 } from "./canon";
 import type { CanonAccessPhase } from "./canon-access";
 import { principalName } from "./gate";
+import { readSourceFloorsBatch } from "./ledger";
 
 export { ownerDbStamp };
 
@@ -571,8 +574,17 @@ export function visibleIndexDegraded(
     return storeResult(degraded);
   }
 
-  // Scoped agent path: non-interference-preserving single-pass pageScope check.
-  const permitted: CanonPage[] = [];
+  // Scoped agent path: non-interference-preserving single-pass pageScope check
+  // with bulk class and source-floor lookups over only the caller-scoped sources.
+  interface ScopedCandidate {
+    page: CanonPage;
+    scope: ReturnType<typeof pageScope>;
+    sources: string[];
+    original: NonNullable<ReturnType<typeof sensitivity>>;
+  }
+  const scopedCandidates: ScopedCandidate[] = [];
+  const classCheckSourceSet = new Set<string>();
+  const denyClassSet = denyClasses.length > 0 ? new Set(denyClasses) : null;
   for (const page of pages) {
     if (index.deniedPaths.has(page.relPath) || !eligible(page) || isDeterministicBrief(page)) continue;
     const scope = pageScope(ctx, page, grant);
@@ -581,10 +593,44 @@ export function visibleIndexDegraded(
     if (sources.length === 0) continue;
     const original = sensitivity(page.data["sensitivity"]);
     if (original === null) continue;
-    if (!sourceEventsAllowed(ctx.db, sources, { owner: false, purpose, deny_classes: denyClasses, grantOf })) continue;
-    const raised = sourceSensitivity(ctx.db, sources, original, grantOf);
-    if (raised !== original && !authorize(grant, { ...scope, sensitivity: raised }).allow) continue;
-    permitted.push(page);
+    scopedCandidates.push({ page, scope, sources, original });
+    if (denyClassSet !== null) {
+      for (const id of sources) classCheckSourceSet.add(id);
+    }
+  }
+  const loadedClasses = denyClassSet !== null && classCheckSourceSet.size > 0
+    ? classesByEvent(ctx.db, [...classCheckSourceSet])
+    : null;
+  const classAllowed: ScopedCandidate[] = [];
+  const floorSourceSet = new Set<string>();
+  for (const candidate of scopedCandidates) {
+    if (
+      denyClassSet !== null &&
+      candidate.sources.some((id) => loadedClasses?.get(id)?.some((c) => denyClassSet.has(c)))
+    ) {
+      continue;
+    }
+    classAllowed.push(candidate);
+    for (const id of candidate.sources) floorSourceSet.add(id);
+  }
+  const floors = floorSourceSet.size > 0
+    ? readSourceFloorsBatch(ctx, [...floorSourceSet], grantOf)
+    : new Map<string, ReturnType<typeof raiseSensitivity>>();
+  const permitted: CanonPage[] = [];
+  for (const candidate of classAllowed) {
+    let allowed = true;
+    let raised = candidate.original;
+    for (const id of candidate.sources) {
+      const floor = floors.get(id);
+      if (floor === undefined) {
+        allowed = false;
+        break;
+      }
+      raised = raiseSensitivity(raised, floor);
+    }
+    if (!allowed) continue;
+    if (raised !== candidate.original && !authorize(grant, { ...candidate.scope, sensitivity: raised }).allow) continue;
+    permitted.push(candidate.page);
   }
 
   let indexedCanon: Set<string> | null = null;

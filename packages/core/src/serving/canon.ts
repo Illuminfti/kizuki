@@ -15,6 +15,7 @@ import { authorize, sensitivity, denyClassesOf } from "../agents";
 import { auditRowChanges } from "../agents/audit";
 import type { DenyReason, Grant, Sensitivity, Servable } from "../agents";
 import type { AuthorityTier } from "../contracts/proposal";
+import { raiseSensitivity } from "../contracts/event";
 import { getWorldCanonReceipt } from "../canon/receipts";
 import { purgeDiscoveryPending } from "../derived-holds";
 import { eventIdFromReference } from "../retrieval/ids";
@@ -775,7 +776,12 @@ function readCanon(ctx: ServeContext, options: CanonOptions, full: boolean): Can
 }
 
 /** Recheck durable admission even for a canon snapshot loaded before recovery. */
-function canonReadHeld(ctx: ServeContext, page?: CanonPage, ownerDb?: OwnerCanonDbCache | null): boolean {
+function canonReadHeld(
+  ctx: ServeContext,
+  page?: CanonPage,
+  ownerDb?: OwnerCanonDbCache | null,
+  scopedBatch?: ScopedCanonReadBatch,
+): boolean {
   if (ownerDb !== undefined && ownerDb !== null) {
     if (ownerDb.purgePending) return true;
     if (page === undefined) return false;
@@ -792,6 +798,28 @@ function canonReadHeld(ctx: ServeContext, page?: CanonPage, ownerDb?: OwnerCanon
     return ctx.db.query(
       "SELECT 1 FROM event_purges WHERE event_id IN (SELECT value FROM json_each(?)) LIMIT 1",
     ).get(JSON.stringify(sources)) !== null;
+  }
+  if (scopedBatch !== undefined) {
+    if (scopedBatch.purgePending) return true;
+    if (page === undefined) return false;
+    if (scopedBatch.checkedPaths.has(page.relPath)) {
+      if (scopedBatch.heldPaths.has(page.relPath)) return true;
+      const sources = stringArray(page.data["sources"]).map(eventIdFromReference);
+      if (sources.length === 0) return false;
+      let unchecked: string[] | undefined;
+      for (let i = 0; i < sources.length; i += 1) {
+        const id = sources[i]!;
+        if (scopedBatch.checkedSourceIds.has(id)) {
+          if (scopedBatch.purgedEventIds.has(id)) return true;
+        } else {
+          (unchecked ??= []).push(id);
+        }
+      }
+      if (unchecked === undefined) return false;
+      return ctx.db.query(
+        "SELECT 1 FROM event_purges WHERE event_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+      ).get(JSON.stringify(unchecked)) !== null;
+    }
   }
   if (purgeDiscoveryPending(ctx.db)) return true;
   if (page === undefined) return false;
@@ -894,6 +922,17 @@ function sourceSpan(db: Database, ids: readonly string[]): { from: string; to: s
   return from === null || to === null ? null : { from, to };
 }
 
+/** Single-transaction caller-scoped batch metadata for non-owner page walks. Never crosses calls. */
+export interface ScopedCanonReadBatch {
+  readonly generation: number;
+  readonly purgePending: boolean;
+  readonly checkedPaths: ReadonlySet<string>;
+  readonly heldPaths: ReadonlySet<string>;
+  readonly checkedSourceIds: ReadonlySet<string>;
+  readonly purgedEventIds: ReadonlySet<string>;
+  readonly sourceFloors: ReadonlyMap<string, Sensitivity>;
+}
+
 /** Internal phase readers; omitted for every final publication/writer check. */
 export interface CanonReadAccess {
   evidence: PageEvidenceReader;
@@ -904,6 +943,8 @@ export interface CanonReadAccess {
   ownerStampState?: () => OwnerDbStampState;
   /** Optional owner-only cached DB metadata (holds/purges/generation) for one synchronous call. */
   ownerDb?: () => OwnerCanonDbCache | null;
+  /** Optional single-transaction caller-scoped preloaded holds, purges, and source floors. */
+  readonly scopedBatch?: ScopedCanonReadBatch;
   /** Optional owner-only batch prefetch of authority resolvers for a candidate slice. */
   prefetchPaths?: (paths: readonly string[]) => void;
   /** Opt in to the owner-only cross-call page-decision cache (never set by CanonAccessPhase). */
@@ -1140,7 +1181,12 @@ export function pageDecision(
     !selectedPage(index.sourceContext.db, index.sourceContext.selection, stringArray(page.data.sources).map(eventIdFromReference))
   ) return { allow: false, reason: "held" };
   const ownerDb = read?.ownerDb?.() ?? null;
-  const currentGeneration = ownerDb !== null ? ownerDb.generation : canonReadGeneration(index.sourceContext.db);
+  const currentGeneration =
+    ownerDb !== null
+      ? ownerDb.generation
+      : read?.scopedBatch !== undefined
+        ? read.scopedBatch.generation
+        : canonReadGeneration(index.sourceContext.db);
   if (index.deniedPaths.has(page.relPath) || index.generation !== currentGeneration || index.holds.has(page.relPath)) return { allow: false, reason: "held" };
   return pageSnapshotDecision(index.sourceContext, grant, page, false, read);
 }
@@ -1185,30 +1231,54 @@ export function pageSnapshotDecision(
     if (!scope.allow) return store(scope);
   }
   const ownerDb = read?.ownerDb?.() ?? null;
-  if (canonReadHeld(sourceCtx, page, ownerDb)) return store({ allow: false, reason: "held" });
+  const scopedBatch = read?.scopedBatch;
+  if (canonReadHeld(sourceCtx, page, ownerDb, scopedBatch)) return store({ allow: false, reason: "held" });
   const context = {...sourceCtx,principal:{...sourceCtx.principal,grant}};
   const evidence = read === undefined
     ? assessLivePageEvidence(sourceCtx.db, page, undefined, context, historicalSnapshot)
     : read.evidence(page, context, historicalSnapshot);
   if (!evidence.admitted) return store({ allow: false, reason: "held" });
   const sourcePurpose = sourceCtx.sourcePurpose ?? "recall";
-  const preverifiedAllowed =
-    sourceCtx.principal.kind === "owner" && sourceCtx.selection === undefined
-      ? read?.preverifiedSourcesAllowed?.(page, sourcePurpose, historicalSnapshot)
-      : undefined;
-  if (
-    preverifiedAllowed === false ||
-    (preverifiedAllowed === undefined &&
-      !sourceEventsAllowed(sourceCtx.db, evidence.sourceIds, {
-        owner: sourceCtx.principal.kind === "owner",
-        purpose: sourcePurpose,
-        ...(read === undefined ? {} : { grantOf: read.grantOf }),
-      }))
-  ) {
-    return store({ allow: false, reason: "held" });
+  const batchCoversSources =
+    scopedBatch !== undefined &&
+    !historicalSnapshot &&
+    evidence.sourceIds.every((id) => scopedBatch.checkedSourceIds.has(id));
+  let label: Sensitivity | null;
+  if (batchCoversSources) {
+    for (let i = 0; i < evidence.sourceIds.length; i += 1) {
+      if (!scopedBatch!.sourceFloors.has(evidence.sourceIds[i]!)) {
+        return store({ allow: false, reason: "held" });
+      }
+    }
+    const original = sensitivity(page.data["sensitivity"]);
+    if (original === null) {
+      label = null;
+    } else {
+      let raised: Sensitivity = original;
+      for (let i = 0; i < evidence.sourceIds.length; i += 1) {
+        raised = raiseSensitivity(raised, scopedBatch!.sourceFloors.get(evidence.sourceIds[i]!)!);
+      }
+      label = raised;
+    }
+  } else {
+    const preverifiedAllowed =
+      sourceCtx.principal.kind === "owner" && sourceCtx.selection === undefined
+        ? read?.preverifiedSourcesAllowed?.(page, sourcePurpose, historicalSnapshot)
+        : undefined;
+    if (
+      preverifiedAllowed === false ||
+      (preverifiedAllowed === undefined &&
+        !sourceEventsAllowed(sourceCtx.db, evidence.sourceIds, {
+          owner: sourceCtx.principal.kind === "owner",
+          purpose: sourcePurpose,
+          ...(read === undefined ? {} : { grantOf: read.grantOf }),
+        }))
+    ) {
+      return store({ allow: false, reason: "held" });
+    }
+    const original = sensitivity(page.data["sensitivity"]);
+    label = original === null ? null : sourceSensitivity(sourceCtx.db, evidence.sourceIds, original, read?.grantOf);
   }
-  const original = sensitivity(page.data["sensitivity"]);
-  const label = original === null ? null : sourceSensitivity(sourceCtx.db, evidence.sourceIds, original, read?.grantOf);
   if (label === null) return store({ allow: false, reason: "missing_sensitivity" });
   const recordedTaint = asTaint(page.data["taint"]);
   if (recordedTaint === null) return store({ allow: false, reason: "missing_taint" });

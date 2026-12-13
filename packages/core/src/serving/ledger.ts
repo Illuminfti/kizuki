@@ -20,7 +20,6 @@ import type { AuditDenial, DenyReason, Grant, Sensitivity, Servable } from "../a
 import { PREVIEW_CODE_POINTS, timeline } from "../query/timeline";
 import type { TimelineEntry, TimelineOptions } from "../query/timeline";
 import { bareRetrievalId, retrievalDocId } from "../retrieval/ids";
-import type { SearchHit } from "../search/query";
 import { placeholders } from "../util/sql";
 import { registerServingCacheTrimmer } from "./cache-registry";
 import { asSensitivity, ownerDbStamp } from "./canon";
@@ -30,6 +29,13 @@ import type { QuotedChunk } from "./types";
 
 /** Bound on one `IN (...)` list, matching the graph layer's frontier chunk. */
 const ID_CHUNK = 500;
+
+/**
+ * Maximum candidate identities inspected by one floor scan. Source policy
+ * and sensitivity are applied before LIMIT for the answer; the owner may
+ * separately inspect a bounded sample of withheld identities.
+ */
+export const WITHHELD_SCAN_BOUND = 500;
 
 export interface ServableEvent {
   event_id: string;
@@ -44,6 +50,7 @@ export interface ServableEvent {
 export interface QuotedSource extends ServableEvent {
   connector_id: string;
   text: string;
+  observed_at?: string;
   source_record_id?: string;
   text_hash?: string;
   accepted_at?: string;
@@ -401,6 +408,7 @@ export function currentQuotedSourcesBatch(
     const rows = db.query<
       ServableEventRow & {
         connector_id: string;
+        observed_at: string;
         text: string;
         source_record_id: string;
         text_hash: string;
@@ -409,7 +417,7 @@ export function currentQuotedSourcesBatch(
       },
       string[]
     >(
-      `SELECT event_id, connector_id, source_record_id, kind, occurred_at, text,
+      `SELECT event_id, connector_id, source_record_id, kind, occurred_at, observed_at, text,
               coalesce(sensitivity_hint, 'unlabeled') AS sensitivity, subjects,
               text_hash, accepted_at, metadata
          FROM events WHERE event_id IN (${placeholders(group.length)})`,
@@ -590,24 +598,13 @@ export function collectAuthorizedTimeline(
   return { quoted, withheld, seen };
 }
 
-export function ledgerHitSource(hit: SearchHit): QuotedSource {
-  return {
-    event_id: bareRetrievalId(hit.doc_id),
-    connector_id: hit.connector_id,
-    kind: hit.page_type,
-    occurred_at: hit.occurred_at,
-    sensitivity: hit.sensitivity,
-    subjects: hit.subjects,
-    text: hit.snippet,
-  };
-}
-
 /** Load the current authoritative row; cached retrieval snippets are never evidence. */
 export function currentQuotedSource(db: Database, eventId: string): QuotedSource | null {
   if (!liveEventIds(db, [eventId]).has(eventId)) return null;
   const row = db.query<
     ServableEventRow & {
       connector_id: string;
+      observed_at: string;
       text: string;
       source_record_id: string;
       text_hash: string;
@@ -616,7 +613,7 @@ export function currentQuotedSource(db: Database, eventId: string): QuotedSource
     },
     [string]
   >(
-    `SELECT event_id, connector_id, source_record_id, kind, occurred_at, text,
+    `SELECT event_id, connector_id, source_record_id, kind, occurred_at, observed_at, text,
             coalesce(sensitivity_hint, 'unlabeled') AS sensitivity, subjects,
             text_hash, accepted_at, metadata
        FROM events WHERE event_id = ?`,

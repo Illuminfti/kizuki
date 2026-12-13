@@ -2,6 +2,7 @@ import { normalizeReadArgs } from "./v2/read-input";
 import { packetPrincipal, scopePacketPieces } from "./v2/packet-pieces";
 import { prepareChunkReferences, projectCanonChunk, projectQuotedChunk } from "./v2/chunks";
 import { loadCanon } from "./canon";
+import { withTableSnapshot } from "../ledger/schema";
 import { referenceScope } from "../world/ref-kinds/common";
 import { compileRecallSlice } from "../world/slice/recall";
 import { compileSessionSlice } from "../world/slice/session";
@@ -553,10 +554,10 @@ async function servePacket(
           ...window,
         }));
         const nonSliceReservedTokens = (): number => {
-          const scoped = v2 ? scopePacketPieces(ctx, pieces) : pieces;
+          if (v2) pieces = scopePacketPieces(ctx, pieces);
           let heading = "";
           let text = "";
-          for (const piece of scoped) {
+          for (const piece of pieces) {
             if (types !== undefined && piece.canon !== undefined && !types.includes(piece.canon.type)) continue;
             text += `${piece.heading === heading ? "" : `${piece.heading}\n`}${piece.block}`;
             heading = piece.heading;
@@ -768,13 +769,13 @@ async function servePacket(
         };
         // Compare the complete authorized response, including its header,
         // metadata and chunks. Neither request time nor a global counter is a basis.
-        const view = ctx.db.transaction(() => {
+        const view = ctx.db.transaction(() => withTableSnapshot(ctx.db, () => {
           const scope = referenceScope(ctx);
           // One canon load for the transaction, as the envelope seal does.
           const index = canon.length === 0 ? undefined : loadCanon(scope.ctx);
-          prepareChunkReferences(scope, canon, quoted);
-          return packetView(content, canon.map(chunk => projectCanonChunk(scope, chunk, index)), quoted.map(chunk => projectQuotedChunk(scope, chunk)));
-        }).immediate();
+          const prepared = prepareChunkReferences(scope, canon, quoted);
+          return packetView(content, canon.map(chunk => projectCanonChunk(scope, chunk, index, prepared)), quoted.map(chunk => projectQuotedChunk(scope, chunk, prepared)));
+        })).immediate();
         const same = content.coverage.status === "complete_for_query" && priorView === view.token;
         return {
           canon: same ? [] : canon,
