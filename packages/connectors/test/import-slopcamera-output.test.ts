@@ -138,3 +138,13 @@ test("the parser is not a registered connector and does not open files", () => {
   expect(source).not.toMatch(/\breadFile|\bfetch\s*\(|node:fs|node:http|child_process/);
   expect(source).toContain(SLOPCAMERA_OUTPUT_PIN.commit);
 });
+
+test("a source status field cannot substitute for parser validation", () => {
+  for (const status of ["confirmed", "normalized", "partial", "refused", null]) {
+    const source = JSON.stringify({ status, code: "external", reason: "external" });
+    const parsed = parseSlopcameraRenderOutput(source, consent);
+    expect(parsed.status).toBe("refused");
+    expect(parsed.code).toBe("unsupported_field");
+    expect(JSON.stringify(parsed)).not.toContain("external");
+  }
+});

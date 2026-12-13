@@ -266,3 +266,32 @@ test("the citation repair leaves a page alone while its deletion is pending", as
     expect(page("auto/fixture/person/ada.md")["sources"]).toContain(ended);
   } finally { db.close(); }
 });
+
+test("page-level overflow consolidation keeps >100 retained claims writable while preserving time span and ended evidence", () => {
+  const { db, ingest } = fixture();
+  try {
+    const total = MAX_FRONTMATTER_ARRAY_ITEMS + 25;
+    ingest(
+      Array.from({ length: total }, (_, index) => ({
+        ...validEvent(),
+        source_record_id: `overflow-${index}`,
+        occurred_at: `2026-01-${String(1 + Math.floor(index / 24)).padStart(2, "0")}T${String(index % 24).padStart(2, "0")}:00:00Z`,
+        text: `Synthetic overflow record ${index}.`,
+      })),
+    );
+    const events = db.query<{ event_id: string; occurred_at: string }, []>(
+      "SELECT event_id, occurred_at FROM events WHERE deleted=0 ORDER BY occurred_at ASC, event_id ASC",
+    ).all();
+    expect(events.length).toBe(total);
+    const retained = events.slice(0, total - 1).map((row) => ({ provenance: [row.event_id] } as unknown as Claim));
+    const incoming = [{ provenance: [events[total - 1]!.event_id] } as unknown as Claim];
+    const prior = events.slice(0, MAX_FRONTMATTER_ARRAY_ITEMS).map((row) => row.event_id);
+
+    const first = citedSources(db, incoming, prior, retained);
+    const second = citedSources(db, incoming, prior, retained);
+    expect(first).toEqual(second);
+    expect(first.length).toBeLessThanOrEqual(MAX_FRONTMATTER_ARRAY_ITEMS);
+    expect(first).toContain(events[0]!.event_id);
+    expect(first).toContain(events[total - 1]!.event_id);
+  } finally { db.close(); }
+});

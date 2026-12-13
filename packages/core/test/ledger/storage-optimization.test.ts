@@ -38,7 +38,7 @@ describe("ledger storage PRAGMAs, composite indexes, and schema cache", () => {
     try {
       const db = openLedger(dbPath);
       try {
-        expect(db.query<{ cache_size: number }, []>("PRAGMA cache_size").get()?.cache_size).toBe(-65_536);
+        expect(db.query<{ cache_size: number }, []>("PRAGMA cache_size").get()?.cache_size).toBe(-16_384);
         expect(db.query<{ temp_store: number }, []>("PRAGMA temp_store").get()?.temp_store).toBe(2);
         expect(db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous).toBe(1);
         expect(db.query<{ version: number }, []>("SELECT version FROM schema_version").get()?.version).toBe(
@@ -85,7 +85,7 @@ describe("ledger storage PRAGMAs, composite indexes, and schema cache", () => {
       try {
         const serving = openLedgerForServing(dbPath, { busyTimeoutMs: 0 });
         try {
-          expect(serving.query<{ cache_size: number }, []>("PRAGMA cache_size").get()?.cache_size).toBe(-32_768);
+          expect(serving.query<{ cache_size: number }, []>("PRAGMA cache_size").get()?.cache_size).toBe(-8_192);
           expect(serving.query<{ temp_store: number }, []>("PRAGMA temp_store").get()?.temp_store).toBe(2);
           expect(serving.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous).toBe(1);
         } finally {

@@ -129,12 +129,13 @@ export function parseSlopcameraRenderOutput(
     note?: SlopcameraOutputNote;
   },
 ): SlopcameraOutputParse {
-  const raw = parseReceiptJsonObject(source, input, {
+  const decoded = parseReceiptJsonObject(source, input, {
     consent: SLOPCAMERA_OUTPUT_CONSENT,
     maxBytes: MAX_SLOPCAMERA_OUTPUT_BYTES,
     noun: "output reference",
   });
-  if ("status" in raw) return raw as Refusal;
+  if (decoded.status === "refused") return decoded;
+  const { raw } = decoded;
   const keys = Object.keys(raw);
   if (keys.length > KEYS.length || keys.some((k) => !KEYS.includes(k))) {
     return refused("unsupported_field", "output reference has a field outside the pinned profile");

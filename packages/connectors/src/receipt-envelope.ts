@@ -20,7 +20,7 @@ export function parseReceiptJsonObject(
   source: string,
   input: { observedAt: string; consent?: string },
   opts: { consent: string; maxBytes: number; noun: string },
-): Record<string, unknown> | ReceiptRefusal {
+): { status: "decoded"; raw: Record<string, unknown> } | ReceiptRefusal {
   if (input.consent !== opts.consent) return refused("consent_required", "explicit owner-selected local file consent is required");
   if (!isRfc3339(input.observedAt)) return refused("invalid_observation", "observedAt must be RFC3339");
   if (Buffer.byteLength(source, "utf8") > opts.maxBytes) return refused("byte_limit", `${opts.noun} exceeds the adapter byte limit`);
@@ -31,7 +31,8 @@ export function parseReceiptJsonObject(
     return refused("invalid_json", `${opts.noun} is not one JSON value`);
   }
   if (!isPlainObject(raw)) return refused("not_object", `${opts.noun} must be one JSON object`);
-  return raw;
+  // A file may itself contain a status field. Keep it separate from parser state.
+  return { status: "decoded", raw };
 }
 
 export function verifyReferencedBytes(

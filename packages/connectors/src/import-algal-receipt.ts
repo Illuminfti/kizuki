@@ -305,12 +305,13 @@ export function parseAlgalRunReceipt(
   source: string,
   input: { observedAt: string; consent?: string; referencedBytes?: Readonly<Record<string, string>> },
 ): AlgalReceiptParse {
-  const raw = parseReceiptJsonObject(source, input, {
+  const decoded = parseReceiptJsonObject(source, input, {
     consent: ALGAL_RECEIPT_CONSENT,
     maxBytes: MAX_ALGAL_RECEIPT_BYTES,
     noun: "receipt",
   });
-  if ("status" in raw) return raw as Refusal;
+  if (decoded.status === "refused") return decoded;
+  const { raw } = decoded;
   const boundErr = bounded(raw);
   if (boundErr) return boundErr;
   const checked = validateReceipt(raw);
