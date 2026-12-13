@@ -364,7 +364,7 @@ export async function collectPieces(
       ...(request.types === undefined ? {} : { types: request.types }),
     }, { canon: CANON_EXCERPT });
   const index = loadCanon(ctx);
-  const grantOf = createSourceGrantLookup(ctx.db);
+  let grantOf = createSourceGrantLookup(ctx.db);
   const readAccess = createPageReadAccess(index, grant, grantOf);
   const pieces: Piece[] = [];
   const packed = new Set<string>();
@@ -420,7 +420,7 @@ export async function collectPieces(
     const semanticDomain = "semantic" in nominated ? nominated.semantic : undefined;
     const verifiedSemantic = semanticDomain === undefined
       ? undefined
-      : phaseAccess === undefined
+      : phaseAccess === undefined || !phaseAccess.appliesTo(index, semanticDomain.grant)
         ? filterCurrentSemanticNominations(ctx, index, semanticDomain, nominated.ids, readAccess, grantOf)
         : phaseAccess.runBatch(() =>
             filterCurrentSemanticNominations(
@@ -519,6 +519,7 @@ export async function collectPieces(
     }
     const liveIndex = awaitedPort ? loadCanon(ctx) : index;
     const liveReadAccess = awaitedPort ? createPageReadAccess(liveIndex, grant) : readAccess;
+    if (awaitedPort) grantOf = createSourceGrantLookup(ctx.db);
     let localScope: ReturnType<typeof decisions.graphScope> | undefined;
     let added = 0;
     const consider = (targetId: string): void => {

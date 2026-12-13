@@ -163,6 +163,7 @@ export function claimReader(db: Database, grant: Grant, sourceScope: SourceReadS
     if (decisionEpoch !== currentEpoch) {
       decisions.clear();
       readableClaims.clear();
+      events.clear();
       grantOf = createSourceGrantLookup(db);
       scopedSource = { ...sourceScope, grantOf };
       decisionEpoch = currentEpoch;
