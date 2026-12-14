@@ -3,7 +3,8 @@ import { timingSafeEqual } from "node:crypto";
 import { sha256 } from "../agents/hash";
 import { identifier, range } from "./arguments";
 import type { Served } from "./gate";
-import { currentQuotedSource, eventDecision } from "./ledger";
+import { currentQuotedSource, eventDecision, servedAttachmentsOf, servedThreadIdOf } from "./ledger";
+import type { AttachmentModality } from "../retrieval/attachments";
 import { redactorOf } from "./redact";
 import { ServeError } from "./types";
 import type { ServeContext } from "./types";
@@ -37,6 +38,11 @@ export interface ExpandTimelineArgs {
   connector_id?: string;
   kind?: string;
   limit?: number;
+  thread_id?: string;
+  has_attachments?: boolean;
+  media_type?: string;
+  modality?: AttachmentModality;
+  full_text?: boolean;
 }
 
 const LIST_KEYS = [
@@ -47,6 +53,11 @@ const LIST_KEYS = [
   "connector_id",
   "kind",
   "limit",
+  "thread_id",
+  "has_attachments",
+  "media_type",
+  "modality",
+  "full_text",
 ] as const;
 
 export function wantsTimelineExpansion(args: ExpandTimelineArgs): boolean {
@@ -125,6 +136,8 @@ export function expandTimelineDetail(
   const start = Math.min(offset, points.length);
   const slice = redactor.text(served, { offset: start, span });
   const returned = Array.from(slice).length;
+  const attachments = servedAttachmentsOf(source, ctx, served);
+  const threadId = servedThreadIdOf(source, ctx);
   return {
     canon: [],
     quoted: [
@@ -137,6 +150,8 @@ export function expandTimelineDetail(
         subjects: source.subjects,
         text: slice,
         tainted: true,
+        ...(attachments !== undefined ? { attachments } : {}),
+        ...(threadId !== undefined ? { thread_id: threadId } : {}),
       },
     ],
     withheld: [],

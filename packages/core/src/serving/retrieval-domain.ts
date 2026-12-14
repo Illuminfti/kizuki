@@ -10,6 +10,15 @@ import type { SourceGrantLookup } from "../ledger/source-grants";
 import { timelineSelection } from "../query/timeline";
 import { requireCeiling } from "../query/sql";
 import { eventIdFromReference } from "../retrieval/ids";
+import { boundScrubText } from "../producer/scrub";
+import {
+  MAX_INDEXED_ATTACHMENTS,
+  MAX_RAW_ATTACHMENT_SUMMARY_CHARS,
+  eventRetrievalText,
+  parseEventAttachments,
+  safeMarkerToken,
+  type ExtractedAttachment,
+} from "../retrieval/attachments";
 import { isCurrentVersion } from "../search/versions";
 import type { SearchOptions } from "../search/query";
 import { isRfc3339 } from "../util/time";
@@ -93,19 +102,43 @@ function pageToRetrievalDoc(page: CanonPage, decision: AdmittedPageDecision): Re
   };
 }
 
-function eventToRetrievalDoc(source: QuotedSource, sensitivity: Sensitivity, observedAt: string): RetrievalDoc {
+interface EventReleaseContext {
+  readonly source: QuotedSource;
+  readonly attachments: readonly ExtractedAttachment[];
+}
+
+function eventToRetrievalBundle(
+  source: QuotedSource,
+  sensitivity: Sensitivity,
+  observedAt: string,
+): { doc: RetrievalDoc; eventContext: EventReleaseContext } {
+  const attachments =
+    source.attachments === undefined || source.attachments.length === 0 || source.attachments === "[]"
+      ? []
+      : parseEventAttachments({
+          event_id: source.event_id,
+          connector_id: source.connector_id,
+          ...(source.source_record_id === undefined ? {} : { source_record_id: source.source_record_id }),
+          occurred_at: source.occurred_at,
+          text: source.text,
+          attachments: source.attachments,
+          metadata: source.metadata,
+        });
   return {
-    doc_id: `event:${source.event_id}`,
-    kind: "event",
-    title: source.connector_id,
-    text: source.text,
-    sensitivity,
-    taint: "quoted",
-    authority: "connector_evidence",
-    subjects: source.subjects,
-    provenance: [source.event_id],
-    occurred_at: source.occurred_at,
-    updated_at: observedAt,
+    doc: {
+      doc_id: `event:${source.event_id}`,
+      kind: "event",
+      title: source.connector_id,
+      text: eventRetrievalText(source.text, attachments),
+      sensitivity,
+      taint: "quoted",
+      authority: "connector_evidence",
+      subjects: source.subjects,
+      provenance: [source.event_id],
+      occurred_at: source.occurred_at,
+      updated_at: observedAt,
+    },
+    eventContext: { source, attachments },
   };
 }
 
@@ -154,13 +187,13 @@ function currentDocument(
   id: string,
   readAccess?: CanonReadAccess,
   grantOf?: SourceGrantLookup,
-): RetrievalDoc | null {
+): { doc: RetrievalDoc; eventContext?: EventReleaseContext } | null {
   if (id.startsWith("page:")) {
     const page = index.byId.get(id.slice(5));
     if (!page || !eligible(page)) return null;
     const decision = pageDecision(index, grant, page, readAccess);
     if (!decision.allow) return null;
-    return pageToRetrievalDoc(page, decision);
+    return { doc: pageToRetrievalDoc(page, decision) };
   }
   if (!id.startsWith("event:")) return null;
   const eventId = id.slice(6);
@@ -169,7 +202,74 @@ function currentDocument(
   if (!source || source.observed_at === undefined) return null;
   const decision = eventDecision(grant, source, ctx, grantOf);
   if (!decision.allow) return null;
-  return eventToRetrievalDoc(source, decision.sensitivity, source.observed_at);
+  return eventToRetrievalBundle(source, decision.sensitivity, source.observed_at);
+}
+
+function attachmentsReleasable(
+  ctx: ServeContext,
+  eventContext: EventReleaseContext,
+  bounds: RetrievalReleaseBounds,
+): boolean {
+  const { source, attachments } = eventContext;
+  const hasRawAttachments =
+    source.attachments !== undefined && source.attachments.length > 0 && source.attachments !== "[]";
+  if (!hasRawAttachments && attachments.length === 0) return true;
+  if (attachments.length === 0) return false;
+  if (attachments.length > MAX_INDEXED_ATTACHMENTS) return false;
+
+  const boundedText = boundScrubText(source.text, MAX_RAW_ATTACHMENT_SUMMARY_CHARS);
+  if (boundedText.truncated) return false;
+  if (!isSearchableUnchanged(source.text, bounds.event, ctx.servingSecrets)) return false;
+
+  for (const att of attachments) {
+    if (!isSearchableUnchanged(att.attachment_id, undefined, ctx.servingSecrets)) return false;
+
+    if (!isSearchableUnchanged(att.media_type, undefined, ctx.servingSecrets)) return false;
+    const mediaMarker = safeMarkerToken(att.media_type);
+    if (mediaMarker !== att.media_type && !isSearchableUnchanged(mediaMarker, undefined, ctx.servingSecrets)) {
+      return false;
+    }
+
+    if (att.filename !== undefined) {
+      if (!isSearchableUnchanged(att.filename, undefined, ctx.servingSecrets)) return false;
+      const filenameMarker = safeMarkerToken(att.filename);
+      if (filenameMarker !== att.filename && !isSearchableUnchanged(filenameMarker, undefined, ctx.servingSecrets)) {
+        return false;
+      }
+    }
+
+    if (att.raw_summary !== undefined) {
+      const bounded = boundScrubText(att.raw_summary, MAX_RAW_ATTACHMENT_SUMMARY_CHARS);
+      if (bounded.truncated) return false;
+      if (!isSearchableUnchanged(bounded.text, undefined, ctx.servingSecrets)) return false;
+      const collapsed = bounded.text.replace(/\s+/g, " ").trim();
+      if (collapsed !== bounded.text && !isSearchableUnchanged(collapsed, undefined, ctx.servingSecrets)) {
+        return false;
+      }
+      const boundedMarker = safeMarkerToken(bounded.text);
+      if (
+        boundedMarker !== bounded.text &&
+        boundedMarker !== collapsed &&
+        !isSearchableUnchanged(boundedMarker, undefined, ctx.servingSecrets)
+      ) {
+        return false;
+      }
+      if (att.summary !== undefined) {
+        if (att.summary !== collapsed && !isSearchableUnchanged(att.summary, undefined, ctx.servingSecrets)) {
+          return false;
+        }
+        const summaryMarker = safeMarkerToken(att.summary);
+        if (
+          summaryMarker !== att.summary &&
+          summaryMarker !== boundedMarker &&
+          !isSearchableUnchanged(summaryMarker, undefined, ctx.servingSecrets)
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 function releasable(
@@ -177,14 +277,16 @@ function releasable(
   doc: RetrievalDoc,
   bounds: RetrievalReleaseBounds,
   titleCache?: Map<string, boolean>,
+  eventContext?: EventReleaseContext,
 ): boolean {
-  if (ctx.principal.kind === "owner") return true;
+  if (ctx.principal.kind === "owner" && (ctx.servingSecrets?.length ?? 0) === 0) return true;
   let titleOk = titleCache?.get(doc.title);
   if (titleOk === undefined) {
     titleOk = isSearchableUnchanged(doc.title, undefined, ctx.servingSecrets);
     if (titleCache !== undefined && titleCache.size < 4_096) titleCache.set(doc.title, titleOk);
   }
   if (!titleOk) return false;
+  if (eventContext !== undefined && !attachmentsReleasable(ctx, eventContext, bounds)) return false;
   return isSearchableUnchanged(doc.text, doc.kind === "page" ? bounds.canon : bounds.event, ctx.servingSecrets);
 }
 
@@ -290,7 +392,10 @@ export function collectRetrievalDomain(ctx: ServeContext, options: SearchOptions
     ...(options.since === undefined ? {} : { since: options.since }), ...(options.until === undefined ? {} : { until: options.until }) };
   const scoped = { ...ctx, principal: { ...ctx.principal, grant } };
   const index = options.scope === "ledger" ? ledgerSearchCanon(scoped) : loadCanon(scoped, { read_only: true });
-  const isOwnerFast = ctx.principal.kind === "owner" && ctx.selection === undefined;
+  const isOwnerFast =
+    ctx.principal.kind === "owner" &&
+    ctx.selection === undefined &&
+    (ctx.servingSecrets?.length ?? 0) === 0;
   let ownerDomainCache: Map<string, RetrievalDomain> | undefined;
   let ownerCacheKey: string | null = null;
   if (isOwnerFast) {
@@ -324,7 +429,10 @@ export function collectRetrievalDomain(ctx: ServeContext, options: SearchOptions
 
   return runReadSnapshot(ctx.db, () => withHealthPageFacts(scoped, () => {
     const grantOf = createSourceGrantLookup(ctx.db);
-    const titleReleasableCache = ctx.principal.kind === "owner" ? undefined : new Map<string, boolean>();
+    const titleReleasableCache =
+      ctx.principal.kind === "owner" && (ctx.servingSecrets?.length ?? 0) === 0
+        ? undefined
+        : new Map<string, boolean>();
     const baseReadAccess = createPageReadAccess(index, grant, grantOf);
     let readAccess: CanonReadAccess = baseReadAccess;
     const admittedPages: { page: CanonPage; decision: AdmittedPageDecision }[] = [];
@@ -411,8 +519,8 @@ export function collectRetrievalDomain(ctx: ServeContext, options: SearchOptions
     let bytes = 0;
     let content = 0;
     let partial = false;
-    const appendDoc = (doc: RetrievalDoc): boolean => {
-      if (!releasable(ctx, doc, bounds, titleReleasableCache)) {
+    const appendDoc = (doc: RetrievalDoc, eventContext?: EventReleaseContext): boolean => {
+      if (!releasable(ctx, doc, bounds, titleReleasableCache, eventContext)) {
         partial = true;
         return true;
       }
@@ -447,7 +555,8 @@ export function collectRetrievalDomain(ctx: ServeContext, options: SearchOptions
         const source = chunkSources[i]!;
         const decision = decisions.get(source.event_id);
         if (decision === undefined || !decision.allow) continue;
-        if (!appendDoc(eventToRetrievalDoc(source, decision.sensitivity, source.observed_at!))) {
+        const { doc, eventContext } = eventToRetrievalBundle(source, decision.sensitivity, source.observed_at!);
+        if (!appendDoc(doc, eventContext)) {
           return unavailable();
         }
       }
@@ -516,8 +625,8 @@ export function filterCurrentSemanticNominations(
         if (source === undefined || source.observed_at === undefined) continue;
         const decision = decisions.get(eventId);
         if (decision === undefined || !decision.allow) continue;
-        const doc = eventToRetrievalDoc(source, decision.sensitivity, source.observed_at);
-        if (releasable(ctx, doc, domain.bounds) && sameDocumentScope(retrievalDocumentScope(doc), expected)) {
+        const { doc, eventContext } = eventToRetrievalBundle(source, decision.sensitivity, source.observed_at);
+        if (releasable(ctx, doc, domain.bounds, undefined, eventContext) && sameDocumentScope(retrievalDocumentScope(doc), expected)) {
           verified.add(id);
         }
       }
@@ -539,8 +648,12 @@ export function currentSemanticNomination(
   if (!domain) return false;
   const expected = expectedDocumentScope(domain, id);
   if (!expected) return false;
-  const doc = currentDocument(ctx, index, domain.grant, id, readAccess, grantOf);
-  return doc !== null && releasable(ctx, doc, domain.bounds) && sameDocumentScope(retrievalDocumentScope(doc), expected);
+  const resolved = currentDocument(ctx, index, domain.grant, id, readAccess, grantOf);
+  return (
+    resolved !== null &&
+    releasable(ctx, resolved.doc, domain.bounds, undefined, resolved.eventContext) &&
+    sameDocumentScope(retrievalDocumentScope(resolved.doc), expected)
+  );
 }
 
 /** Rank and diagnostics depend on the complete authorized candidate domain. */

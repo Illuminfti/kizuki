@@ -39,6 +39,7 @@ import { buildSparseTransition } from "./ppr";
 import type { SparseTransition } from "./ppr";
 import { KIND_BIT, NormalizedVectorSlab, l2NormalizeInto } from "./vector-index";
 import type { VectorSearchFilter, VectorSlabEntry } from "./vector-index";
+import { parseIndexedAttachmentMarkers, type AttachmentModality } from "./attachments";
 
 export const NATIVE_RETRIEVAL_STORE_REL = "store/retrieval.db";
 export const TRIGRAM_SIMILARITY_THRESHOLD = 0.2;
@@ -198,6 +199,13 @@ CREATE TABLE IF NOT EXISTS retrieval_doc_provenance (
   doc_id TEXT NOT NULL REFERENCES retrieval_docs(doc_id) ON DELETE CASCADE,
   PRIMARY KEY (prov, doc_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS retrieval_doc_attachments (
+  doc_id TEXT NOT NULL REFERENCES retrieval_docs(doc_id) ON DELETE CASCADE,
+  modality TEXT NOT NULL,
+  media_type TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  PRIMARY KEY (doc_id, modality, media_type, filename)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS retrieval_chunks (
   chunk_id TEXT PRIMARY KEY,
   doc_id TEXT NOT NULL REFERENCES retrieval_docs(doc_id) ON DELETE CASCADE,
@@ -229,6 +237,8 @@ CREATE INDEX IF NOT EXISTS retrieval_docs_updated_at ON retrieval_docs(updated_a
 CREATE INDEX IF NOT EXISTS retrieval_title_trigrams_doc ON retrieval_title_trigrams(doc_id);
 CREATE INDEX IF NOT EXISTS retrieval_doc_subjects_doc ON retrieval_doc_subjects(doc_id);
 CREATE INDEX IF NOT EXISTS retrieval_doc_provenance_doc ON retrieval_doc_provenance(doc_id);
+CREATE INDEX IF NOT EXISTS retrieval_doc_attachments_modality ON retrieval_doc_attachments(modality, doc_id);
+CREATE INDEX IF NOT EXISTS retrieval_doc_attachments_media ON retrieval_doc_attachments(media_type, doc_id);
 CREATE INDEX IF NOT EXISTS retrieval_chunks_pending ON retrieval_chunks(doc_id, chunk_index) WHERE embedding IS NULL;
 CREATE INDEX IF NOT EXISTS retrieval_chunks_space ON retrieval_chunks(space, doc_id) WHERE embedding IS NOT NULL;
 CREATE INDEX IF NOT EXISTS retrieval_chunks_content_hash ON retrieval_chunks(space, content_hash) WHERE embedding IS NOT NULL;
@@ -1053,6 +1063,7 @@ export class NativeRetrievalDb {
     if (!knownEmpty) {
       this.stmt("DELETE FROM retrieval_doc_subjects WHERE doc_id = ?").run(doc.doc_id);
       this.stmt("DELETE FROM retrieval_doc_provenance WHERE doc_id = ?").run(doc.doc_id);
+      this.stmt("DELETE FROM retrieval_doc_attachments WHERE doc_id = ?").run(doc.doc_id);
       this.stmt("DELETE FROM entity_edges WHERE source = ?").run(doc.doc_id);
     }
 
@@ -1070,6 +1081,16 @@ export class NativeRetrievalDb {
     if (provs.length > 0) {
       const insertProv = this.stmt("INSERT OR IGNORE INTO retrieval_doc_provenance(prov, doc_id) VALUES (?, ?)");
       for (const prov of provs) insertProv.run(prov, doc.doc_id);
+    }
+
+    const attachmentMarkers = parseIndexedAttachmentMarkers(doc.text);
+    if (attachmentMarkers.length > 0) {
+      const insertAtt = this.stmt(
+        "INSERT OR IGNORE INTO retrieval_doc_attachments(doc_id, modality, media_type, filename) VALUES (?, ?, ?, ?)",
+      );
+      for (const marker of attachmentMarkers) {
+        insertAtt.run(doc.doc_id, marker.modality, marker.media_type, marker.filename ?? "");
+      }
     }
 
     this.invalidateGraphCache();
@@ -1313,6 +1334,7 @@ export class NativeRetrievalDb {
     this.clearSearchIndex();
     this.stmt("DELETE FROM retrieval_doc_subjects").run();
     this.stmt("DELETE FROM retrieval_doc_provenance").run();
+    this.stmt("DELETE FROM retrieval_doc_attachments").run();
     this.stmt("DELETE FROM retrieval_chunks").run();
     this.stmt("DELETE FROM chunk_embedding_cache").run();
     this.stmt("DELETE FROM entity_edges").run();
@@ -1451,6 +1473,36 @@ export class NativeRetrievalDb {
     return [...byDoc.values()]
       .sort((a, b) => b.score - a.score || compareDocIdAsc(a.doc.doc_id, b.doc.doc_id))
       .slice(0, windowLimit);
+  }
+
+  /** Fast indexed lookup of document IDs carrying matching attachment markers. */
+  attachmentDocIds(filter: { readonly modality?: AttachmentModality; readonly media_type?: string } = {}): Set<string> {
+    const clauses: string[] = [];
+    const bindings: string[] = [];
+    if (filter.modality !== undefined) {
+      if (filter.modality === "image") {
+        clauses.push("modality IN ('image', 'screenshot')");
+      } else {
+        clauses.push("modality = ?");
+        bindings.push(filter.modality);
+      }
+    }
+    if (filter.media_type !== undefined) {
+      const wanted = filter.media_type.trim().toLowerCase();
+      if (wanted.endsWith("/*") || wanted.endsWith("/")) {
+        const prefix = wanted.endsWith("/*") ? wanted.slice(0, -1) : wanted;
+        clauses.push("media_type >= ? AND media_type < ?");
+        bindings.push(prefix, `${prefix}\uffff`);
+      } else {
+        clauses.push("media_type = ?");
+        bindings.push(wanted);
+      }
+    }
+    const where = clauses.length === 0 ? "" : ` WHERE ${clauses.join(" AND ")}`;
+    const rows = this.db
+      .query<{ doc_id: string }, string[]>(`SELECT DISTINCT doc_id FROM retrieval_doc_attachments${where}`)
+      .all(...bindings);
+    return new Set(rows.map((row) => row.doc_id));
   }
 
   private vectorScanStmt(): Statement {

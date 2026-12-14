@@ -52,12 +52,25 @@ import type { OwnedDirectory } from "../util/owned-directory";
 import { isRfc3339 } from "../util/time";
 import { isPlainObject } from "../util/validate";
 import { lockFtsGeneration, removeFtsGeneration, validateFtsGeneration } from "./fts5-owned";
+import { parseIndexedAttachmentMarkers, type AttachmentModality } from "./attachments";
 import {
   FTS5_RETRIEVAL_ENGINE_REL,
   FTS5_RETRIEVAL_STORE_REL,
   UNLABELED_SENSITIVITY,
   initFts5RetrievalStore,
 } from "./schema";
+
+export interface Fts5AttachmentSearchOptions {
+  readonly query?: string;
+  readonly modality?: AttachmentModality;
+  readonly media_type?: string;
+  readonly subjects?: readonly string[];
+  readonly since?: string;
+  readonly until?: string;
+  readonly ceiling: Sensitivity;
+  readonly limit: number;
+  readonly deadline_ms?: number;
+}
 
 export const FTS5_RETRIEVAL_ID = "kizuki.retrieval.fts5";
 
@@ -303,6 +316,10 @@ export class Fts5RetrievalPort implements RetrievalPort {
     const insProv = this.stmt(
       "INSERT OR IGNORE INTO search_doc_provenance(prov, doc_id) VALUES (?, ?)",
     );
+    const delAtt = this.stmt("DELETE FROM search_doc_attachments WHERE doc_id = ?");
+    const insAtt = this.stmt(
+      "INSERT OR IGNORE INTO search_doc_attachments(doc_id, modality, media_type, filename) VALUES (?, ?, ?, ?)",
+    );
 
     // Deduplicate repeated doc_ids in one batch (last write wins).
     const deduped =
@@ -357,6 +374,7 @@ export class Fts5RetrievalPort implements RetrievalPort {
         rowid = existing.rowid;
         delSubj.run(doc.doc_id);
         delProv.run(doc.doc_id);
+        delAtt.run(doc.doc_id);
       } else {
         insertDoc.run(
           doc.doc_id,
@@ -391,6 +409,9 @@ export class Fts5RetrievalPort implements RetrievalPort {
 
       for (const subject of doc.subjects) insSubj.run(subject, doc.doc_id);
       for (const prov of doc.provenance) insProv.run(prov, doc.doc_id);
+      for (const marker of parseIndexedAttachmentMarkers(doc.text)) {
+        insAtt.run(doc.doc_id, marker.modality, marker.media_type, marker.filename ?? "");
+      }
     }
   }
 
@@ -418,7 +439,7 @@ export class Fts5RetrievalPort implements RetrievalPort {
         .transaction(() => {
           this.assertGeneration();
           this.db.exec(
-            "DELETE FROM search_docs; DELETE FROM search_documents; DELETE FROM search_doc_subjects; DELETE FROM search_doc_provenance;",
+            "DELETE FROM search_docs; DELETE FROM search_documents; DELETE FROM search_doc_subjects; DELETE FROM search_doc_provenance; DELETE FROM search_doc_attachments;",
           );
           this.writeDocsInTx(docs, true);
           this.setMeta("rebuilt_at", this.ctx.clock());
@@ -562,6 +583,128 @@ export class Fts5RetrievalPort implements RetrievalPort {
     };
   }
 
+  /**
+   * Multimodal attachment recall over indexed attachment markers (modality,
+   * exact or prefix MIME media_type, optional lexical query, subject/window,
+   * and strict sensitivity ceiling).
+   */
+  async searchAttachments(options: Fts5AttachmentSearchOptions): Promise<RetrievalResult> {
+    this.assertOpen();
+    const started = Date.now();
+    const deadlineMs = options.deadline_ms ?? 3_000;
+    const validated = validateRetrievalQuery({
+      text: options.query ?? "",
+      mode: "lexical",
+      scope: {
+        kinds: ["event"],
+        ...(options.subjects === undefined ? {} : { subjects: [...options.subjects] }),
+        ...(options.since === undefined ? {} : { since: options.since }),
+        ...(options.until === undefined ? {} : { until: options.until }),
+      },
+      ceiling: options.ceiling,
+      limit: options.limit,
+      deadline_ms: deadlineMs,
+    });
+    this.assertDeadline(started, validated.deadline_ms);
+
+    if (validated.scope.subjects?.length === 0) {
+      return { hits: [], degraded: ["scope-empty"], timings_ms: { lexical: 0 }, space: null };
+    }
+
+    const ftsQuery = toFtsQuery(validated.text);
+    const useFts = ftsQuery.length > 0;
+    const table = useFts ? "search_docs" : "search_documents";
+    const occurredAtPair = instantPairSql(`${table}.occurred_at`);
+    const clauses: string[] = [
+      ceilingSql(`${table}.sensitivity`),
+      `${table}.kind = 'event'`,
+    ];
+    const bindings: (string | number)[] = [SENSITIVITY_ORDER[validated.ceiling]];
+
+    if (useFts) {
+      clauses.push("search_docs MATCH ?");
+      bindings.push(ftsQuery);
+    }
+
+    const attClauses: string[] = [`a.doc_id = ${table}.doc_id`];
+    const attBindings: (string | number)[] = [];
+    if (options.modality !== undefined) {
+      if (options.modality === "image") {
+        attClauses.push("a.modality IN ('image', 'screenshot')");
+      } else {
+        attClauses.push("a.modality = ?");
+        attBindings.push(options.modality);
+      }
+    }
+    if (options.media_type !== undefined) {
+      const wanted = options.media_type.trim().toLowerCase();
+      if (wanted.endsWith("/*") || wanted.endsWith("/")) {
+        const prefix = wanted.endsWith("/*") ? wanted.slice(0, -1) : wanted;
+        attClauses.push("a.media_type >= ? AND a.media_type < ?");
+        attBindings.push(prefix, `${prefix}\uffff`);
+      } else {
+        attClauses.push("a.media_type = ?");
+        attBindings.push(wanted);
+      }
+    }
+    clauses.push(`EXISTS (SELECT 1 FROM search_doc_attachments AS a WHERE ${attClauses.join(" AND ")})`);
+    bindings.push(...attBindings);
+
+    if (validated.scope.subjects !== undefined) {
+      clauses.push(
+        `EXISTS (SELECT 1 FROM search_doc_subjects AS s WHERE s.doc_id = ${table}.doc_id AND s.subject IN (${placeholders(validated.scope.subjects.length)}))`,
+      );
+      bindings.push(...validated.scope.subjects);
+    }
+    if (validated.scope.since !== undefined) {
+      clauses.push(`(${table}.occurred_at != '' AND ${occurredAtPair} >= (?, ?))`);
+      bindings.push(...instantBoundPair(validated.scope.since, "retrieval since"));
+    }
+    if (validated.scope.until !== undefined) {
+      clauses.push(`(${table}.occurred_at != '' AND ${occurredAtPair} < (?, ?))`);
+      bindings.push(...instantBoundPair(validated.scope.until, "retrieval until"));
+    }
+    bindings.push(validated.limit);
+
+    const snippetExpr = useFts
+      ? `snippet(search_docs, 3, '[', ']', '…', ${SNIPPET_TOKENS})`
+      : `substr(text, 1, ${MATCH_ALL_SNIPPET})`;
+    const rankExpr = useFts
+      ? "bm25(search_docs, 0, 0, 4.0, 1.0, 0, 0, 0, 0, 0, 0, 0)"
+      : "0";
+
+    const sql = `SELECT
+       ${table}.doc_id,
+       -(${rankExpr}) AS score,
+       ${snippetExpr} AS snippet,
+       ${table}.kind,
+       ${table}.sensitivity,
+       ${table}.taint,
+       ${table}.authority
+     FROM ${table}
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY score DESC, ${table}.occurred_at DESC, ${table}.doc_id ASC
+     LIMIT ?`;
+
+    const rows = this.stmt(sql).all(...bindings) as SearchRow[];
+    this.assertDeadline(started, validated.deadline_ms);
+
+    return {
+      hits: rows.map((row) => ({
+        doc_id: row.doc_id,
+        score: row.score,
+        snippet: !useFts ? matchAllSnippet(row.snippet) : row.snippet,
+        kind: row.kind,
+        sensitivity: row.sensitivity,
+        taint: row.taint,
+        authority: row.authority,
+      })),
+      degraded: [],
+      timings_ms: { lexical: 0 },
+      space: null,
+    };
+  }
+
   async remove(ids: readonly string[]): Promise<RetrievalMutationReport> {
     return this.removeMatching(ids, false);
   }
@@ -608,6 +751,7 @@ export class Fts5RetrievalPort implements RetrievalPort {
           this.db.query(`DELETE FROM search_documents WHERE doc_id IN (${ph})`).run(...group);
           this.db.query(`DELETE FROM search_doc_subjects WHERE doc_id IN (${ph})`).run(...group);
           this.db.query(`DELETE FROM search_doc_provenance WHERE doc_id IN (${ph})`).run(...group);
+          this.db.query(`DELETE FROM search_doc_attachments WHERE doc_id IN (${ph})`).run(...group);
         }
       })
       .immediate();

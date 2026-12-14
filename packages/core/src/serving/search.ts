@@ -19,6 +19,8 @@ import {
   enumOf,
   flag,
   idList,
+  mediaTypeFilter,
+  modalityFilter,
   resolvedSubjectIdentifier,
   limit,
   rfc3339,
@@ -26,7 +28,15 @@ import {
   scopedTypes,
   scopedWindow,
   text,
+  threadIdentifier,
 } from "./arguments";
+import {
+  findAttachmentSearchMatches,
+  optionalFlag,
+  searchableAttachmentText,
+  sourceMatchesMultimodalFilters,
+} from "./attachments";
+import type { AttachmentModality } from "../retrieval/attachments";
 import { registerServingCacheTrimmer } from "./cache-registry";
 import { canonChunk, createPageReadAccess, eligible, excerptOf, ledgerSearchCanon, loadCanon, ownerDbStampState, pageDecision } from "./canon";
 import type { CanonIndex, CanonReadAccess } from "./canon";
@@ -179,6 +189,21 @@ export interface SearchArgs {
   until?: string;
   /** Return whole captured records instead of a bounded excerpt. */
   full_text?: boolean;
+  /** Restrict ledger results to events with (`true`) or without (`false`) attachments. */
+  has_attachments?: boolean;
+  /** Restrict ledger results to events carrying an attachment matching this MIME type or prefix (e.g. `image/`, `application/pdf`). */
+  media_type?: string;
+  /** Restrict ledger results to events carrying an attachment of this multimodal category. */
+  modality?: AttachmentModality;
+  /** Restrict ledger results to events inside this exact thread/conversation/channel. */
+  thread_id?: string;
+}
+
+interface SearchMultimodalFilter {
+  has_attachments?: boolean;
+  media_type?: string;
+  modality?: AttachmentModality;
+  thread_id?: string;
 }
 
 type AdmittedCanon = {
@@ -216,6 +241,7 @@ function classify(
   matches?: ReturnType<typeof servedTextMatcher>["matches"],
   verifiedSemantic?: ReadonlySet<string>,
   withheldOnly = false,
+  multimodal?: SearchMultimodalFilter,
 ): Classification {
   const result: Classification = { canon: [], quoted: [], withheld: [] };
   const pageSeen = new Set<string>();
@@ -332,7 +358,15 @@ function classify(
       if (decision !== undefined) result.withheld.push({ id: quoted.event_id, reason: decision.reason });
       continue;
     }
-    if (matches !== undefined && verifiedSemantic?.has(hit.doc_id) !== true && !matches("", searchableText(quoted.text, fullText ? undefined : LEDGER_EXCERPT, index.sourceContext.servingSecrets))) continue;
+    if (multimodal !== undefined && !sourceMatchesMultimodalFilters(quoted, multimodal, index.sourceContext)) continue;
+    if (
+      matches !== undefined &&
+      verifiedSemantic?.has(hit.doc_id) !== true &&
+      !matches(
+        searchableAttachmentText(quoted, index.sourceContext),
+        searchableText(quoted.text, fullText ? undefined : LEDGER_EXCERPT, index.sourceContext.servingSecrets),
+      )
+    ) continue;
     seen.add(hit.doc_id);
     result.quoted.push({ event_id: quoted.event_id, source: quoted, sensitivity: decision.sensitivity });
   }
@@ -475,6 +509,30 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
         : enumOf("scope", request.scope, SEARCH_SCOPES);
     const rows = limit("limit", request.limit, MAX_LIMIT, DEFAULT_LIMIT);
     const fullText = flag("full_text", request.full_text);
+    const hasAttachments = optionalFlag("has_attachments", request.has_attachments);
+    const mediaType = request.media_type === undefined ? undefined : mediaTypeFilter("media_type", request.media_type);
+    const modality = request.modality === undefined ? undefined : modalityFilter("modality", request.modality);
+    const threadId = request.thread_id === undefined ? undefined : threadIdentifier("thread_id", request.thread_id);
+    if (hasAttachments === false && (mediaType !== undefined || modality !== undefined)) {
+      throw new ServeError(
+        "invalid_arguments",
+        "invalid arguments: has_attachments: false cannot be combined with media_type or modality",
+      );
+    }
+    const ledgerOnlyFilter =
+      hasAttachments === true ||
+      mediaType !== undefined ||
+      modality !== undefined ||
+      threadId !== undefined;
+    const multimodalFilter: SearchMultimodalFilter | undefined =
+      hasAttachments !== undefined || mediaType !== undefined || modality !== undefined || threadId !== undefined
+        ? {
+            ...(hasAttachments === undefined ? {} : { has_attachments: hasAttachments }),
+            ...(mediaType === undefined ? {} : { media_type: mediaType }),
+            ...(modality === undefined ? {} : { modality }),
+            ...(threadId === undefined ? {} : { thread_id: threadId }),
+          }
+        : undefined;
     const types = scopedTypes(
       grant,
       request.types === undefined
@@ -493,23 +551,36 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       request.until === undefined ? undefined : rfc3339("until", request.until),
     );
 
+    if (ledgerOnlyFilter && scope === "canon") {
+      return {
+        canon: [],
+        quoted: [],
+        withheld: [],
+        authorization: { pages: [], events: [] },
+      };
+    }
+    const effectiveScope = ledgerOnlyFilter ? "ledger" : scope;
+
     const base: Omit<SearchOptions, "ceiling"> = {
       ...(ctx.selection === undefined ? {} : { selection: ctx.selection }),
-      scope,
+      scope: effectiveScope,
       limit: rows,
       ...(types === undefined ? {} : { types }),
       ...(subjects === undefined ? {} : { subjects }),
       ...window,
     };
 
-    const matcher = ctx.principal.kind === "owner" ? undefined : servedTextMatcher(query);
+    const matcher =
+      ctx.principal.kind === "owner" && (ctx.servingSecrets?.length ?? 0) === 0
+        ? undefined
+        : servedTextMatcher(query);
     try {
       const nominated = await retrievalCandidates(ctx, query, { ...base, ceiling: grant.ceiling }, { canon: LEDGER_EXCERPT, ...(fullText ? {} : { event: LEDGER_EXCERPT }) });
       // Re-read current canon and evidence only after the engine finishes.
       const deferOwnerScope = ctx.principal.kind === "owner" && ctx.selection === undefined;
-      const index = scope === "ledger" ? ledgerSearchCanon(ctx) : loadCanon(ctx, deferOwnerScope ? { read_only: true } : {});
+      const index = effectiveScope === "ledger" ? ledgerSearchCanon(ctx) : loadCanon(ctx, deferOwnerScope ? { read_only: true } : {});
       // Ledger documents have an empty path. Only pages can be held by path.
-      if (scope !== "ledger") base.excludePaths = [...index.holds];
+      if (effectiveScope !== "ledger") base.excludePaths = [...index.holds];
       const seen = new Set<string>();
       const narrowed = { ...grant, ...(types === undefined ? {} : { types }), ...(subjects === undefined ? {} : { subjects }), ...(window.since === undefined ? {} : { since: window.since }), ...(window.until === undefined ? {} : { until: window.until }) };
       const access = new CanonAccessPhase(index, narrowed);
@@ -525,7 +596,7 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       let canonIds: string[] | undefined;
       let canonPaths: string[] | undefined;
       let canonStamp: string | null;
-      if (scope === "ledger") {
+      if (effectiveScope === "ledger") {
         // Do not turn an event lookup into an authorization pass over every
         // page. The lexical floor and provider kinds are restricted to events.
         if (!deferOwnerScope) {
@@ -586,7 +657,7 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
           for (const candidate of ranked.candidates) rankedSeen.add(candidate.doc_id);
           absorbClassification(
             classified,
-            classify(ctx.db, index, narrowed, ranked.candidates, seen, fullText, readAccess, grantOf, matcher?.matches),
+            classify(ctx.db, index, narrowed, ranked.candidates, seen, fullText, readAccess, grantOf, matcher?.matches, undefined, false, multimodalFilter),
             quoteCollector,
           );
           if (ranked.candidates.length < MAX_RETRIEVAL_LIMIT) {
@@ -604,7 +675,7 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       };
       runRankedLoop();
       const question = isQuestionQuery(query);
-      if (scope !== "ledger" && deferOwnerScope && question && authorizedCount(classified) === 0 && classified.withheld.length > 0) {
+      if (effectiveScope !== "ledger" && deferOwnerScope && question && authorizedCount(classified) === 0 && classified.withheld.length > 0) {
         const scopedCanon = cachedSearchCanonScope(index, narrowed, access);
         canonIds = scopedCanon.canonIds;
         canonPaths = scopedCanon.canonPaths;
@@ -635,6 +706,8 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
           grantOf,
           matcher?.matches,
           verifiedSemantic,
+          false,
+          multimodalFilter,
         ),
         quoteCollector,
       );
@@ -643,31 +716,61 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       // not accumulate in the cross-page set. Each page has its own bounded set.
       for (const id of nominated.ids) seen.add(id);
       }
+      if (effectiveScope !== "canon" && hasAttachments !== false && authorizedCount(classified) < MAX_RETRIEVAL_LIMIT) {
+        const attachmentRecall = findAttachmentSearchMatches(ctx, narrowed, {
+          query,
+          fullText,
+          excerptChars: LEDGER_EXCERPT,
+          ...(subjects === undefined ? {} : { subjects }),
+          ...(types === undefined ? {} : { types }),
+          ...(window.since === undefined ? {} : { since: window.since }),
+          ...(window.until === undefined ? {} : { until: window.until }),
+          ...(mediaType === undefined ? {} : { media_type: mediaType }),
+          ...(modality === undefined ? {} : { modality }),
+          ...(threadId === undefined ? {} : { thread_id: threadId }),
+          limit: Math.max(rows, MAX_RETRIEVAL_LIMIT - authorizedCount(classified)),
+          grantOf,
+        });
+        const freshQuoted: AdmittedQuote[] = [];
+        for (const hit of attachmentRecall.matches) {
+          const docId = `event:${hit.source.event_id}`;
+          if (seen.has(docId)) continue;
+          seen.add(docId);
+          freshQuoted.push({ event_id: hit.source.event_id, source: hit.source, sensitivity: hit.sensitivity });
+        }
+        if (freshQuoted.length > 0 || attachmentRecall.withheld.length > 0) {
+          absorbClassification(
+            classified,
+            { canon: [], quoted: freshQuoted, withheld: attachmentRecall.withheld },
+            quoteCollector,
+          );
+        }
+      }
       // Permission denials remain owner audit data, outside the visible rank window.
       if (ctx.principal.kind === "owner") {
         let skipWithheldScan = false;
         if (classified.withheld.length === 0) {
           if (canonIds !== undefined) {
             const allEligibleCanonAdmitted =
-              scope === "ledger" ||
+              effectiveScope === "ledger" ||
               (() => {
                 const canonIdSet = new Set(canonIds);
                 return index.pages.every((page) => !eligible(page) || canonIdSet.has(`page:${page.id}`));
               })();
             skipWithheldScan =
               allEligibleCanonAdmitted &&
-              (scope === "canon" || ownerCannotHaveDeniedEvents(ctx, narrowed, grantOf));
+              (effectiveScope === "canon" || ownerCannotHaveDeniedEvents(ctx, narrowed, grantOf));
           } else if (
             deferOwnerScope &&
             rankedExhausted &&
             narrowed.ceiling === "private" &&
-            !ownerHasNonStandardSearchSensitivity(ctx.db, scope)
+            !ownerHasNonStandardSearchSensitivity(ctx.db, effectiveScope)
           ) {
             // `runRankedLoop` already exhausted the entire ranked result set under the same
             // filters except `ceiling: "private"`, and no indexed row in `scope` can be excluded
             // by that ceiling (plus no ledger event can be denied when ledger is in scope).
             skipWithheldScan =
-              scope === "canon" || ownerCannotHaveDeniedEvents(ctx, narrowed, grantOf);
+              effectiveScope === "canon" || ownerCannotHaveDeniedEvents(ctx, narrowed, grantOf);
           }
         }
         if (!skipWithheldScan) {
@@ -719,7 +822,7 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
       );
       if (canon.length + quoted.length > 0) degraded.delete(NO_MATCH_LABEL);
       else if (question) degraded.add(NO_MATCH_LABEL);
-      if ((scope !== "ledger" && visibleIndexDegraded(index, narrowed, "search", index.pages, access, canonStamp)) || (scope !== "canon" && visibleLedgerIndexMissing(ctx, narrowed))) degraded.add("index-degraded");
+      if ((effectiveScope !== "ledger" && visibleIndexDegraded(index, narrowed, "search", index.pages, access, canonStamp)) || (effectiveScope !== "canon" && visibleLedgerIndexMissing(ctx, narrowed))) degraded.add("index-degraded");
       const audit = new Map<string, AuditItem>();
       if (ctx.principal.kind === "owner" && ctx.selection === undefined && !ownerHasIdentityLabelClaims(ctx.db)) {
         // Each canon page can contribute at most 1 extra `subject_key` from `page_index`.
@@ -764,7 +867,7 @@ export async function serveSearch<C extends ResponseContract = typeof ENVELOPE_S
           coverage.set(chunk.page_id, matcher.coverage(searchableText(String(page.data["title"] ?? ""), undefined, ctx.servingSecrets), searchableText(page.body, LEDGER_EXCERPT, ctx.servingSecrets)));
         }
         for (const { source } of selectedQuotes) {
-          coverage.set(source.event_id, matcher.coverage("", searchableText(source.text, fullText ? undefined : LEDGER_EXCERPT, ctx.servingSecrets)));
+          coverage.set(source.event_id, matcher.coverage(searchableAttachmentText(source, ctx), searchableText(source.text, fullText ? undefined : LEDGER_EXCERPT, ctx.servingSecrets)));
         }
       }
       const scores = degraded.has(RELAXED_LABEL) ? Object.fromEntries([...canon.map(chunk => chunk.page_id), ...quoted.map(chunk => chunk.event_id)].flatMap(id => { const share = coverage.get(id); return share === undefined ? [] : [[id, share] as const]; })) : undefined;

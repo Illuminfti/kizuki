@@ -25,6 +25,14 @@ import { registerServingCacheTrimmer } from "./cache-registry";
 import { asSensitivity, ownerDbStamp } from "./canon";
 import { redactorOf } from "./redact";
 import { boundScrubText } from "../producer/scrub";
+import {
+  ATTACHMENT_SUMMARY_CODE_POINTS,
+  MAX_RAW_ATTACHMENT_SUMMARY_CHARS,
+  extractThreadId,
+  parseEventAttachments,
+  type ExtractedAttachment,
+  type ServedAttachment,
+} from "../retrieval/attachments";
 import type { QuotedChunk } from "./types";
 
 /** Bound on one `IN (...)` list, matching the graph layer's frontier chunk. */
@@ -54,6 +62,7 @@ export interface QuotedSource extends ServableEvent {
   source_record_id?: string;
   text_hash?: string;
   accepted_at?: string;
+  attachments?: string;
   metadata?: string;
 }
 
@@ -413,13 +422,14 @@ export function currentQuotedSourcesBatch(
         source_record_id: string;
         text_hash: string;
         accepted_at: string;
+        attachments: string;
         metadata: string;
       },
       string[]
     >(
       `SELECT event_id, connector_id, source_record_id, kind, occurred_at, observed_at, text,
               coalesce(sensitivity_hint, 'unlabeled') AS sensitivity, subjects,
-              text_hash, accepted_at, metadata
+              text_hash, accepted_at, attachments, metadata
          FROM events WHERE event_id IN (${placeholders(group.length)})`,
     ).all(...group);
     for (const row of rows) {
@@ -456,6 +466,94 @@ export function eventDecision(
     : { allow: false, reason: decision.reason };
 }
 
+/**
+ * Projects redacted, source-custody-linked attachment metadata for a caller-selected
+ * subset of parsed attachments on an already authorized ledger event.
+ */
+export function projectServedAttachments(
+  source: QuotedSource,
+  parsed: readonly ExtractedAttachment[],
+  ctx: ServeContext,
+  preRedactedText?: string,
+): ServedAttachment[] {
+  if (parsed.length === 0) return [];
+  const redactor = redactorOf(ctx);
+  const redactedConnector = redactor.text(source.connector_id);
+  const redactedSourceRecord =
+    source.source_record_id !== undefined && source.source_record_id.length > 0
+      ? redactor.text(source.source_record_id)
+      : undefined;
+  return parsed.map((att) => {
+    let summary: string | undefined;
+    if (att.raw_summary !== undefined) {
+      const bounded = boundScrubText(att.raw_summary, MAX_RAW_ATTACHMENT_SUMMARY_CHARS);
+      summary = redactor.text(bounded.text, {
+        offset: 0,
+        span: ATTACHMENT_SUMMARY_CODE_POINTS,
+        inline: true,
+      });
+    } else if (att.summary_from_event_text) {
+      const base =
+        preRedactedText !== undefined
+          ? preRedactedText
+          : redactor.text(boundScrubText(source.text, MAX_RAW_ATTACHMENT_SUMMARY_CHARS).text);
+      summary = redactor.text(base, {
+        offset: 0,
+        span: ATTACHMENT_SUMMARY_CODE_POINTS,
+        inline: true,
+      });
+    }
+    return {
+      attachment_id: redactor.text(att.attachment_id),
+      media_type: redactor.text(att.media_type),
+      modality: att.modality,
+      ...(att.filename !== undefined ? { filename: redactor.text(att.filename) } : {}),
+      ...(att.byte_size !== undefined ? { byte_size: att.byte_size } : {}),
+      ...(summary !== undefined && summary.length > 0 ? { summary } : {}),
+      occurred_at: source.occurred_at,
+      provenance: {
+        event_id: source.event_id,
+        connector_id: redactedConnector,
+        ...(redactedSourceRecord !== undefined ? { source_record_id: redactedSourceRecord } : {}),
+      },
+    };
+  });
+}
+
+/**
+ * Projects redacted, source-custody-linked attachment metadata for an already
+ * authorized ledger event. Returns undefined when the event has no attachments.
+ */
+export function servedAttachmentsOf(
+  source: QuotedSource,
+  ctx: ServeContext,
+  preRedactedText?: string,
+): ServedAttachment[] | undefined {
+  if (source.attachments === undefined || source.attachments.length === 0 || source.attachments === "[]") {
+    return undefined;
+  }
+  const parsed = parseEventAttachments({
+    event_id: source.event_id,
+    connector_id: source.connector_id,
+    ...(source.source_record_id === undefined ? {} : { source_record_id: source.source_record_id }),
+    occurred_at: source.occurred_at,
+    text: source.text,
+    attachments: source.attachments,
+    metadata: source.metadata,
+  });
+  if (parsed.length === 0) return undefined;
+  return projectServedAttachments(source, parsed, ctx, preRedactedText);
+}
+
+/** Projects a redacted canonical thread/conversation id when present in event metadata. */
+export function servedThreadIdOf(
+  source: Pick<QuotedSource, "metadata">,
+  ctx: ServeContext,
+): string | undefined {
+  const raw = extractThreadId(source.metadata);
+  return raw === null ? undefined : redactorOf(ctx).text(raw);
+}
+
 export function quotedChunk(
   source: QuotedSource,
   sensitivity: Sensitivity,
@@ -464,6 +562,9 @@ export function quotedChunk(
 ): QuotedChunk {
   const redactor = redactorOf(ctx);
   const bounded = boundScrubText(source.text, maxChars);
+  const redactedText = redactor.text(bounded.text);
+  const attachments = servedAttachmentsOf(source, ctx, redactedText);
+  const threadId = servedThreadIdOf(source, ctx);
   return {
     event_id: source.event_id,
     connector_id: redactor.text(source.connector_id),
@@ -471,9 +572,11 @@ export function quotedChunk(
     occurred_at: source.occurred_at,
     sensitivity,
     subjects: source.subjects.map((subject) => redactor.text(subject)),
-    text: redactor.text(bounded.text),
+    text: redactedText,
     ...(bounded.truncated ? { truncated: true as const } : {}),
     tainted: true,
+    ...(attachments !== undefined ? { attachments } : {}),
+    ...(threadId !== undefined ? { thread_id: threadId } : {}),
   };
 }
 
@@ -564,19 +667,42 @@ export function collectAuthorizedTimeline(
     if (allowed.length > 0) {
       // The preview is cut from the redacted text, and only after the entry is
       // authorized, so neither a cut secret nor a hidden row's secret shows.
-      const texts = new Map<string, string>();
+      const details = new Map<
+        string,
+        { text: string; source_record_id: string; attachments: string; metadata: string }
+      >();
       const allowedIds = allowed.map(({ source }) => source.event_id);
       for (const group of chunks(allowedIds)) {
-        for (const row of ctx.db.query<{ event_id: string; text: string }, string[]>(
-          `SELECT event_id, text FROM events WHERE event_id IN (${placeholders(group.length)})`,
+        for (const row of ctx.db.query<
+          { event_id: string; text: string; source_record_id: string; attachments: string; metadata: string },
+          string[]
+        >(
+          `SELECT event_id, text, source_record_id, attachments, metadata
+             FROM events WHERE event_id IN (${placeholders(group.length)})`,
         ).all(...group)) {
-          texts.set(row.event_id, row.text);
+          details.set(row.event_id, row);
         }
       }
       for (const { source, sensitivity } of allowed) {
-        const text = texts.get(source.event_id);
-        if (text === undefined) continue;
-        const bounded = boundScrubText(text, 4096);
+        const detail = details.get(source.event_id);
+        if (detail === undefined) continue;
+        const bounded = boundScrubText(detail.text, 4096);
+        const hasAttachments = detail.attachments.length > 0 && detail.attachments !== "[]";
+        const enriched: QuotedSource = {
+          ...source,
+          text: detail.text,
+          source_record_id: detail.source_record_id,
+          attachments: detail.attachments,
+          metadata: detail.metadata,
+        };
+        const redactedFull = hasAttachments ? redactor.text(bounded.text) : undefined;
+        const preview = redactor.text(redactedFull ?? bounded.text, {
+          offset: 0,
+          span: PREVIEW_CODE_POINTS,
+          inline: true,
+        });
+        const attachments = hasAttachments ? servedAttachmentsOf(enriched, ctx, redactedFull) : undefined;
+        const threadId = servedThreadIdOf(enriched, ctx);
         quoted.push({
           event_id: source.event_id,
           connector_id: redactor.text(source.connector_id),
@@ -584,9 +710,11 @@ export function collectAuthorizedTimeline(
           occurred_at: source.occurred_at,
           sensitivity,
           subjects: source.subjects.map((subject) => redactor.text(subject)),
-          text: redactor.text(bounded.text, { offset: 0, span: PREVIEW_CODE_POINTS, inline: true }),
+          text: preview,
           ...(bounded.truncated ? { truncated: true as const } : {}),
           tainted: true,
+          ...(attachments !== undefined ? { attachments } : {}),
+          ...(threadId !== undefined ? { thread_id: threadId } : {}),
         });
         if (quoted.length >= limit) break;
       }
@@ -609,13 +737,14 @@ export function currentQuotedSource(db: Database, eventId: string): QuotedSource
       source_record_id: string;
       text_hash: string;
       accepted_at: string;
+      attachments: string;
       metadata: string;
     },
     [string]
   >(
     `SELECT event_id, connector_id, source_record_id, kind, occurred_at, observed_at, text,
             coalesce(sensitivity_hint, 'unlabeled') AS sensitivity, subjects,
-            text_hash, accepted_at, metadata
+            text_hash, accepted_at, attachments, metadata
        FROM events WHERE event_id = ?`,
   ).get(eventId);
   return row === null ? null : { ...row, subjects: subjectIds(row.subjects) };

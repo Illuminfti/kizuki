@@ -23,11 +23,18 @@ import type {
   ConsolidatePassInput,
   EngramBriefingInput,
   EngramQuestion,
+  EngramVisibility,
   ExperienceRecord,
   ExperienceSearchHit,
+  ListSessionOutcomesFilter,
   OpenQuestionsInput,
+  PromotionEligibleFilter,
+  RecordSessionOutcomeInput,
+  RecordSessionOutcomeResult,
+  SessionOutcomeRecord,
   SurfaceQuestionInput,
 } from "./experience";
+import type { EngramOutcomeSummary, OutcomePromotionPolicy } from "./outcome";
 import type { EngramBriefing } from "./briefing";
 import type { EngramParams } from "./engram";
 import { CollaborationSliceStore } from "./collaboration";
@@ -899,6 +906,30 @@ export class MemtEngine {
   surfaceQuestion(input: SurfaceQuestionInput): EngramQuestion | null { return this.experiences.surfaceQuestion(input); }
   answerQuestion(input: AnswerQuestionInput): AnswerQuestionResult { return this.experiences.answerQuestion(input); }
   briefing(input: EngramBriefingInput): EngramBriefing { return this.experiences.briefing(input); }
+  recordOutcome(input: RecordSessionOutcomeInput): RecordSessionOutcomeResult {
+    this.assertRegistryCurrent();
+    return this.experiences.recordSessionOutcome(input);
+  }
+  recordSessionOutcome(input: RecordSessionOutcomeInput): RecordSessionOutcomeResult {
+    this.assertRegistryCurrent();
+    return this.experiences.recordSessionOutcome(input);
+  }
+  getOutcomeSummary(
+    id: string,
+    visibility?: EngramVisibility,
+    policy?: Partial<OutcomePromotionPolicy>,
+  ): EngramOutcomeSummary | null {
+    this.assertRegistryCurrent();
+    return this.experiences.getOutcomeSummary(id, visibility, policy);
+  }
+  listPromotionEligible(filter: PromotionEligibleFilter): EngramOutcomeSummary[] {
+    this.assertRegistryCurrent();
+    return this.experiences.listPromotionEligible(filter);
+  }
+  listSessionOutcomes(filter: ListSessionOutcomesFilter): SessionOutcomeRecord[] {
+    this.assertRegistryCurrent();
+    return this.experiences.listSessionOutcomes(filter);
+  }
 
   purgeSources(
     sourceIds: readonly string[],

@@ -19,6 +19,7 @@ import {
   expandSourceRefTargets,
   generatePrefixedId,
   hasEngramSchema,
+  hasSessionOutcomeSchema,
   isMemtSensitivity,
   isPlainObject,
   isRowWithinCeiling,
@@ -34,8 +35,22 @@ import {
   safeSensitivity,
   sha256Hex,
   sqlPlaceholders,
+  withinSensitivityCeiling,
 } from "./db";
 import type { MemtSensitivity } from "./db";
+import {
+  computeOutcomeTransition,
+  demoteTrace,
+  evaluatePromotionEligibility,
+  isSessionOutcomeKind,
+  resolveOutcomePromotionPolicy,
+} from "./outcome";
+import type {
+  EngramOutcomeSummary,
+  OutcomeLinkEffect,
+  OutcomePromotionPolicy,
+  SessionOutcomeKind,
+} from "./outcome";
 import {
   hourEpoch,
   initialTrace,
@@ -267,6 +282,83 @@ export interface RecordUseResult {
   readonly linksFormed: number;
 }
 
+export interface SessionOutcomeLinkRecord {
+  readonly outcomeId: string;
+  readonly experienceId: string;
+  readonly effect: OutcomeLinkEffect;
+  readonly confidenceBefore: number;
+  readonly confidenceAfter: number;
+  readonly recordedAt: string;
+}
+
+export interface SessionOutcomeRecord {
+  readonly id: string;
+  readonly sessionKey: string;
+  readonly idempotencyKey: string | null;
+  readonly outcomeKind: SessionOutcomeKind;
+  readonly sensitivity: MemtSensitivity;
+  readonly domain: string;
+  readonly scopeKey: string;
+  readonly summary: string;
+  readonly evidenceRefs: readonly string[];
+  readonly recordedAt: string;
+  readonly links: readonly SessionOutcomeLinkRecord[];
+}
+
+export interface RecordSessionOutcomeInput {
+  readonly allowEvidence?: EvidenceCheck | undefined;
+  readonly sessionKey: string;
+  readonly outcome: SessionOutcomeKind;
+  readonly recalledIds: readonly string[];
+  readonly idempotencyKey?: string;
+  readonly sensitivityCeiling?: MemtSensitivity;
+  readonly sensitivity?: MemtSensitivity;
+  readonly domain?: string | null;
+  readonly scopeKey?: string | null;
+  readonly summary?: string;
+  readonly evidenceRefs?: readonly string[];
+  readonly autoPromote?: boolean;
+  readonly promotionPolicy?: Partial<OutcomePromotionPolicy>;
+  readonly now?: Date;
+}
+
+export interface RecordSessionOutcomeResult {
+  readonly outcomeRecord: SessionOutcomeRecord;
+  readonly idempotentReplay: boolean;
+  readonly reinforced: readonly string[];
+  readonly demoted: readonly string[];
+  readonly flagged: readonly string[];
+  readonly alreadyThisSession: readonly string[];
+  readonly skipped: readonly string[];
+  readonly unknown: readonly string[];
+  readonly linksFormed: number;
+  readonly questionsQueued: number;
+  readonly promotionEligible: readonly string[];
+  readonly promoted: readonly string[];
+  readonly summaries: readonly EngramOutcomeSummary[];
+}
+
+export interface PromotionEligibleFilter {
+  readonly allowEvidence?: EvidenceCheck | undefined;
+  readonly sensitivityCeiling: MemtSensitivity;
+  readonly domain?: string | null;
+  readonly scopeKey?: string | null;
+  readonly outcomes?: readonly ExperienceOutcome[];
+  readonly policy?: Partial<OutcomePromotionPolicy>;
+  readonly limit?: number;
+}
+
+export interface ListSessionOutcomesFilter {
+  readonly allowEvidence?: EvidenceCheck | undefined;
+  readonly sensitivityCeiling: MemtSensitivity;
+  readonly sessionKey?: string;
+  readonly outcomeKind?: SessionOutcomeKind;
+  readonly experienceId?: string;
+  readonly domain?: string | null;
+  readonly scopeKey?: string | null;
+  readonly limit?: number;
+}
+
 export interface AddLinkInput {
   readonly visibility?: EngramVisibility;
   readonly sourceId: string;
@@ -418,6 +510,7 @@ const LEGACY_FACT_COLS = `0 AS standing, 0 AS is_lesson, NULL AS trace_strength,
 
 const MAX_USE_IDS_PER_CALL = 100;
 const MAX_SESSION_KEY_LENGTH = 200;
+const MAX_IDEMPOTENCY_KEY_LENGTH = 256;
 const MAX_LINKS_OF = 100;
 const FORMED_BY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 const SPREAD_LINKS_PER_NODE = 5;
@@ -954,6 +1047,126 @@ function normalizeSessionKey(raw: string): string {
   return key;
 }
 
+function normalizeIdempotencyKey(raw: string): string {
+  const key = raw.trim();
+  if (key.length === 0 || key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    throw new RangeError(`idempotencyKey must be 1 to ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`);
+  }
+  return key;
+}
+
+interface SessionOutcomeRow {
+  id: string;
+  session_key: string;
+  idempotency_key: string | null;
+  request_fingerprint: string;
+  outcome_kind: string;
+  sensitivity: string;
+  domain: string;
+  scope_key: string;
+  summary: string;
+  evidence_refs_json: string;
+  recorded_at: string;
+}
+
+function canonicalEvidenceRefsForFingerprint(refs: readonly string[]): string[] {
+  return [...new Set(refs.map((r) => canonicalSourceRef(r)).filter((r) => r.length > 0))].sort(compareIds);
+}
+
+function computeOutcomeRequestFingerprint(input: {
+  readonly outcome: SessionOutcomeKind;
+  readonly domain: string;
+  readonly scopeKey: string;
+  readonly recalledIds: readonly string[];
+  readonly evidenceRefs: readonly string[];
+}): string {
+  return sha256Hex(
+    JSON.stringify({
+      outcome: input.outcome,
+      domain: input.domain,
+      scopeKey: input.scopeKey,
+      recalledIds: [...input.recalledIds].sort(compareIds),
+      evidenceRefs: canonicalEvidenceRefsForFingerprint(input.evidenceRefs),
+    }),
+  );
+}
+
+function matchesOutcomeRequestFingerprint(
+  row: SessionOutcomeRow,
+  fingerprint: string,
+  expected: {
+    readonly outcome: SessionOutcomeKind;
+    readonly domain: string;
+    readonly scopeKey: string;
+    readonly recalledIds: readonly string[];
+    readonly evidenceRefs: readonly string[];
+  },
+  storedLinkExpIds: () => readonly string[],
+): boolean {
+  if (typeof row.request_fingerprint === "string" && row.request_fingerprint.length > 0) {
+    return row.request_fingerprint === fingerprint;
+  }
+  if (row.outcome_kind !== expected.outcome || row.domain !== expected.domain || row.scope_key !== expected.scopeKey) {
+    return false;
+  }
+  const storedRefs = canonicalEvidenceRefsForFingerprint(parseStringArrayJson(row.evidence_refs_json));
+  const expectedRefs = canonicalEvidenceRefsForFingerprint(expected.evidenceRefs);
+  if (storedRefs.length !== expectedRefs.length || storedRefs.some((r, i) => r !== expectedRefs[i])) {
+    return false;
+  }
+  const expectedSet = new Set(expected.recalledIds);
+  return storedLinkExpIds().every((id) => expectedSet.has(id));
+}
+
+interface SessionOutcomeLinkRow {
+  outcome_id: string;
+  experience_id: string;
+  effect: string;
+  confidence_before: number;
+  confidence_after: number;
+  recorded_at: string;
+}
+
+interface JoinedOutcomeStatRow {
+  session_key: string;
+  outcome_kind: string;
+  effect: string;
+  recorded_at: string;
+  evidence_refs_json: string;
+  domain: string;
+  scope_key: string;
+}
+
+function outcomeLinkFromRow(row: SessionOutcomeLinkRow): SessionOutcomeLinkRecord {
+  return Object.freeze({
+    outcomeId: row.outcome_id,
+    experienceId: row.experience_id,
+    effect: row.effect as OutcomeLinkEffect,
+    confidenceBefore: row.confidence_before,
+    confidenceAfter: row.confidence_after,
+    recordedAt: row.recorded_at,
+  });
+}
+
+function sessionOutcomeFromRow(
+  row: SessionOutcomeRow,
+  links: readonly SessionOutcomeLinkRecord[],
+): SessionOutcomeRecord {
+  return Object.freeze({
+    id: row.id,
+    sessionKey: row.session_key,
+    idempotencyKey: row.idempotency_key,
+    outcomeKind: row.outcome_kind as SessionOutcomeKind,
+    sensitivity: safeSensitivity(row.sensitivity),
+    domain: row.domain,
+    scopeKey: row.scope_key,
+    summary: row.summary,
+    evidenceRefs: Object.freeze(parseStringArrayJson(row.evidence_refs_json)),
+    recordedAt: row.recorded_at,
+    links: Object.freeze(links),
+  });
+}
+
 function requireValidDate(now: Date): Date {
   if (!Number.isFinite(now.getTime())) throw new RangeError("invalid now timestamp");
   return now;
@@ -1181,6 +1394,7 @@ export class ExperienceBank {
   private readonly nearDuplicateThreshold: number;
   private readonly semanticDuplicateThreshold: number;
   private schemaPresent?: boolean;
+  private outcomeSchemaPresent?: boolean;
   private readStmts?: ReturnType<ExperienceBank["prepareReadStatements"]>;
   private writeStmts: ReturnType<ExperienceBank["prepareWriteStatements"]> | null = null;
   private ftsHasLn?: boolean;
@@ -1220,6 +1434,7 @@ export class ExperienceBank {
   // A fresh history reader needs only the experiences table. Prepare
   // graph, deduplication and vector statements on first use instead.
   private get engramSchema(): boolean { return this.schemaPresent ??= hasEngramSchema(this.db); }
+  private get outcomeSchema(): boolean { return this.outcomeSchemaPresent ??= hasSessionOutcomeSchema(this.db); }
   private get factCols(): string { return this.engramSchema ? ENGRAM_FACT_COLS : LEGACY_FACT_COLS; }
   private get factJoin(): string { return this.engramSchema ? ENGRAM_FACT_JOIN : ""; }
   private get reads() { return this.readStmts ??= this.prepareReadStatements(); }
@@ -1277,12 +1492,21 @@ export class ExperienceBank {
     const insertSource = this.hasSourcesTable()
       ? this.db.query<unknown, [string, string]>("INSERT OR IGNORE INTO experience_sources (experience_id, source_ref) VALUES (?, ?)")
       : null;
+    const insertSessionOutcomeSourceForExp = this.outcomeSchema
+      ? this.db.query<unknown, [string, string]>(
+          `INSERT OR IGNORE INTO engram_session_outcome_sources (outcome_id, source_ref)
+           SELECT outcome_id, ?2 FROM engram_outcome_links WHERE experience_id = ?1`,
+        )
+      : null;
 
     const indexSources = (experienceId: string, citations: readonly string[]): void => {
-      if (citations.length === 0 || insertSource === null) return;
+      if (citations.length === 0) return;
       for (const c of citations) {
         const ref = canonicalSourceRef(c);
-        if (ref.length > 0) insertSource.run(experienceId, ref);
+        if (ref.length > 0) {
+          insertSource?.run(experienceId, ref);
+          insertSessionOutcomeSourceForExp?.run(experienceId, ref);
+        }
       }
     };
 
@@ -1297,6 +1521,55 @@ export class ExperienceBank {
       updateOutcome: this.db.query<unknown, SQLQueryBindings[]>(
         "UPDATE experiences SET outcome = ?, confidence = ?, verification = ?, citations_json = ?, updated_at = ? WHERE id = ?",
       ),
+      updateOutcomeConfidence: this.db.query<unknown, [string, number, string, string]>(
+        "UPDATE experiences SET outcome = ?, confidence = ?, updated_at = ? WHERE id = ?",
+      ),
+      insertSessionOutcome: this.outcomeSchema
+        ? this.db.query<unknown, SQLQueryBindings[]>(
+            `INSERT INTO engram_session_outcomes (
+              id, session_key, idempotency_key, request_fingerprint, outcome_kind, sensitivity,
+              domain, scope_key, summary, evidence_refs_json, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+        : null,
+      listSessionOutcomesByIdempotency: this.outcomeSchema
+        ? this.db.query<SessionOutcomeRow, [string, string]>(
+            "SELECT * FROM engram_session_outcomes WHERE session_key = ? AND idempotency_key = ? ORDER BY recorded_at ASC, id ASC",
+          )
+        : null,
+      insertSessionOutcomeSource: this.outcomeSchema
+        ? this.db.query<unknown, [string, string]>(
+            "INSERT OR IGNORE INTO engram_session_outcome_sources (outcome_id, source_ref) VALUES (?, ?)",
+          )
+        : null,
+      insertOutcomeLink: this.outcomeSchema
+        ? this.db.query<unknown, [string, string, string, number, number, string]>(
+            `INSERT INTO engram_outcome_links (
+              outcome_id, experience_id, effect, confidence_before, confidence_after, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+        : null,
+      outcomeLinksByOutcome: this.outcomeSchema
+        ? this.db.query<SessionOutcomeLinkRow, [string]>(
+            "SELECT outcome_id, experience_id, effect, confidence_before, confidence_after, recorded_at FROM engram_outcome_links WHERE outcome_id = ? ORDER BY experience_id ASC",
+          )
+        : null,
+      deleteOutcomeLinksByExp: this.outcomeSchema
+        ? this.db.query<unknown, [string]>("DELETE FROM engram_outcome_links WHERE experience_id = ?")
+        : null,
+      deleteOutcomeLinksByOutcome: this.outcomeSchema
+        ? this.db.query<unknown, [string]>("DELETE FROM engram_outcome_links WHERE outcome_id = ?")
+        : null,
+      deleteOutcomeSourcesByOutcome: this.outcomeSchema
+        ? this.db.query<unknown, [string]>("DELETE FROM engram_session_outcome_sources WHERE outcome_id = ?")
+        : null,
+      reopenFactQuestion: this.db.query<unknown, [string, string]>(
+        `UPDATE engram_questions SET status = 'open', asked_at = ?, surfaced_count = 0, answered_at = NULL, verdict = NULL
+         WHERE experience_id = ? AND kind = 'fact' AND status != 'open'`,
+      ),
+      deleteSessionOutcome: this.outcomeSchema
+        ? this.db.query<unknown, [string]>("DELETE FROM engram_session_outcomes WHERE id = ?")
+        : null,
       markInternalized: this.db.query<unknown, [string, string, string]>(
         "UPDATE experiences SET internalized_in_snapshot = ?, updated_at = ? WHERE id = ?",
       ),
@@ -2386,8 +2659,20 @@ export class ExperienceBank {
     return new Set(found.map(r => r.id));
   }
 
-  recordOutcome(id: string, outcome: ExperienceOutcome, options: MarkOutcomeOptions = {}): ExperienceRecord | null {
-    if (!isStringIn(outcome, EXPERIENCE_OUTCOMES)) throw new Error(`invalid outcome: ${String(outcome)}`);
+  recordOutcome(id: string, outcome: ExperienceOutcome, options?: MarkOutcomeOptions): ExperienceRecord | null;
+  recordOutcome(input: RecordSessionOutcomeInput): RecordSessionOutcomeResult;
+  recordOutcome(
+    idOrInput: string | RecordSessionOutcomeInput,
+    outcome?: ExperienceOutcome,
+    options: MarkOutcomeOptions = {},
+  ): ExperienceRecord | null | RecordSessionOutcomeResult {
+    if (typeof idOrInput !== "string") {
+      return this.recordSessionOutcome(idOrInput);
+    }
+    if (outcome === undefined || !isStringIn(outcome, EXPERIENCE_OUTCOMES)) {
+      throw new Error(`invalid outcome: ${String(outcome)}`);
+    }
+    const id = idOrInput;
     const existing = this.reads.getByIdMeta.get(id);
     if (existing === null) return null;
 
@@ -2497,6 +2782,735 @@ export class ExperienceBank {
 
   markVerified(id: string, options: MarkOutcomeOptions = {}): ExperienceRecord | null {
     return this.recordOutcome(id, "verified", { ...options, incrementUseCount: options.incrementUseCount ?? true });
+  }
+
+  private outcomeRowsForExperienceInTx(
+    experienceId: string,
+    visibility: EngramVisibility,
+  ): JoinedOutcomeStatRow[] {
+    if (!this.outcomeSchema) return [];
+    const allowed = allowedSensitivitiesForCeiling(visibility.sensitivityCeiling);
+    const domain = visibility.domain?.trim() || null;
+    const scopeKey = visibility.scopeKey?.trim() || null;
+    const includeTrials = includeExperiments(domain, scopeKey);
+    if (domain === HARNESS_EXPERIMENT_DOMAIN && !includeTrials) return [];
+    const clauses: string[] = [
+      "l.experience_id = ?",
+      "l.effect != 'neutral'",
+      `o.sensitivity IN (${sqlPlaceholders(allowed.length)})`,
+    ];
+    const params: SQLQueryBindings[] = [experienceId, ...allowed];
+    if (includeTrials) {
+      if (!validExperimentQuery(scopeKey!)) return [];
+      if (scopeKey !== "sim-harnesses") {
+        if (visibility.sensitivityCeiling !== "private") return [];
+        clauses.push("o.domain = ?", "o.scope_key = ?", "o.sensitivity = 'private'");
+      } else {
+        if (visibility.sensitivityCeiling === "public") return [];
+        clauses.push("o.domain = ?", "o.scope_key = ?", "o.sensitivity != 'public'");
+      }
+      params.push(HARNESS_EXPERIMENT_DOMAIN, scopeKey!);
+    } else {
+      clauses.push(ordinaryDomainSql("o"));
+      if (domain !== null) {
+        clauses.push("(o.domain = '' OR o.domain = ?)");
+        params.push(domain);
+      }
+      if (scopeKey !== null) {
+        clauses.push("(o.scope_key = '' OR o.scope_key = ?)");
+        params.push(scopeKey);
+      }
+    }
+    const rows = this.db
+      .query<JoinedOutcomeStatRow, SQLQueryBindings[]>(
+        `SELECT o.session_key, o.outcome_kind, l.effect, l.recorded_at, o.evidence_refs_json, o.domain, o.scope_key
+         FROM engram_outcome_links l
+         JOIN engram_session_outcomes o ON o.id = l.outcome_id
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY l.recorded_at ASC, o.id ASC`,
+      )
+      .all(...params);
+    if (!visibility.allowEvidence) return rows;
+    return rows.filter((r) => admitsEvidence(visibility.allowEvidence!, r.evidence_refs_json));
+  }
+
+  private outcomeSummaryFromStatRows(
+    row: Pick<ExperienceMetaRow, "id" | "domain" | "scope_key" | "condition" | "outcome" | "confidence">,
+    statRows: readonly JoinedOutcomeStatRow[],
+    policy: OutcomePromotionPolicy,
+    override?: { readonly outcome?: ExperienceOutcome; readonly confidence?: number },
+  ): EngramOutcomeSummary {
+    let verifiedWins = 0;
+    let userCorrections = 0;
+    let regressions = 0;
+    let rejectedDrafts = 0;
+    const winSessions = new Set<string>();
+    let lastOutcomeKind: SessionOutcomeKind | null = null;
+    let lastOutcomeAt: string | null = null;
+
+    for (const s of statRows) {
+      if (s.outcome_kind === "verified_win") {
+        verifiedWins += 1;
+        winSessions.add(s.session_key);
+      } else if (s.outcome_kind === "user_correction") {
+        userCorrections += 1;
+      } else if (s.outcome_kind === "regression") {
+        regressions += 1;
+      } else if (s.outcome_kind === "rejected_draft") {
+        rejectedDrafts += 1;
+      }
+      if (lastOutcomeAt === null || s.recorded_at >= lastOutcomeAt) {
+        lastOutcomeAt = s.recorded_at;
+        lastOutcomeKind = s.outcome_kind as SessionOutcomeKind;
+      }
+    }
+
+    return evaluatePromotionEligibility(
+      {
+        experienceId: row.id,
+        outcome: override?.outcome ?? (row.outcome as ExperienceOutcome),
+        confidence: override?.confidence ?? row.confidence,
+        isFrozenExperiment: managedExperiment(row.domain, row.scope_key, row.condition),
+        verifiedWins,
+        distinctWinSessions: winSessions.size,
+        userCorrections,
+        regressions,
+        rejectedDrafts,
+        lastOutcomeKind,
+        lastOutcomeAt,
+      },
+      policy,
+    );
+  }
+
+  private outcomeSummaryFromRowInTx(
+    row: Pick<ExperienceMetaRow, "id" | "domain" | "scope_key" | "condition" | "outcome" | "confidence">,
+    visibility: EngramVisibility,
+    policy: OutcomePromotionPolicy,
+    override?: { readonly outcome?: ExperienceOutcome; readonly confidence?: number },
+  ): EngramOutcomeSummary {
+    return this.outcomeSummaryFromStatRows(
+      row,
+      this.outcomeRowsForExperienceInTx(row.id, visibility),
+      policy,
+      override,
+    );
+  }
+
+  private isSessionOutcomeVisible(row: SessionOutcomeRow, visibility: EngramVisibility): boolean {
+    if (!isRowWithinCeiling(row.sensitivity, visibility.sensitivityCeiling)) return false;
+    if (visibility.allowEvidence && !admitsEvidence(visibility.allowEvidence, row.evidence_refs_json)) return false;
+    const domain = visibility.domain?.trim() || null;
+    const scopeKey = visibility.scopeKey?.trim() || null;
+    const includeTrials = includeExperiments(domain, scopeKey);
+    if (domain === HARNESS_EXPERIMENT_DOMAIN && !includeTrials) return false;
+    if (isExperimentDomain(row.domain)) {
+      if (!includeTrials || row.domain !== HARNESS_EXPERIMENT_DOMAIN || row.scope_key !== scopeKey) return false;
+      if (!validExperimentQuery(scopeKey!)) return false;
+      if (scopeKey !== "sim-harnesses") {
+        return visibility.sensitivityCeiling === "private" && row.sensitivity === "private";
+      }
+      return visibility.sensitivityCeiling !== "public" && row.sensitivity !== "public";
+    }
+    if (includeTrials) return false;
+    if (domain !== null && row.domain !== domain) return false;
+    if (scopeKey !== null && row.scope_key !== scopeKey) return false;
+    return true;
+  }
+
+  recordSessionOutcome(input: RecordSessionOutcomeInput): RecordSessionOutcomeResult {
+    if (!this.outcomeSchema) {
+      throw new Error("session outcome schema unavailable on this registry");
+    }
+    const sessionKey = normalizeSessionKey(input.sessionKey);
+    if (!isSessionOutcomeKind(input.outcome)) {
+      throw new RangeError(`invalid session outcome: ${String(input.outcome)}`);
+    }
+    const ceiling = input.sensitivityCeiling !== undefined ? requireSensitivity(input.sensitivityCeiling) : "private";
+    const explicitSensitivity = input.sensitivity !== undefined ? requireSensitivity(input.sensitivity, "sensitivity") : undefined;
+    if (explicitSensitivity !== undefined && !withinSensitivityCeiling(explicitSensitivity, ceiling)) {
+      throw new Error("requested sensitivity exceeds ceiling");
+    }
+    const rawDomain = input.domain ?? null;
+    if (rawDomain !== null && isExperimentDomain(rawDomain) && rawDomain !== HARNESS_EXPERIMENT_DOMAIN) {
+      throw new TypeError("invalid experiment domain");
+    }
+    const domain = rawDomain?.trim() || null;
+    const scopeKey = input.scopeKey?.trim() || null;
+    const storedDomain = domain ?? "";
+    const storedScopeKey = scopeKey ?? "";
+    const includeTrials = includeExperiments(domain, scopeKey);
+    const isExperimentCall = domain === HARNESS_EXPERIMENT_DOMAIN;
+    const canPersistExperiment =
+      !isExperimentCall || (includeTrials && validExperimentQuery(scopeKey!) && ceiling === "private");
+    const idempotencyKey = input.idempotencyKey !== undefined ? normalizeIdempotencyKey(input.idempotencyKey) : null;
+    const summary = boundedText(input.summary, "summary");
+    const evidenceRefs = mergeUniqueStrings([], input.evidenceRefs ?? []);
+    const recalledIds = [...new Set(input.recalledIds.map((id) => id.trim()).filter((id) => id.length > 0))];
+    if (recalledIds.length > MAX_USE_IDS_PER_CALL) {
+      throw new RangeError(`at most ${MAX_USE_IDS_PER_CALL} engrams per outcome call`);
+    }
+    const at = requireValidDate(input.now ?? new Date()).toISOString();
+    const policy = resolveOutcomePromotionPolicy(input.promotionPolicy);
+    const autoPromote = input.autoPromote === true;
+    const visibility: EngramVisibility = {
+      sensitivityCeiling: ceiling,
+      allowEvidence: input.allowEvidence,
+      domain,
+      scopeKey,
+    };
+    const requestFingerprint = computeOutcomeRequestFingerprint({
+      outcome: input.outcome,
+      domain: storedDomain,
+      scopeKey: storedScopeKey,
+      recalledIds,
+      evidenceRefs,
+    });
+
+    const w = this.writes;
+    const updatedRows: { readonly row: ExperienceMetaRow; readonly nextOutcome: ExperienceOutcome; readonly nextConfidence: number }[] = [];
+    const outcompeted = new Set<string>();
+    const activeIds: string[] = [];
+
+    const result = this.writeTransaction((): RecordSessionOutcomeResult => {
+      if (input.allowEvidence && !input.allowEvidence({ citations: evidenceRefs })) {
+        throw new Error("experience unavailable");
+      }
+
+      if (!canPersistExperiment) {
+        const allowed = this.visibleIds(recalledIds, visibility);
+        const fetchedMeta = this.fetchMetaByIds([...allowed]);
+        const unknown: string[] = [];
+        const skipped: string[] = [];
+        for (const id of recalledIds) {
+          const row = fetchedMeta.get(id) ?? null;
+          if (row === null || !isRowWithinCeiling(row.sensitivity, ceiling)) {
+            unknown.push(id);
+          } else {
+            skipped.push(id);
+          }
+        }
+        return Object.freeze({
+          outcomeRecord: Object.freeze({
+            id: "",
+            sessionKey,
+            idempotencyKey,
+            outcomeKind: input.outcome,
+            sensitivity: explicitSensitivity ?? ceiling,
+            domain: storedDomain,
+            scopeKey: storedScopeKey,
+            summary,
+            evidenceRefs: Object.freeze(evidenceRefs),
+            recordedAt: at,
+            links: Object.freeze([]),
+          }),
+          idempotentReplay: false,
+          reinforced: Object.freeze([]),
+          demoted: Object.freeze([]),
+          flagged: Object.freeze([]),
+          alreadyThisSession: Object.freeze([]),
+          skipped: Object.freeze(skipped),
+          unknown: Object.freeze(unknown),
+          linksFormed: 0,
+          questionsQueued: 0,
+          promotionEligible: Object.freeze([]),
+          promoted: Object.freeze([]),
+          summaries: Object.freeze([]),
+        });
+      }
+
+      if (idempotencyKey !== null) {
+        const candidates = w.listSessionOutcomesByIdempotency!.all(sessionKey, idempotencyKey);
+        const visibleCandidates = candidates.filter((row) => this.isSessionOutcomeVisible(row, visibility));
+        if (visibleCandidates.length > 0) {
+          const expectedReq = {
+            outcome: input.outcome,
+            domain: storedDomain,
+            scopeKey: storedScopeKey,
+            recalledIds,
+            evidenceRefs,
+          };
+          const matching = visibleCandidates.filter((row) =>
+            matchesOutcomeRequestFingerprint(row, requestFingerprint, expectedReq, () =>
+              w.outcomeLinksByOutcome!.all(row.id).map((l) => l.experience_id),
+            ),
+          );
+          if (matching.length === 0) {
+            throw new RangeError("idempotencyKey already used for a different request");
+          }
+          const existing =
+            (explicitSensitivity !== undefined
+              ? matching.find((row) => row.sensitivity === explicitSensitivity)
+              : undefined) ?? matching[0]!;
+          const storedLinks = w.outcomeLinksByOutcome!.all(existing.id);
+          const visibleLinked = this.visibleIds(storedLinks.map((l) => l.experience_id), visibility);
+          const visibleLinks = storedLinks.filter((l) => visibleLinked.has(l.experience_id)).map(outcomeLinkFromRow);
+          const visibleRecalled = this.visibleIds(recalledIds, visibility);
+          const metaIds = [...new Set([...visibleLinks.map((l) => l.experienceId), ...visibleRecalled])];
+          const metaMap = this.fetchMetaByIds(metaIds);
+          const linkByExpId = new Map(visibleLinks.map((l) => [l.experienceId, l]));
+          const reinforced: string[] = [];
+          const demoted: string[] = [];
+          const flagged: string[] = [];
+          const alreadyThisSession: string[] = [];
+          const skipped: string[] = [];
+          const unknown: string[] = [];
+          const promotionEligible: string[] = [];
+          const summaries: EngramOutcomeSummary[] = [];
+          const seenLinked = new Set<string>();
+          const recordLinkEffect = (link: SessionOutcomeLinkRecord): void => {
+            const meta = metaMap.get(link.experienceId);
+            if (meta === undefined) return;
+            seenLinked.add(link.experienceId);
+            if (link.effect === "reinforced") reinforced.push(link.experienceId);
+            else if (link.effect === "demoted") {
+              demoted.push(link.experienceId);
+              flagged.push(link.experienceId);
+            } else if (link.effect === "flagged") {
+              flagged.push(link.experienceId);
+            } else if (link.effect === "neutral") {
+              alreadyThisSession.push(link.experienceId);
+            }
+            const itemSummary = this.outcomeSummaryFromRowInTx(meta, visibility, policy);
+            summaries.push(itemSummary);
+            if (itemSummary.promotionEligible) promotionEligible.push(meta.id);
+          };
+          for (const id of recalledIds) {
+            const link = linkByExpId.get(id);
+            if (link !== undefined) {
+              recordLinkEffect(link);
+              continue;
+            }
+            const meta = metaMap.get(id) ?? null;
+            if (meta === null || !visibleRecalled.has(id) || !isRowWithinCeiling(meta.sensitivity, ceiling)) {
+              unknown.push(id);
+            } else if (meta.outcome === "superseded" || managedExperiment(meta.domain, meta.scope_key, meta.condition)) {
+              skipped.push(id);
+            }
+          }
+          for (const link of visibleLinks) {
+            if (!seenLinked.has(link.experienceId)) recordLinkEffect(link);
+          }
+          return Object.freeze({
+            outcomeRecord: sessionOutcomeFromRow(existing, visibleLinks),
+            idempotentReplay: true,
+            reinforced: Object.freeze(reinforced),
+            demoted: Object.freeze(demoted),
+            flagged: Object.freeze(flagged),
+            alreadyThisSession: Object.freeze(alreadyThisSession),
+            skipped: Object.freeze(skipped),
+            unknown: Object.freeze(unknown),
+            linksFormed: 0,
+            questionsQueued: 0,
+            promotionEligible: Object.freeze(promotionEligible),
+            promoted: Object.freeze([]),
+            summaries: Object.freeze(summaries),
+          });
+        }
+      }
+
+      const allowed = this.visibleIds(recalledIds, visibility);
+      const fetchedMeta = this.fetchMetaByIds([...allowed]);
+      const unknown: string[] = [];
+      const skipped: string[] = [];
+      const active: ExperienceMetaRow[] = [];
+
+      for (const id of recalledIds) {
+        const row = fetchedMeta.get(id) ?? null;
+        if (row === null || !isRowWithinCeiling(row.sensitivity, ceiling)) {
+          unknown.push(id);
+          continue;
+        }
+        if (row.outcome === "superseded" || managedExperiment(row.domain, row.scope_key, row.condition)) {
+          skipped.push(id);
+          continue;
+        }
+        active.push(row);
+        activeIds.push(id);
+      }
+
+      let outcomeSensitivity: MemtSensitivity;
+      if (active.length > 0) {
+        outcomeSensitivity = active.reduce<MemtSensitivity>(
+          (acc, r) => maxSensitivity(acc, safeSensitivity(r.sensitivity)),
+          explicitSensitivity ?? "public",
+        );
+      } else {
+        outcomeSensitivity = explicitSensitivity ?? ceiling;
+      }
+      if (isExperimentCall) {
+        outcomeSensitivity =
+          scopeKey !== "sim-harnesses" ? "private" : maxSensitivity(outcomeSensitivity, "work");
+      }
+
+      const outcomeId = generatePrefixedId("eso");
+      const evidenceRefsJson = JSON.stringify(evidenceRefs);
+      w.insertSessionOutcome!.run(
+        outcomeId, sessionKey, idempotencyKey, requestFingerprint, input.outcome, outcomeSensitivity,
+        storedDomain, storedScopeKey, summary, evidenceRefsJson, at,
+      );
+      for (const ref of evidenceRefs) {
+        const canonical = canonicalSourceRef(ref);
+        if (canonical.length > 0) w.insertSessionOutcomeSource!.run(outcomeId, canonical);
+      }
+      for (const row of active) {
+        for (const citation of parseStringArrayJson(row.citations_json)) {
+          const canonical = canonicalSourceRef(citation);
+          if (canonical.length > 0) w.insertSessionOutcomeSource!.run(outcomeId, canonical);
+        }
+      }
+
+      const clocks = new Map<string, LivedClock>();
+      if (active.length > 0) {
+        const scopes = new Set(active.map((r) => r.scope_key));
+        for (const s of scopes) this.markLivedHour(s, at);
+        for (const s of scopes) clocks.set(s, this.loadScopeClock(s));
+      }
+
+      const reinforced: string[] = [];
+      const demoted: string[] = [];
+      const flagged: string[] = [];
+      const alreadyThisSession: string[] = [];
+      const promoted: string[] = [];
+      const freshReinforced = new Set<string>();
+      const linkRecords: SessionOutcomeLinkRecord[] = [];
+      const finalStateById = new Map<string, { outcome: ExperienceOutcome; confidence: number }>();
+      let linksFormed = 0;
+      let questionsQueued = 0;
+
+      for (const row of active) {
+        const priorRows = this.outcomeRowsForExperienceInTx(row.id, visibility);
+        const alreadyRecordedInSession = priorRows.some(
+          (r) => r.session_key === sessionKey && r.outcome_kind === input.outcome,
+        );
+        const prior = this.outcomeSummaryFromStatRows(row, priorRows, policy);
+        const transition = computeOutcomeTransition({
+          currentOutcome: row.outcome as ExperienceOutcome,
+          currentConfidence: row.confidence,
+          outcomeKind: input.outcome,
+          priorRejectedDrafts: prior.rejectedDrafts,
+          priorVerifiedWins: prior.verifiedWins,
+          alreadyRecordedInSession,
+        });
+
+        w.insertOutcomeLink!.run(
+          outcomeId, row.id, transition.effect, row.confidence, transition.nextConfidence, at,
+        );
+        linkRecords.push(
+          Object.freeze({
+            outcomeId,
+            experienceId: row.id,
+            effect: transition.effect,
+            confidenceBefore: row.confidence,
+            confidenceAfter: transition.nextConfidence,
+            recordedAt: at,
+          }),
+        );
+
+        if (alreadyRecordedInSession) {
+          alreadyThisSession.push(row.id);
+          finalStateById.set(row.id, { outcome: row.outcome as ExperienceOutcome, confidence: row.confidence });
+          continue;
+        }
+
+        let nextOutcome: ExperienceOutcome = transition.nextOutcome;
+        const nextConfidence = transition.nextConfidence;
+
+        if (input.outcome === "verified_win" && autoPromote && row.outcome === "observed") {
+          const provisional = this.outcomeSummaryFromRowInTx(row, visibility, policy, {
+            outcome: nextOutcome,
+            confidence: nextConfidence,
+          });
+          if (provisional.promotionEligible) {
+            nextOutcome = "verified";
+            promoted.push(row.id);
+          }
+        }
+
+        if (nextOutcome !== row.outcome) {
+          this.invalidateMembership(row, at, ceiling, input.allowEvidence);
+        }
+        if (nextOutcome !== row.outcome || nextConfidence !== row.confidence) {
+          if (w.updateOutcomeConfidence.run(nextOutcome, nextConfidence, at, row.id).changes !== 1) {
+            throw new Error("experience changed during outcome update");
+          }
+          updatedRows.push({ row, nextOutcome, nextConfidence });
+        }
+        finalStateById.set(row.id, { outcome: nextOutcome, confidence: nextConfidence });
+
+        if (transition.shouldReinforceTrace) {
+          if (this.reinforceInTx(row.id, row.created_at, sessionKey, at, clocks.get(row.scope_key)!)) {
+            freshReinforced.add(row.id);
+          }
+          reinforced.push(row.id);
+        } else if (transition.shouldDemoteTrace && input.outcome !== "verified_win") {
+          const tr = w.traceById.get(row.id);
+          if (tr !== null) {
+            this.writeTrace(
+              row.id,
+              demoteTrace(
+                {
+                  strength: tr.strength,
+                  stability: tr.stability,
+                  accessibility: tr.accessibility,
+                  asOfLivedHours: tr.as_of_lived_hours,
+                  useCount: tr.use_count,
+                  spacedUses: tr.spaced_uses,
+                  lastUsedAt: tr.last_used_at,
+                },
+                input.outcome,
+              ),
+            );
+          }
+        }
+
+        if (transition.demoted) demoted.push(row.id);
+        if (transition.flagged) flagged.push(row.id);
+
+        if (transition.shouldQueueReview && this.engramSchema && !isExperimentDomain(row.domain)) {
+          const inserted = w.insertQuestion.run(questionIdFor(row.id, "fact"), row.id, "fact", at).changes;
+          if (inserted > 0) {
+            questionsQueued += 1;
+          } else if (w.reopenFactQuestion.run(at, row.id).changes > 0) {
+            questionsQueued += 1;
+          }
+        }
+      }
+
+      for (const id of freshReinforced) {
+        for (const competitor of this.interfereInTx(id, sessionKey, at)) outcompeted.add(competitor);
+      }
+
+      if (input.outcome === "verified_win" && reinforced.length > 1) {
+        const linked = reinforced.slice(0, this.engramParams.coActivationLimit);
+        for (let i = 0; i < linked.length; i += 1) {
+          for (let j = i + 1; j < linked.length; j += 1) {
+            if (
+              this.upsertLinkInTx(
+                linked[i]!,
+                linked[j]!,
+                "co_activated",
+                this.engramParams.newLinkWeight,
+                at,
+                "outcome",
+              ).created
+            ) {
+              linksFormed += 1;
+            }
+          }
+        }
+      }
+
+      const summaries: EngramOutcomeSummary[] = [];
+      const promotionEligible: string[] = [];
+      for (const row of active) {
+        const finalState = finalStateById.get(row.id)!;
+        const itemSummary = this.outcomeSummaryFromRowInTx(row, visibility, policy, finalState);
+        summaries.push(itemSummary);
+        if (itemSummary.promotionEligible) promotionEligible.push(row.id);
+      }
+
+      const outcomeRecord: SessionOutcomeRecord = Object.freeze({
+        id: outcomeId,
+        sessionKey,
+        idempotencyKey,
+        outcomeKind: input.outcome,
+        sensitivity: outcomeSensitivity,
+        domain: storedDomain,
+        scopeKey: storedScopeKey,
+        summary,
+        evidenceRefs: Object.freeze(evidenceRefs),
+        recordedAt: at,
+        links: Object.freeze(linkRecords),
+      });
+
+      return Object.freeze({
+        outcomeRecord,
+        idempotentReplay: false,
+        reinforced: Object.freeze(reinforced),
+        demoted: Object.freeze(demoted),
+        flagged: Object.freeze(flagged),
+        alreadyThisSession: Object.freeze(alreadyThisSession),
+        skipped: Object.freeze(skipped),
+        unknown: Object.freeze(unknown),
+        linksFormed,
+        questionsQueued,
+        promotionEligible: Object.freeze(promotionEligible),
+        promoted: Object.freeze(promoted),
+        summaries: Object.freeze(summaries),
+      });
+    })();
+
+    for (const { row, nextOutcome, nextConfidence } of updatedRows) {
+      this.upsertVectorCacheEntry(
+        row.id,
+        row.domain,
+        row.scope_key,
+        safeSensitivity(row.sensitivity),
+        nextOutcome,
+        nextConfidence,
+        at,
+        null,
+      );
+    }
+    if (activeIds.length > 0 || outcompeted.size > 0) {
+      this.syncEngramFacts([...activeIds, ...outcompeted]);
+    }
+    return result;
+  }
+
+  getOutcomeSummary(
+    id: string,
+    visibility: EngramVisibility = { sensitivityCeiling: "private" },
+    policyOverride?: Partial<OutcomePromotionPolicy>,
+  ): EngramOutcomeSummary | null {
+    const policy = resolveOutcomePromotionPolicy(policyOverride);
+    const read = (): EngramOutcomeSummary | null => {
+      if (!this.visibleIds([id], visibility).has(id)) return null;
+      const row = this.reads.getByIdMeta.get(id);
+      if (row === null || !isRowWithinCeiling(row.sensitivity, visibility.sensitivityCeiling)) return null;
+      return this.outcomeSummaryFromRowInTx(row, visibility, policy);
+    };
+    return this.db.inTransaction ? read() : this.db.transaction(read).deferred();
+  }
+
+  listPromotionEligible(filter: PromotionEligibleFilter): EngramOutcomeSummary[] {
+    const ceiling = requireSensitivity(filter.sensitivityCeiling);
+    if (filter.domain !== undefined && filter.domain !== null && isExperimentDomain(filter.domain) && filter.domain !== HARNESS_EXPERIMENT_DOMAIN) {
+      throw new TypeError("invalid experiment domain");
+    }
+    const policy = resolveOutcomePromotionPolicy(filter.policy);
+    const limit = clampInt(filter.limit, 50, 1, 200);
+    const read = (): EngramOutcomeSummary[] => {
+      if (!this.outcomeSchema) return [];
+      const outcomes = filter.outcomes ?? ["observed", "verified"];
+      if (outcomes.length === 0) return [];
+      const domain = filter.domain?.trim() || null;
+      const scopeKey = filter.scopeKey?.trim() || null;
+      const visibility: EngramVisibility = {
+        sensitivityCeiling: ceiling,
+        allowEvidence: filter.allowEvidence,
+        domain,
+        scopeKey,
+      };
+      const { clauses, params } = buildExperienceFilter(this.db, "e", {
+        sensitivityCeiling: ceiling,
+        outcomes,
+        domain,
+        scopeKey,
+        allowEvidence: filter.allowEvidence,
+      });
+      const allowed = allowedSensitivitiesForCeiling(ceiling);
+      const rows = this.db
+        .query<ExperienceMetaRow, SQLQueryBindings[]>(
+          `SELECT ${EXPERIENCE_META_COLS} FROM experiences e
+           WHERE ${clauses.join(" AND ")}
+             AND EXISTS (
+               SELECT 1 FROM engram_outcome_links l
+               JOIN engram_session_outcomes o ON o.id = l.outcome_id
+               WHERE l.experience_id = e.id
+                 AND o.outcome_kind = 'verified_win'
+                 AND l.effect != 'neutral'
+                 AND o.sensitivity IN (${sqlPlaceholders(allowed.length)})
+             )
+           ORDER BY e.confidence DESC, e.id ASC`,
+        )
+        .all(...params, ...allowed);
+      const eligible: EngramOutcomeSummary[] = [];
+      for (const row of rows) {
+        const itemSummary = this.outcomeSummaryFromRowInTx(row, visibility, policy);
+        if (itemSummary.promotionEligible) eligible.push(itemSummary);
+      }
+      eligible.sort(
+        (a, b) =>
+          b.distinctWinSessions - a.distinctWinSessions ||
+          b.winRate - a.winRate ||
+          b.confidence - a.confidence ||
+          compareIds(a.experienceId, b.experienceId),
+      );
+      return eligible.slice(0, limit);
+    };
+    return this.db.inTransaction ? read() : this.db.transaction(read).deferred();
+  }
+
+  listSessionOutcomes(filter: ListSessionOutcomesFilter): SessionOutcomeRecord[] {
+    const ceiling = requireSensitivity(filter.sensitivityCeiling);
+    if (filter.domain !== undefined && filter.domain !== null && isExperimentDomain(filter.domain) && filter.domain !== HARNESS_EXPERIMENT_DOMAIN) {
+      throw new TypeError("invalid experiment domain");
+    }
+    if (filter.outcomeKind !== undefined && !isSessionOutcomeKind(filter.outcomeKind)) {
+      throw new RangeError(`invalid session outcome: ${String(filter.outcomeKind)}`);
+    }
+    const limit = clampInt(filter.limit, 50, 1, 200);
+    const read = (): SessionOutcomeRecord[] => {
+      if (!this.outcomeSchema) return [];
+      const domain = filter.domain?.trim() || null;
+      const scopeKey = filter.scopeKey?.trim() || null;
+      const includeTrials = includeExperiments(domain, scopeKey);
+      if (domain === HARNESS_EXPERIMENT_DOMAIN && !includeTrials) return [];
+      const visibility: EngramVisibility = {
+        sensitivityCeiling: ceiling,
+        allowEvidence: filter.allowEvidence,
+        domain,
+        scopeKey,
+      };
+      const allowed = allowedSensitivitiesForCeiling(ceiling);
+      const clauses: string[] = [`o.sensitivity IN (${sqlPlaceholders(allowed.length)})`];
+      const params: SQLQueryBindings[] = [...allowed];
+      if (includeTrials) {
+        if (!validExperimentQuery(scopeKey!)) return [];
+        if (scopeKey !== "sim-harnesses") {
+          if (ceiling !== "private") return [];
+          clauses.push("o.domain = ?", "o.scope_key = ?", "o.sensitivity = 'private'");
+        } else {
+          if (ceiling === "public") return [];
+          clauses.push("o.domain = ?", "o.scope_key = ?", "o.sensitivity != 'public'");
+        }
+        params.push(HARNESS_EXPERIMENT_DOMAIN, scopeKey!);
+      } else {
+        clauses.push(ordinaryDomainSql("o"));
+        if (domain !== null) {
+          clauses.push("o.domain = ?");
+          params.push(domain);
+        }
+        if (scopeKey !== null) {
+          clauses.push("o.scope_key = ?");
+          params.push(scopeKey);
+        }
+      }
+      if (filter.sessionKey !== undefined) {
+        clauses.push("o.session_key = ?");
+        params.push(filter.sessionKey.trim());
+      }
+      if (filter.outcomeKind !== undefined) {
+        clauses.push("o.outcome_kind = ?");
+        params.push(filter.outcomeKind);
+      }
+      if (filter.experienceId !== undefined) {
+        if (!this.visibleIds([filter.experienceId], visibility).has(filter.experienceId)) return [];
+        clauses.push("EXISTS (SELECT 1 FROM engram_outcome_links l WHERE l.outcome_id = o.id AND l.experience_id = ?)");
+        params.push(filter.experienceId);
+      }
+      const rows = this.db
+        .query<SessionOutcomeRow, SQLQueryBindings[]>(
+          `SELECT * FROM engram_session_outcomes o WHERE ${clauses.join(" AND ")} ORDER BY o.recorded_at DESC, o.id ASC`,
+        )
+        .all(...params);
+      const stmtLinks = this.db.query<SessionOutcomeLinkRow, [string]>(
+        "SELECT outcome_id, experience_id, effect, confidence_before, confidence_after, recorded_at FROM engram_outcome_links WHERE outcome_id = ? ORDER BY experience_id ASC",
+      );
+      const out: SessionOutcomeRecord[] = [];
+      for (const row of rows) {
+        if (!this.isSessionOutcomeVisible(row, visibility)) continue;
+        const rawLinks = stmtLinks.all(row.id);
+        const visibleExpIds = this.visibleIds(rawLinks.map((l) => l.experience_id), visibility);
+        const links = rawLinks.filter((l) => visibleExpIds.has(l.experience_id)).map(outcomeLinkFromRow);
+        out.push(sessionOutcomeFromRow(row, links));
+        if (out.length >= limit) break;
+      }
+      return out;
+    };
+    return this.db.inTransaction ? read() : this.db.transaction(read).deferred();
   }
 
   private reinforceInTx(id: string, createdAt: string, sessionKey: string, usedAt: string, clock: LivedClock): boolean {
@@ -2753,6 +3767,27 @@ export class ExperienceBank {
     if (trace === null) return null;
     const { links, count } = this.scopedLinks(id, limit, visibility);
     return { trace: { ...trace, linkCount: count }, links };
+  }
+
+  inspectEngram(
+    id: string,
+    limit: number,
+    visibility: EngramVisibility,
+    now = new Date(),
+    policyOverride?: Partial<OutcomePromotionPolicy>,
+  ): { trace: EngramTrace; links: EngramLink[]; outcomeSummary: EngramOutcomeSummary } | null {
+    const policy = resolveOutcomePromotionPolicy(policyOverride);
+    const read = () => {
+      const inspected = this.traceWithLinks(id, limit, visibility, now);
+      if (inspected === null) return null;
+      const row = this.reads.getByIdMeta.get(id);
+      if (row === null) return null;
+      return {
+        ...inspected,
+        outcomeSummary: this.outcomeSummaryFromRowInTx(row, visibility, policy),
+      };
+    };
+    return this.db.inTransaction ? read() : this.db.transaction(read).deferred();
   }
 
   rebuildTraces(input: { readonly engramParams?: Partial<EngramParams> } = {}): { readonly rebuilt: number } {
@@ -3345,8 +4380,57 @@ export class ExperienceBank {
     let toPurge: string[];
     try {
       toPurge = this.writeTransaction((): string[] => {
+        const directPurgedOutcomes = new Set<string>();
+        const deleteOutcomeExplicitly = (outcomeId: string): void => {
+          w.deleteOutcomeLinksByOutcome!.run(outcomeId);
+          w.deleteOutcomeSourcesByOutcome!.run(outcomeId);
+          w.deleteSessionOutcome!.run(outcomeId);
+        };
+        const assertOutcomePurgeCustody = (
+          purgedExpIds: readonly string[],
+          purgedOutcomeIds: ReadonlySet<string>,
+        ): void => {
+          if (!this.outcomeSchema) return;
+          const expJson = JSON.stringify(purgedExpIds);
+          const outJson = JSON.stringify([...purgedOutcomeIds]);
+          if (
+            this.db
+              .query(
+                `SELECT 1 FROM engram_outcome_links WHERE experience_id IN (SELECT value FROM json_each(?1))
+                 UNION ALL SELECT 1 FROM engram_session_outcomes WHERE id IN (SELECT value FROM json_each(?2))
+                 UNION ALL SELECT 1 FROM engram_outcome_links WHERE outcome_id IN (SELECT value FROM json_each(?2))
+                 UNION ALL SELECT 1 FROM engram_session_outcome_sources WHERE outcome_id IN (SELECT value FROM json_each(?2))
+                 UNION ALL SELECT 1 FROM engram_outcome_links l
+                   WHERE NOT EXISTS (SELECT 1 FROM engram_session_outcomes o WHERE o.id = l.outcome_id)
+                      OR NOT EXISTS (SELECT 1 FROM experiences e WHERE e.id = l.experience_id)
+                 UNION ALL SELECT 1 FROM engram_session_outcome_sources s
+                   WHERE NOT EXISTS (SELECT 1 FROM engram_session_outcomes o WHERE o.id = s.outcome_id)
+                 LIMIT 1`,
+              )
+              .get(expJson, outJson)
+          ) {
+            throw new Error("session outcome purge did not remove the record");
+          }
+        };
+        if (this.outcomeSchema) {
+          for (const slice of chunked(targets)) {
+            for (const row of this.db
+              .query<{ outcome_id: string }, string[]>(
+                `SELECT DISTINCT outcome_id FROM engram_session_outcome_sources WHERE source_ref IN (${sqlPlaceholders(slice.length)})`,
+              )
+              .all(...slice)) {
+              directPurgedOutcomes.add(row.outcome_id);
+            }
+          }
+          for (const outcomeId of directPurgedOutcomes) {
+            deleteOutcomeExplicitly(outcomeId);
+          }
+        }
         const toPurgeSet = lookup();
-        if (toPurgeSet.size === 0) return [];
+        if (toPurgeSet.size === 0) {
+          if (directPurgedOutcomes.size > 0) assertOutcomePurgeCustody([], directPurgedOutcomes);
+          return [];
+        }
         const dependents = erasureDependents(this.db);
         const ids = [...toPurgeSet];
         for (let i = 0; i < ids.length; i += 1) {
@@ -3356,6 +4440,18 @@ export class ExperienceBank {
             if (!toPurgeSet.has(child)) {
               toPurgeSet.add(child);
               ids.push(child);
+            }
+          }
+        }
+        const touchedOutcomes = new Set<string>();
+        if (this.outcomeSchema) {
+          for (const slice of chunked(ids)) {
+            for (const row of this.db
+              .query<{ outcome_id: string }, string[]>(
+                `SELECT DISTINCT outcome_id FROM engram_outcome_links WHERE experience_id IN (${sqlPlaceholders(slice.length)})`,
+              )
+              .all(...slice)) {
+              touchedOutcomes.add(row.outcome_id);
             }
           }
         }
@@ -3369,7 +4465,15 @@ export class ExperienceBank {
           }
           for (const row of w.neighbours.all(id, id)) neighbours.add(row.id);
           if (this.engramSchema) for (const row of w.outcompetedBy.all(id)) neighbours.add(row.id);
+          if (this.outcomeSchema) w.deleteOutcomeLinksByExp!.run(id);
           w.deleteExp.run(id);
+        }
+        if (this.outcomeSchema && touchedOutcomes.size > 0) {
+          // Any outcome linked to a purged experience is tainted by that erased source
+          // (and any outcome with no non-neutral links left has no surviving provenance).
+          for (const outcomeId of touchedOutcomes) {
+            deleteOutcomeExplicitly(outcomeId);
+          }
         }
         // FTS ids aren't indexed. Delete one set instead of scanning the
         // entire posting store once per derivative. Bun's change count also
@@ -3380,6 +4484,7 @@ export class ExperienceBank {
             UNION ALL SELECT 1 FROM experiences_fts WHERE id IN (SELECT value FROM json_each(?1)) LIMIT 1`).get(removed)) {
           throw new Error("experience purge did not remove the record");
         }
+        assertOutcomePurgeCustody(ids, new Set([...directPurgedOutcomes, ...touchedOutcomes]));
         if (this.engramSchema) {
           const dropHours = this.db.query<unknown, [string]>(
             "DELETE FROM engram_lived_hours WHERE scope_key = ?1 AND NOT EXISTS (SELECT 1 FROM experiences WHERE scope_key = ?1)",

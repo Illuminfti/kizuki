@@ -1,6 +1,7 @@
 import type { CaptureEvent } from "../contracts/event";
 import { validateRetrievalDoc } from "../contracts/retrieval";
 import type { RetrievalDoc, RetrievalPort } from "../contracts/retrieval";
+import { eventRetrievalText, parseEventAttachments } from "./attachments";
 import { retrievalDocId } from "./ids";
 
 function eventSensitivity(event: CaptureEvent): RetrievalDoc["sensitivity"] {
@@ -10,11 +11,23 @@ function eventSensitivity(event: CaptureEvent): RetrievalDoc["sensitivity"] {
 
 /** Ledger event as a v1 retrieval document. Tombstones are not documents. */
 export function eventRetrievalDoc(event: CaptureEvent): RetrievalDoc {
+  const attachments =
+    event.attachments.length === 0
+      ? []
+      : parseEventAttachments({
+          event_id: event.event_id,
+          connector_id: event.connector_id,
+          source_record_id: event.source_record_id,
+          occurred_at: event.occurred_at,
+          text: event.text,
+          attachments: event.attachments,
+          metadata: event.metadata,
+        });
   return validateRetrievalDoc({
     doc_id: retrievalDocId("event", event.event_id),
     kind: "event",
     title: event.connector_id,
-    text: event.text,
+    text: eventRetrievalText(event.text, attachments),
     sensitivity: eventSensitivity(event),
     taint: "quoted",
     authority: "connector_evidence",

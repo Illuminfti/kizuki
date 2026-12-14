@@ -22,6 +22,30 @@ export {
   eraseOwnedFts5Generation,
   registerFts5RetrievalPort,
 } from "./fts5";
+export type { Fts5AttachmentSearchOptions } from "./fts5";
+export {
+  ATTACHMENT_MODALITIES,
+  ATTACHMENT_SUMMARY_CODE_POINTS,
+  MAX_RAW_ATTACHMENT_SUMMARY_CHARS,
+  THREAD_METADATA_KEYS,
+  attachmentMatchesFilter,
+  classifyAttachmentModality,
+  eventMatchesThreadId,
+  eventRetrievalText,
+  extractThreadId,
+  formatAttachmentSearchText,
+  parseEventAttachments,
+  parseIndexedAttachmentMarkers,
+} from "./attachments";
+export type {
+  AttachmentFilter,
+  AttachmentModality,
+  AttachmentProvenance,
+  AttachmentSourceInput,
+  ExtractedAttachment,
+  IndexedAttachmentMarker,
+  ServedAttachment,
+} from "./attachments";
 export { eventRetrievalDoc, publishLedgerEvent } from "./events";
 export {
   MAX_RERANK_CANDIDATES,

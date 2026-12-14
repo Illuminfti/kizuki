@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { tableExists } from "../ledger/schema";
+import { parseIndexedAttachmentMarkers } from "./attachments";
 
 /**
  * Port-owned FTS5 table. Sensitivity and subjects stay UNINDEXED; unlabeled
@@ -67,22 +68,36 @@ CREATE INDEX IF NOT EXISTS search_doc_provenance_doc_idx
   ON search_doc_provenance(doc_id);
 CREATE INDEX IF NOT EXISTS search_documents_scope_idx
   ON search_documents(sensitivity, kind, authority, doc_id);
+CREATE TABLE IF NOT EXISTS search_doc_attachments (
+  doc_id TEXT NOT NULL,
+  modality TEXT NOT NULL,
+  media_type TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  PRIMARY KEY (doc_id, modality, media_type, filename)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS search_doc_attachments_modality_idx
+  ON search_doc_attachments(modality, doc_id);
+CREATE INDEX IF NOT EXISTS search_doc_attachments_media_idx
+  ON search_doc_attachments(media_type, doc_id);
 `;
 
 const FTS5_COLUMNS = `doc_id, kind, title, text, sensitivity, taint, authority,
        subjects, provenance, occurred_at, updated_at`;
 
 function populateCompanionTables(db: Database): void {
-  db.exec("DELETE FROM search_doc_subjects; DELETE FROM search_doc_provenance;");
+  db.exec("DELETE FROM search_doc_subjects; DELETE FROM search_doc_provenance; DELETE FROM search_doc_attachments;");
   const insertSubj = db.query<never, [string, string]>(
     "INSERT OR IGNORE INTO search_doc_subjects(subject, doc_id) VALUES (?, ?)",
   );
   const insertProv = db.query<never, [string, string]>(
     "INSERT OR IGNORE INTO search_doc_provenance(prov, doc_id) VALUES (?, ?)",
   );
+  const insertAtt = db.query<never, [string, string, string, string]>(
+    "INSERT OR IGNORE INTO search_doc_attachments(doc_id, modality, media_type, filename) VALUES (?, ?, ?, ?)",
+  );
   const rows = db
-    .query<{ doc_id: string; subjects: string; provenance: string }, []>(
-      "SELECT doc_id, subjects, provenance FROM search_documents",
+    .query<{ doc_id: string; text: string; subjects: string; provenance: string }, []>(
+      "SELECT doc_id, text, subjects, provenance FROM search_documents",
     )
     .all();
   for (const row of rows) {
@@ -91,6 +106,9 @@ function populateCompanionTables(db: Database): void {
     }
     for (const prov of JSON.parse(row.provenance) as string[]) {
       insertProv.run(prov, row.doc_id);
+    }
+    for (const marker of parseIndexedAttachmentMarkers(row.text)) {
+      insertAtt.run(row.doc_id, marker.modality, marker.media_type, marker.filename ?? "");
     }
   }
 }
