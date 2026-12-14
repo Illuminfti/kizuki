@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { OWNER, runRail, serveSearch } from "../../packages/core/src/index";
-import { openVaultDb } from "../../packages/cli/src/context";
+import { openVaultDb } from "../../packages/cli/src/open-vault-db";
 import { openConfiguredRetrieval } from "../../packages/cli/src/retrieval-runtime";
 import { createHelpers, fixtureConsent } from "../../packages/cli/test/helpers";
 

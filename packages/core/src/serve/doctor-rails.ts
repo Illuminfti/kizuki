@@ -21,6 +21,13 @@ import {
 const NOW = "9999-12-31T23:59:59.999Z";
 const REASON_CAP = 160;
 
+const MIN_QUEUE_WINDOW = 2_048;
+const EXTRACT_SOURCES = `SELECT g.source_key FROM source_grants g
+ WHERE g.status = 'active' AND json_valid(g.policy)
+   AND json_extract(g.policy, '$.egress') <> 'local_only'
+   AND EXISTS (SELECT 1 FROM json_each(g.policy, '$.allowed_fields') f WHERE f.value = 'text')
+   AND EXISTS (SELECT 1 FROM json_each(g.policy, '$.purposes') p WHERE p.value = 'extract')`;
+
 /** What a rail can do, judged from ledger state and the model the vault is configured with. */
 export interface WorkContext {
   readonly db: Database;
@@ -33,47 +40,83 @@ export interface WorkContext {
 /**
  * Events past the extract cursor that a granted source would send to a model,
  * counted up to `limit` and no further. `asOf` ignores events accepted later.
- * A vault with no source grants has no per-source policy: every event counts.
+ * A vault with no source grants has no per-source policy. Serving passes
+ * the caller's event predicates so hidden rows never consume the limit.
  */
 export function extractBacklog(
   db: Database,
   limit: number,
   asOf: string = NOW,
+  scope?: { clauses: string[]; bindings: (string | number)[]; prefilterBindings?: boolean },
+  verifySource?: (key: string) => void,
 ): number {
   const cursor = readExtractCursor(db);
-  const split = cursor === null ? -1 : cursor.indexOf("\t");
-  const past =
-    split > 0 && cursor !== null
-      ? "AND (e.accepted_at > ? OR (e.accepted_at = ? AND e.event_id > ?))"
-      : "";
-  const bindings: (string | number)[] = [];
-  if (past !== "" && cursor !== null) {
-    const acceptedAt = cursor.slice(0, split);
-    bindings.push(acceptedAt, acceptedAt, cursor.slice(split + 1));
+  const split = cursor?.indexOf("\t") ?? -1;
+  const bounds = ["events.accepted_at <= ?1"];
+  const bindings: (string | number)[] = [asOf];
+  if (cursor !== null && split > 0 && split < cursor.length - 1) {
+    bounds.push("(events.accepted_at, events.event_id) > (?2, ?3)");
+    bindings.push(cursor.slice(0, split), cursor.slice(split + 1));
   }
-  let granted = "";
-  if (sourcePolicyEpoch(db) > 0) {
-    if (
-      !tableExists(db, "source_event_bindings") ||
-      !tableExists(db, "source_grants")
-    )
-      return 0;
-    granted = `AND EXISTS (
-      SELECT 1 FROM source_event_bindings b JOIN source_grants g ON g.source_key = b.source_key
-       WHERE b.event_id = e.event_id AND g.status = 'active'
-         AND json_extract(g.policy, '$.egress') <> 'local_only'
-         AND EXISTS (SELECT 1 FROM json_each(json_extract(g.policy, '$.purposes')) p WHERE p.value = 'extract'))`;
+  const hasBindings = tableExists(db, "source_event_bindings");
+  const hasGrants = tableExists(db, "source_grants");
+  const enforced = sourcePolicyEpoch(db) > 0;
+  if (enforced && (!hasBindings || !hasGrants)) return 0;
+  const range = bounds.join(" AND ");
+  const clauses = ["events.deleted = 0", range];
+  let candidates = "";
+  if (enforced && verifySource && scope?.prefilterBindings && limit === EXTRACT_BACKLOG_CAP) {
+    // Use the source index only on a long queue with a complete, bounded
+    // set of eligible keys. Reuse the numbered time bounds in the probe.
+    candidates = `candidates AS NOT MATERIALIZED (
+      SELECT b.event_id FROM source_event_bindings b WHERE b.source_key IN (${EXTRACT_SOURCES})
+      LIMIT ${EXTRACT_BACKLOG_CAP + 1}
+    ), `;
+    // This is a prefilter only. Damaged JSON must still reach the ordinary
+    // predicates below, which can reject a row or fail the entire read.
+    clauses.push(`CASE
+      WHEN EXISTS (SELECT 1 FROM events WHERE ${range} LIMIT 1 OFFSET ${MIN_QUEUE_WINDOW - 1})
+       AND NOT EXISTS (SELECT 1 FROM source_grants g WHERE g.status='active' AND
+         CASE WHEN json_valid(g.policy) THEN json_type(g.policy, '$.purposes') IS NOT 'array'
+           OR json_type(g.policy, '$.allowed_fields') IS NOT 'array' ELSE 1 END)
+       AND NOT EXISTS (SELECT 1 FROM candidates LIMIT 1 OFFSET ${EXTRACT_BACKLOG_CAP})
+      THEN events.event_id IN candidates OR NOT json_valid(events.subjects)
+        OR NOT json_valid(events.attachments) OR NOT json_valid(events.metadata)
+      ELSE 1 END`);
   }
-  return (
-    db
-      .query<{ n: number }, (string | number)[]>(
-        `SELECT count(*) AS n FROM (
-         SELECT 1 FROM events e
-          WHERE e.deleted = 0 AND e.accepted_at <= ? ${past} ${granted}
-          LIMIT ?)`,
-      )
-      .get(asOf, ...bindings, limit)?.n ?? 0
-  );
+  if (enforced) {
+    clauses.push(`EXISTS (
+      SELECT 1 FROM source_event_bindings b
+       WHERE b.event_id = events.event_id AND b.source_key IN (${EXTRACT_SOURCES}))`);
+  }
+  if (scope !== undefined) {
+    clauses.push(...scope.clauses);
+    bindings.push(...scope.bindings);
+  }
+  if (enforced && verifySource) {
+    // Limit only the admitted rows. An event beyond the health count's
+    // own window can still witness backlog and must carry a real receipt.
+    // A fixed LIMIT is cheaper on short tails. Only the prefiltered path
+    // has a proven internal cap. Other limits stay bound parameters.
+    const queueLimit = candidates ? EXTRACT_BACKLOG_CAP : "?";
+    if (queueLimit === "?") bindings.push(limit);
+    const groups = db.query<{ source_key: string; n: number }, (string | number)[]>(
+      `WITH ${candidates}queue AS (SELECT events.event_id FROM events WHERE ${clauses.join(" AND ")} LIMIT ${queueLimit})
+       SELECT b.source_key,count(*) AS n FROM queue q JOIN source_event_bindings b ON b.event_id=q.event_id
+       GROUP BY b.source_key`,
+    ).all(...bindings);
+    let count = 0;
+    for (const group of groups) {
+      verifySource(group.source_key);
+      count += group.n;
+    }
+    return count;
+  }
+  return db.query<{ n: number }, (string | number)[]>(
+    `SELECT count(*) AS n FROM (
+       SELECT 1 FROM events WHERE ${clauses.join(" AND ")} LIMIT ?
+     )`,
+  ).get(...bindings, limit)?.n ?? 0;
 }
 
 /** Connections with consent that no run has reached yet, so no checkpoint exists. */

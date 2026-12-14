@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { isLedgerBusy } from "../ledger/busy";
+import { withTableSnapshot } from "../ledger/schema";
 import { purgeReadEpoch } from "../derived-holds";
 import { canonReadGeneration } from "../canon/write-intent";
 import { sourcePolicyEpoch } from "../ledger/source-grants";
+import { auditRowChanges, withCommittedAuditChanges } from "../agents/audit";
 import {
   resolvePrincipal,
   denyClassesOf,
@@ -10,10 +12,16 @@ import {
 } from "../agents";
 import {
   hasBoundServingAudit,
+  assertSettledRead,
+  ledgerChangeToken,
+  ledgerUnchanged,
+  type LedgerChangeToken,
+  withReadPublication,
   recordServingAudit as recordAudit,
   reserveServingAudit as reserveAudit,
-  updateServingAudit as updateAudit,
+  type FinishAudit,
 } from "./audit-capability";
+export { guardLedgerRead } from "./audit-capability";
 import type {
   AuditDenial,
   AuditItem,
@@ -27,7 +35,7 @@ import { claimsEpoch } from "./epoch";
 import { createRedactor, redactValue } from "./redact";
 import { compareText } from "../util/order";
 import { isPlainObject } from "../util/validate";
-import { LEDGER_BUSY_RETRY_AFTER_SECONDS, ServeError, ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA } from "./types";
+import { sameServingAuthority, LEDGER_BUSY_RETRY_AFTER_SECONDS, ServeError, ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA } from "./types";
 import { sealEnvelope } from "./v2/envelope";
 import { validatePublication } from "./v2/publication";
 import type {
@@ -70,6 +78,8 @@ export interface Served<T> {
   audit_ids?: Record<string, string[]>;
   /** Authorized claim metadata actually included in the text projection. */
   audit_served?: AuditItem[];
+  /** Event metadata in a report that carries no quoted source body. */
+  audit_events?: AuditItem[];
   /** Evidence used by a data-only projection, such as graph edges. */
   authorization?: {
     pages: { id: string; hash: string; sensitivity?: import("../agents").Sensitivity }[];
@@ -89,6 +99,8 @@ export interface ServeCall {
   ctx: ServeContext;
   /** The audit row's instant, so a rendered brief and its row agree. */
   at: string;
+  /** Pre-read claims epoch from the gate's entry snapshot when already fetched. */
+  claimsEpoch?: number;
 }
 
 /**
@@ -171,6 +183,34 @@ function boundedValue(value: unknown, depth: number, budget: Budget): unknown {
 function boundedArguments(
   args: Record<string, unknown>,
 ): Record<string, unknown> {
+  // Fast path for flat plain-object arguments (typical read tool calls):
+  // zero recursive allocations, preserves descriptor safety (never invokes getters).
+  if (isPlainObject(args)) {
+    const keys = Object.keys(args);
+    if (keys.length <= AUDIT_KEY_CAP) {
+      let fast = true;
+      const shaped = Object.create(null) as Record<string, unknown>;
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i]!;
+        if (key === TRUNCATION_KEY) {
+          fast = false;
+          break;
+        }
+        const property = Object.getOwnPropertyDescriptor(args, key);
+        if (property === undefined || !Object.hasOwn(property, "value")) {
+          fast = false;
+          break;
+        }
+        const v = property.value;
+        if (v !== null && typeof v === "object") {
+          fast = false;
+          break;
+        }
+        shaped[key] = v;
+      }
+      if (fast) return shaped;
+    }
+  }
   const budget: Budget = { leaves: AUDIT_LEAF_CAP, dropped: 0 };
   const shaped = boundedValue(args, 0, budget) as Record<string, unknown>;
   if (budget.dropped === 0) return shaped;
@@ -243,8 +283,7 @@ function liveContext(ctx: ServeContext): ServeContext | null {
 function assertPublicationAuthority(ctx: ServeContext, live: ServeContext): void {
   const current = liveContext(ctx);
   if (current === null) throw new ServeError("unknown_agent", "unknown agent");
-  if (live.principal.kind === "agent" && current.principal.kind === "agent" &&
-      live.principal.grant_epoch !== current.principal.grant_epoch) {
+  if (!sameServingAuthority(live.principal, current.principal)) {
     throw new ServeError("error", "authority changed during request; retry");
   }
 }
@@ -270,8 +309,9 @@ function servedItems(canon: CanonChunk[], quoted: QuotedChunk[]): AuditItem[] {
 
 interface Entered {
   live: ServeContext;
+  bound: boolean;
   /** `null` when an unbound writable owner read defers its single-tx audit write to exit. */
-  audit_id: string | null;
+  finishAudit: FinishAudit | null;
 }
 
 interface GateEpochs {
@@ -279,6 +319,41 @@ interface GateEpochs {
   purgeEpoch: number;
   canonGeneration: number | null;
   claimsEpoch: number | null;
+  /** SQLite change token captured atomically with the read epochs. */
+  changeToken?: LedgerChangeToken;
+}
+
+interface GateEpochCache {
+  dv: number;
+  sv: number;
+  netTc: number;
+  sourceEpoch: number;
+  purgeEpoch: number;
+  canonGeneration: number | null;
+  claimsEpoch: number | null;
+}
+
+interface GateStatements {
+  queryOnly: ReturnType<Database["query"]>;
+  epochsFull?: ReturnType<Database["query"]>;
+  epochsFullToken?: ReturnType<Database["query"]>;
+  epochsCanon?: ReturnType<Database["query"]>;
+  epochsCanonToken?: ReturnType<Database["query"]>;
+  epochsBase?: ReturnType<Database["query"]>;
+  epochsBaseToken?: ReturnType<Database["query"]>;
+  epochCache?: GateEpochCache;
+}
+
+const gateStatementsByDb = new WeakMap<Database, GateStatements>();
+
+function gateStatements(db: Database): GateStatements {
+  let cached = gateStatementsByDb.get(db);
+  if (cached !== undefined) return cached;
+  cached = {
+    queryOnly: db.query<{ query_only: number }, []>("PRAGMA query_only"),
+  };
+  gateStatementsByDb.set(db, cached);
+  return cached;
 }
 
 function isReadOnlyTool(tool: Tool): boolean {
@@ -294,101 +369,213 @@ function canDeferOwnerReadAudit(
   if (ctx.principal.kind !== "owner") return false;
   if (!isReadOnlyTool(tool)) return false;
   if (!toolAllowed(ctx.principal.grant, tool)) return false;
-  // Bound query-only audit handles enforce a two-phase reservation contract
-  // across a separate private writer with mid-call custody checks.
-  if (hasBoundServingAudit(ctx.db)) return false;
   // Query-only handles without a bound audit writer must fail before `run()`.
-  if (ctx.db.query<{ query_only: number }, []>("PRAGMA query_only").get()?.query_only !== 0) {
+  const qo = gateStatements(ctx.db).queryOnly.get() as { query_only: number } | null;
+  if (qo?.query_only !== 0) {
     return false;
   }
   return true;
 }
 
+function snapshotUnchanged(
+  db: Database,
+  before: Pick<GateEpochs, "changeToken">,
+): boolean {
+  return ledgerUnchanged(db, before.changeToken);
+}
+
 function readGateEpochs(
   db: Database,
-  options: { includeClaims: boolean; includeCanon: boolean },
+  options: { includeClaims: boolean; includeCanon: boolean; captureToken?: boolean },
 ): GateEpochs {
+  const stmts = gateStatements(db);
+  const withToken = options.captureToken === true;
+  // Owner-only cache: scoped agents must never share or hit an epoch cache
+  // populated by owner reads (preserves strict cross-principal non-interference).
+  // Bound admissions use the token only for this call. Their separate
+  // writer changes the reader's data version on every reservation.
+  const canCache = withToken && !db.inTransaction && !hasBoundServingAudit(db);
+  let preToken: { dv: number; sv: number; tc: number; netTc: number } | null = null;
+  if (canCache) {
+    const token = ledgerChangeToken(db);
+    if (token !== null) {
+      const netTc = token.tc - auditRowChanges(db);
+      preToken = { dv: token.dv, sv: token.sv, tc: token.tc, netTc };
+      const cached = stmts.epochCache;
+      if (
+        cached !== undefined &&
+        cached.dv === token.dv &&
+        cached.sv === token.sv &&
+        cached.netTc === netTc &&
+        (!options.includeCanon || cached.canonGeneration !== null) &&
+        (!options.includeClaims || cached.claimsEpoch !== null)
+      ) {
+        return {
+          sourceEpoch: cached.sourceEpoch,
+          purgeEpoch: cached.purgeEpoch,
+          canonGeneration: options.includeCanon ? cached.canonGeneration : null,
+          claimsEpoch: options.includeClaims ? cached.claimsEpoch : null,
+          ...(withToken ? { changeToken: { dv: token.dv, sv: token.sv, tc: token.tc } } : {}),
+        };
+      }
+    }
+  }
+  const storeCache = (epochs: GateEpochs): void => {
+    if (!canCache || preToken === null) return;
+    const prev = stmts.epochCache;
+    const sameSnapshot =
+      prev !== undefined &&
+      prev.dv === preToken.dv &&
+      prev.sv === preToken.sv &&
+      prev.netTc === preToken.netTc;
+    stmts.epochCache = {
+      dv: preToken.dv,
+      sv: preToken.sv,
+      netTc: preToken.netTc,
+      sourceEpoch: epochs.sourceEpoch,
+      purgeEpoch: epochs.purgeEpoch,
+      canonGeneration: epochs.canonGeneration ?? (sameSnapshot ? prev.canonGeneration : null),
+      claimsEpoch: epochs.claimsEpoch ?? (sameSnapshot ? prev.claimsEpoch : null),
+    };
+  };
   try {
     if (options.includeClaims && options.includeCanon) {
-      const row = db
-        .query<
-          { source_epoch: number; purge_epoch: number; canon_generation: number | null; claims_delta: number },
-          []
-        >(
-          `SELECT
-             (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
-             (SELECT count(*) FROM purge_batches) AS purge_epoch,
-             (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation,
-             (SELECT count(*) FROM claims WHERE authority = 'owner_correction')
-               + (SELECT count(*) FROM claim_supersessions) AS claims_delta`,
-        )
-        .get();
+      const stmt = withToken
+        ? (stmts.epochsFullToken ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch,
+               (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation,
+               (SELECT count(*) FROM claims WHERE authority = 'owner_correction')
+                 + (SELECT count(*) FROM claim_supersessions) AS claims_delta,
+               (SELECT data_version FROM pragma_data_version) AS dv,
+               (SELECT schema_version FROM pragma_schema_version) AS sv,
+               total_changes() AS tc`,
+          ))
+        : (stmts.epochsFull ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch,
+               (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation,
+               (SELECT count(*) FROM claims WHERE authority = 'owner_correction')
+                 + (SELECT count(*) FROM claim_supersessions) AS claims_delta`,
+          ));
+      const row = stmt.get() as {
+        source_epoch: number;
+        purge_epoch: number;
+        canon_generation: number | null;
+        claims_delta: number;
+        dv?: number;
+        sv?: number;
+        tc?: number;
+      } | null;
       if (row !== null) {
         const canonGeneration =
           row.canon_generation !== null && Number.isSafeInteger(row.canon_generation) && row.canon_generation >= 0
             ? row.canon_generation
             : canonReadGeneration(db);
-        return {
+        const result: GateEpochs = {
           sourceEpoch: row.source_epoch,
           purgeEpoch: row.purge_epoch,
           canonGeneration,
           claimsEpoch: row.source_epoch + row.claims_delta,
+          ...(withToken && row.dv !== undefined ? { changeToken: { dv: row.dv, sv: row.sv!, tc: row.tc! } } : {}),
         };
+        storeCache(result);
+        return result;
       }
     } else if (!options.includeClaims && options.includeCanon) {
-      const row = db
-        .query<{ source_epoch: number; purge_epoch: number; canon_generation: number | null }, []>(
-          `SELECT
-             (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
-             (SELECT count(*) FROM purge_batches) AS purge_epoch,
-             (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation`,
-        )
-        .get();
+      const stmt = withToken
+        ? (stmts.epochsCanonToken ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch,
+               (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation,
+               (SELECT data_version FROM pragma_data_version) AS dv,
+               (SELECT schema_version FROM pragma_schema_version) AS sv,
+               total_changes() AS tc`,
+          ))
+        : (stmts.epochsCanon ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch,
+               (SELECT generation FROM canon_read_generation WHERE singleton = 1) AS canon_generation`,
+          ));
+      const row = stmt.get() as {
+        source_epoch: number;
+        purge_epoch: number;
+        canon_generation: number | null;
+        dv?: number;
+        sv?: number;
+        tc?: number;
+      } | null;
       if (row !== null) {
         const canonGeneration =
           row.canon_generation !== null && Number.isSafeInteger(row.canon_generation) && row.canon_generation >= 0
             ? row.canon_generation
             : canonReadGeneration(db);
-        return {
+        const result: GateEpochs = {
           sourceEpoch: row.source_epoch,
           purgeEpoch: row.purge_epoch,
           canonGeneration,
           claimsEpoch: null,
+          ...(withToken && row.dv !== undefined ? { changeToken: { dv: row.dv, sv: row.sv!, tc: row.tc! } } : {}),
         };
+        storeCache(result);
+        return result;
       }
     } else if (!options.includeClaims && !options.includeCanon) {
-      const row = db
-        .query<{ source_epoch: number; purge_epoch: number }, []>(
-          `SELECT
-             (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
-             (SELECT count(*) FROM purge_batches) AS purge_epoch`,
-        )
-        .get();
+      const stmt = withToken
+        ? (stmts.epochsBaseToken ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch,
+               (SELECT data_version FROM pragma_data_version) AS dv,
+               (SELECT schema_version FROM pragma_schema_version) AS sv,
+               total_changes() AS tc`,
+          ))
+        : (stmts.epochsBase ??= db.query(
+            `SELECT
+               (SELECT coalesce(max(sequence), 0) FROM source_grant_receipts) AS source_epoch,
+               (SELECT count(*) FROM purge_batches) AS purge_epoch`,
+          ));
+      const row = stmt.get() as {
+        source_epoch: number;
+        purge_epoch: number;
+        dv?: number;
+        sv?: number;
+        tc?: number;
+      } | null;
       if (row !== null) {
-        return {
+        const result: GateEpochs = {
           sourceEpoch: row.source_epoch,
           purgeEpoch: row.purge_epoch,
           canonGeneration: null,
           claimsEpoch: null,
+          ...(withToken && row.dv !== undefined ? { changeToken: { dv: row.dv, sv: row.sv!, tc: row.tc! } } : {}),
         };
+        storeCache(result);
+        return result;
       }
     }
   } catch (error) {
     // Minimal test ledgers without optional tables fall back to table-checked helpers.
     if (!(error instanceof Error) || !error.message.includes("no such table")) throw error;
   }
-  return {
+  const fallback: GateEpochs = {
     sourceEpoch: sourcePolicyEpoch(db),
     purgeEpoch: purgeReadEpoch(db),
     canonGeneration: options.includeCanon ? canonReadGeneration(db) : null,
     claimsEpoch: options.includeClaims ? claimsEpoch(db) : null,
   };
+  storeCache(fallback);
+  return fallback;
 }
 
 /**
  * The single enforcement point below the prompt layer. The rolling count
- * and the row are one reservation — a revoked client's stale limit still
- * bounds it — then the row is marked unknown_agent or tool_not_granted
+ * and the row are one reservation (a revoked client's stale limit still
+ * bounds it), then the row is marked unknown_agent or tool_not_granted
  * when those apply. Every path out of here leaves that one row behind.
  */
 function enter(
@@ -398,16 +585,21 @@ function enter(
   at: string,
   refusal?: ServeError,
 ): Entered {
-  if (canDeferOwnerReadAudit(ctx, tool, refusal)) {
+  // Only a bound reader publishes through a different connection. Its
+  // writer lock cannot dislodge a pinned SELECT on this handle.
+  const bound = hasBoundServingAudit(ctx.db);
+  if (bound) assertSettledRead(ctx.db);
+  if (!bound && canDeferOwnerReadAudit(ctx, tool, refusal)) {
     const live = liveContext(ctx)!;
     return {
+      bound,
       live: {
         ...live,
         requestCanon: live.requestCanon ?? new Map(),
         sourcePurpose: live.sourcePurpose ?? "recall",
         redactor: createRedactor(live.principal, live.servingSecrets),
       },
-      audit_id: null,
+      finishAudit: null,
     };
   }
   const bag = boundedArguments(args);
@@ -425,7 +617,7 @@ function enter(
     });
   }
   if (live === null) {
-    updateAudit(ctx.db, reserved.audit_id, bag, [], [
+    reserved.finish(bag, [], [
       { id: `tool:${tool}`, reason: "unknown_agent" },
     ]);
     throw new ServeError("unknown_agent", "unknown agent");
@@ -434,18 +626,29 @@ function enter(
   // grant check comes after: a contract refusal never depends on what the
   // caller may read.
   if (refusal !== undefined) {
-    updateAudit(live.db, reserved.audit_id, bag, [], [
+    reserved.finish(bag, [], [
       { id: `tool:${tool}`, reason: refusal.code },
     ]);
     throw refusal;
   }
   if (!toolAllowed(live.principal.grant, tool)) {
-    updateAudit(live.db, reserved.audit_id, bag, [], [
+    reserved.finish(bag, [], [
       { id: `tool:${tool}`, reason: "tool_not_granted" },
     ]);
     throw new ServeError("tool_not_granted", "tool not granted");
   }
-  return { live: { ...live, requestCanon: live.requestCanon ?? new Map(), sourcePurpose: tool === "correct" ? "correction" : tool === "propose" ? "derive" : live.sourcePurpose ?? "recall", redactor: createRedactor(live.principal, live.servingSecrets) }, audit_id: reserved.audit_id };
+  try {
+    const current: ServeContext = {
+      ...live,
+      requestCanon: live.requestCanon ?? new Map(),
+      sourcePurpose: tool === "correct" ? "correction" : tool === "propose" ? "derive" : live.sourcePurpose ?? "recall",
+      redactor: createRedactor(live.principal, live.servingSecrets),
+    };
+    if (bound) assertSettledRead(live.db);
+    return { bound, live: current, finishAudit: reserved.finish };
+  } catch (error) {
+    failed(live, tool, args, at, reserved.finish, error);
+  }
 }
 
 /**
@@ -483,13 +686,13 @@ function failed(
   tool: Tool,
   args: Record<string, unknown>,
   at: string,
-  auditId: string | null,
+  finishAudit: FinishAudit | null,
   error: unknown,
 ): never {
   const bag = boundedArguments(args);
   const record = (reason: DenyReason, extra: AuditDenial[] = [], attempts?: number): void => {
     const denied = boundedForAudit([{ id: `tool:${tool}`, reason }, ...extra]);
-    if (auditId === null) {
+    if (finishAudit === null) {
       recordAudit(
         live.db,
         live.principal,
@@ -501,7 +704,7 @@ function failed(
         attempts === undefined ? undefined : { attempts },
       );
     } else {
-      updateAudit(live.db, auditId, bag, [], denied);
+      finishAudit(bag, [], denied);
     }
   };
   if (error instanceof ServeError) {
@@ -531,7 +734,7 @@ function envelopeOf<T, C extends ResponseContract, V = T | null, Q extends reado
   tool: Tool,
   args: Record<string, unknown>,
   at: string,
-  auditId: string | null,
+  finishAudit: FinishAudit | null,
   served: Served<T>,
   contract: C,
   knownPolicyEpoch?: number,
@@ -539,12 +742,12 @@ function envelopeOf<T, C extends ResponseContract, V = T | null, Q extends reado
   const auditArgs = boundedArguments(
     served.audit_ids === undefined ? args : { ...args, ...served.audit_ids },
   );
-  const auditServed = [...servedItems(served.canon, served.quoted), ...(served.audit_served ?? [])];
+  const auditServed = [...servedItems(served.canon, served.quoted), ...(served.audit_served ?? []), ...(served.audit_events ?? [])];
   const auditDenied = boundedForAudit(served.withheld);
-  if (auditId === null) {
+  if (finishAudit === null) {
     recordAudit(live.db, live.principal, tool, auditArgs, auditServed, auditDenied, at);
   } else {
-    updateAudit(live.db, auditId, auditArgs, auditServed, auditDenied);
+    finishAudit(auditArgs, auditServed, auditDenied);
   }
 
   // The one serving-output seam: sources redact before they truncate or pack,
@@ -575,13 +778,93 @@ function envelopeOf<T, C extends ResponseContract, V = T | null, Q extends reado
   } as ResponseEnvelope<T, C, V, Q>;
 }
 
+function changedDuringRead(): ServeError {
+  return new ServeError("busy", "the ledger changed during this read; retry this call",
+    { retry_after_seconds: LEDGER_BUSY_RETRY_AFTER_SECONDS });
+}
+
+/** Pin expensive evidence checks on the reader. A bound v1 read holds the
+ * writer only for the final token comparison, admission and sealed audit. */
+function publishV1<T, C extends ResponseContract, V, Q extends readonly unknown[]>(
+  ctx: ServeContext,
+  entered: Entered,
+  tool: Tool,
+  args: Record<string, unknown>,
+  at: string,
+  served: Served<T>,
+  contract: C,
+  before: GateEpochs,
+  asynchronous: boolean,
+): ResponseEnvelope<T, C, V, Q> {
+  const { live, finishAudit, bound } = entered;
+  const recheck = (): GateEpochs => {
+    const after = readGateEpochs(live.db, {
+      includeClaims: before.claimsEpoch !== null, includeCanon: isReadOnlyTool(tool), captureToken: bound,
+    });
+    if (after.purgeEpoch !== before.purgeEpoch) throw new ServeError("held", "canon unavailable during purge recovery");
+    if (before.canonGeneration !== null && after.canonGeneration !== before.canonGeneration) throw new ServeError("held", "canon changed during request; retry");
+    if (after.sourceEpoch !== before.sourceEpoch) throw new ServeError("error",
+      asynchronous ? "source authorization changed during request; retry" : "source authorization changed during serving");
+    if (before.claimsEpoch !== null && after.claimsEpoch !== before.claimsEpoch) {
+      throw new ServeError("error", "memory changed during request; retry");
+    }
+    if (bound || asynchronous || before.claimsEpoch !== null) assertPublicationAuthority(ctx, live);
+    // A caller can reset its SELECT just before returning, and a tombstone
+    // need not advance an epoch. Recheck the actual evidence on a change.
+    if (bound) {
+      // Minimal ledgers fall back to individual epoch reads. This transaction
+      // already pinned them, so capture the same snapshot's token here.
+      if (!after.changeToken) {
+        const token = ledgerChangeToken(live.db);
+        if (!token) throw changedDuringRead();
+        after.changeToken = token;
+      }
+      live.requestCanon?.clear();
+      validatePublication(live, tool, served);
+    }
+    return after;
+  };
+  const publish = (epoch: number) => envelopeOf<T, C, V, Q>(live, tool, args, at, finishAudit, served, contract, epoch);
+  let epoch: number;
+  try {
+    if (bound) {
+      let verified = before;
+      for (let attempt = 0; ; attempt++) {
+        // Try the original observation first. If another transaction won,
+        // verify the existing result again without re-running the tool.
+        if (attempt === 0 || snapshotUnchanged(live.db, verified)) {
+          const result = withReadPublication(live.db, () => {
+            if (!snapshotUnchanged(live.db, verified)) return null;
+            if (live.principal.kind === "agent") assertPublicationAuthority(ctx, live);
+            return publish(verified.sourceEpoch);
+          });
+          if (result !== null) return result;
+        }
+        if (attempt >= 3) throw changedDuringRead();
+        assertSettledRead(live.db);
+        verified = live.db.transaction(recheck).deferred();
+        assertSettledRead(live.db);
+      }
+    }
+    if (snapshotUnchanged(live.db, before)) {
+      if (live.principal.kind === "agent") assertPublicationAuthority(ctx, live);
+      epoch = before.sourceEpoch;
+    } else {
+      epoch = recheck().sourceEpoch;
+    }
+  } catch (error) {
+    failed(live, tool, args, at, finishAudit, error);
+  }
+  return publish(epoch);
+}
+
 export function gate<T, C extends ResponseContract = typeof ENVELOPE_SCHEMA, V = T | null, Q extends readonly unknown[] = readonly import("../contracts/scoped-tools").QuotedChunkV2[]>(
   ctx: ServeContext,
   tool: Tool,
   args: Record<string, unknown>,
   run: (call: ServeCall) => Served<T>,
   contract: C = ENVELOPE_SCHEMA as C,
-  /** Reproject changed dependencies in the same snapshot that seals final output. */
+  /** Recheck before publication. Health refreshes run in a new read snapshot and must be repeatable. */
   recheck?: (call: ServeCall, served: Served<T>) => Served<T>,
 ): ResponseEnvelope<T, C, V, Q> {
   try {
@@ -602,75 +885,114 @@ function gated<T, C extends ResponseContract, V = T | null, Q extends readonly u
   recheck?: (call: ServeCall, served: Served<T>) => Served<T>,
 ): ResponseEnvelope<T, C, V, Q> {
   const at = new Date().toISOString();
-  const { live, audit_id } = enter(ctx, tool, args, at);
+  const health = tool === "system_health";
+  if (health && ctx.db.inTransaction) throw new ServeError("error", "health publication cannot nest");
+  const entered = enter(ctx, tool, args, at);
+  const { live, finishAudit, bound } = entered;
   try {
-    if (recheck !== undefined) {
+    if (recheck !== undefined && !health) {
       try {
         const served = run({ ctx: live, at });
-        return live.db.transaction(() => {
-          const current = liveContext(live);
-          if (current === null) throw new ServeError("unknown_agent", "unknown agent");
-          if (!toolAllowed(current.principal.grant, tool)) throw new ServeError("tool_not_granted", "tool not granted");
-          const fresh = { ...current, redactor: createRedactor(current.principal, current.servingSecrets) };
-          const final = recheck({ ctx: fresh, at }, served);
-          validatePublication(fresh, tool, final);
-          return envelopeOf<T, C, V, Q>(fresh, tool, args, at, audit_id, final, contract);
-        }).immediate();
+        const commitRecheck = () =>
+          withReadPublication(live.db, () => withTableSnapshot(live.db, () => {
+            const current = liveContext(live);
+            if (current === null) throw new ServeError("unknown_agent", "unknown agent");
+            if (!toolAllowed(current.principal.grant, tool)) throw new ServeError("tool_not_granted", "tool not granted");
+            const fresh = { ...current, redactor: createRedactor(current.principal, current.servingSecrets) };
+            const final = recheck({ ctx: fresh, at }, served);
+            validatePublication(fresh, tool, final);
+            return envelopeOf<T, C, V, Q>(fresh, tool, args, at, finishAudit, final, contract);
+          }));
+        return live.principal.kind === "owner" && isReadOnlyTool(tool)
+          ? withCommittedAuditChanges(live.db, commitRecheck)
+          : commitRecheck();
       } catch (error) {
-        failed(live, tool, args, at, audit_id, error);
+        failed(live, tool, args, at, finishAudit, error);
       }
     }
-    if (contract === ENVELOPE_V2_SCHEMA) {
+    // Scoped health combines multiple projections. Both envelope versions
+    // need one read snapshot and the same publication-time authority check.
+    if (contract === ENVELOPE_V2_SCHEMA || health) {
       const writesDb = !isReadOnlyTool(tool);
       try {
         if (writesDb) {
           return live.db.transaction(() => {
             assertPublicationAuthority(ctx, live);
             const served = run({ ctx: live, at });
-            return envelopeOf<T, C, V, Q>(live, tool, args, at, audit_id, served, contract);
+            return envelopeOf<T, C, V, Q>(live, tool, args, at, finishAudit, served, contract);
           }).immediate();
         }
-        const epochOpts = { includeClaims: tool === "query_entities", includeCanon: true };
-        const before = readGateEpochs(live.db, epochOpts);
-        const served = live.db.transaction(() => {
-          assertPublicationAuthority(ctx, live);
-          return run({ ctx: live, at });
-        }).deferred();
-        return live.db.transaction(() => {
-          const after = readGateEpochs(live.db, epochOpts);
+        // One-shot hooks run before pinning. An evidence-dependent MCP count
+        // must see the same ledger as the other counts, including on retries.
+        // Neither kind of callback runs under the writer lock.
+        const companion = health && contract === ENVELOPE_V2_SCHEMA && !live.memtHealthInSnapshot
+          ? live.memtHealth?.(live) : undefined;
+        const read = companion === undefined ? live : { ...live, memtHealth: () => companion };
+        const epochOpts = { includeClaims: tool === "query_entities" || health, includeCanon: true };
+        const checkEpochs = (before: GateEpochs, after: GateEpochs): void => {
           if (after.purgeEpoch !== before.purgeEpoch) throw new ServeError("held", "canon unavailable during purge recovery");
           if (after.canonGeneration !== before.canonGeneration) throw new ServeError("held", "canon changed during request; retry");
           if (after.sourceEpoch !== before.sourceEpoch) throw new ServeError("error", "source authorization changed during serving");
           if (before.claimsEpoch !== null && after.claimsEpoch !== before.claimsEpoch) throw new ServeError("error", "memory changed during request; retry");
-          assertPublicationAuthority(ctx, live);
-          return envelopeOf<T, C, V, Q>(live, tool, args, at, audit_id, served, contract);
-        }).immediate();
+        };
+        // One rate reservation and one final audit. Never rescan a vault
+        // inside BEGIN IMMEDIATE. Even a commit that only seems to add an
+        // audit might also contain an unversioned tombstone or a new binding.
+        let prior: { before: GateEpochs; served: Served<T> } | undefined;
+        for (let attempt=0;;attempt++) {
+          if (bound) assertSettledRead(live.db);
+          const snapshot = live.db.transaction(() => withTableSnapshot(live.db, () => {
+            assertPublicationAuthority(ctx, live);
+            const before = readGateEpochs(live.db, { ...epochOpts, captureToken: health || bound });
+            const call = { ctx: read, at };
+            if (prior === undefined) return { before, served: run(call) };
+            checkEpochs(prior.before,before);
+            if (!recheck) throw new ServeError("error", "missing health projection");
+            live.requestCanon?.clear();
+            return { before, served: recheck(call,prior.served) };
+          })).deferred();
+          const {before,served} = snapshot;
+          if (bound) assertSettledRead(live.db);
+          const publish = () => withTableSnapshot(live.db, () => {
+            checkEpochs(before,readGateEpochs(live.db,epochOpts));
+            assertPublicationAuthority(ctx, live);
+            if ((health || bound) && !snapshotUnchanged(live.db, before)) {
+              if (health) return null;
+              validatePublication(live, tool, served);
+            }
+            return envelopeOf<T, C, V, Q>(live, tool, args, at, finishAudit, served, contract);
+          });
+          const commitSnapshotRead = () => withReadPublication(live.db, publish);
+          // Skip even the lock attempt when already stale, except for
+          // the final authorization check before a retryable refusal.
+          if (!health || !recheck || attempt >= 2 || snapshotUnchanged(live.db,before)) {
+            const result = live.principal.kind === "owner"
+              ? withCommittedAuditChanges(live.db, commitSnapshotRead)
+              : commitSnapshotRead();
+            if (result !== null) return result;
+          }
+          if (!recheck || attempt >= 2) {
+            throw changedDuringRead();
+          }
+          prior = snapshot;
+        }
       } catch (error) {
-        failed(live, tool, args, at, audit_id, error);
+        failed(live, tool, args, at, finishAudit, error);
       }
     }
-    const epochOpts = { includeClaims: tool === "query_entities", includeCanon: isReadOnlyTool(tool) };
-    const before = readGateEpochs(live.db, epochOpts);
     let served: Served<T>;
-    let postSourceEpoch: number;
+    let before: GateEpochs;
     try {
-      served = run({ ctx: live, at });
-      const after = readGateEpochs(live.db, epochOpts);
-      if (after.purgeEpoch !== before.purgeEpoch) throw new ServeError("held", "canon unavailable during purge recovery");
-      if (before.canonGeneration !== null && after.canonGeneration !== before.canonGeneration) throw new ServeError("held", "canon changed during request; retry");
-      if (after.sourceEpoch !== before.sourceEpoch) throw new ServeError("error", "source authorization changed during serving");
-      if (before.claimsEpoch !== null) {
-        if (after.claimsEpoch !== before.claimsEpoch) throw new ServeError("error", "memory changed during request; retry");
-        const current = liveContext(ctx);
-        if (current === null) throw new ServeError("unknown_agent", "unknown agent");
-        if (live.principal.kind === "agent" && current.principal.kind === "agent" &&
-            live.principal.grant_epoch !== current.principal.grant_epoch) throw new ServeError("error", "authority changed during request; retry");
-      }
-      postSourceEpoch = after.sourceEpoch;
+      before = readGateEpochs(live.db, {
+        includeClaims: tool === "query_entities",
+        includeCanon: isReadOnlyTool(tool),
+        captureToken: (bound || live.principal.kind === "owner") && isReadOnlyTool(tool),
+      });
+      served = run({ ctx: live, at, ...(before.claimsEpoch === null ? {} : { claimsEpoch: before.claimsEpoch }) });
     } catch (error) {
-      failed(live, tool, args, at, audit_id, error);
+      failed(live, tool, args, at, finishAudit, error);
     }
-    return envelopeOf<T, C, V, Q>(live, tool, args, at, audit_id, served, contract, postSourceEpoch);
+    return publishV1<T, C, V, Q>(ctx, entered, tool, args, at, served, contract, before, false);
   } finally {
     live.requestCanon?.clear();
   }
@@ -704,49 +1026,38 @@ async function gatedAsync<T, C extends ResponseContract, V = T | null, Q extends
   contract: C,
 ): Promise<ResponseEnvelope<T, C, V, Q>> {
   const at = new Date().toISOString();
-  const { live, audit_id } = enter(ctx, tool, args, at);
+  const entered = enter(ctx, tool, args, at);
+  const { live, finishAudit, bound } = entered;
   try {
   if (contract === ENVELOPE_V2_SCHEMA) {
     try {
       const served = await run({ ctx: live, at });
-      return live.db.transaction(() => {
-        assertPublicationAuthority(ctx, live);
-        validatePublication(live, tool, served);
-        return envelopeOf<T, C, V, Q>(live, tool, args, at, audit_id, served, contract);
-      }).immediate();
+      const commitAsyncV2 = () =>
+        withReadPublication(live.db, () => withTableSnapshot(live.db, () => {
+          assertPublicationAuthority(ctx, live);
+          validatePublication(live, tool, served);
+          return envelopeOf<T, C, V, Q>(live, tool, args, at, finishAudit, served, contract);
+        }));
+      return live.principal.kind === "owner" && isReadOnlyTool(tool)
+        ? withCommittedAuditChanges(live.db, commitAsyncV2)
+        : commitAsyncV2();
     } catch (error) {
-      failed(live, tool, args, at, audit_id, error);
+      failed(live, tool, args, at, finishAudit, error);
     }
   }
-  const epochOpts = {
-    includeClaims: tool === "search" || tool === "context_packet",
-    includeCanon: isReadOnlyTool(tool),
-  };
-  const before = readGateEpochs(live.db, epochOpts);
   let served: Served<T>;
-  let postSourceEpoch: number;
+  let before: GateEpochs;
   try {
-    served = await run({ ctx: live, at });
-    const after = readGateEpochs(live.db, epochOpts);
-    if (after.purgeEpoch !== before.purgeEpoch) throw new ServeError("held", "canon unavailable during purge recovery");
-    if (before.canonGeneration !== null && after.canonGeneration !== before.canonGeneration) throw new ServeError("held", "canon changed during request; retry");
-    if (before.sourceEpoch !== after.sourceEpoch) throw new ServeError("error", "source authorization changed during request; retry");
-    // Async reads may overlap grant changes. Refuse the entire result rather
-    // than returning a packet assembled under withdrawn authority.
-    if (before.claimsEpoch !== null && after.claimsEpoch !== before.claimsEpoch) {
-      throw new ServeError("error", "memory changed during request; retry");
-    }
-    const current = liveContext(ctx);
-    if (current === null) throw new ServeError("unknown_agent", "unknown agent");
-    if (live.principal.kind === "agent" && current.principal.kind === "agent" &&
-        live.principal.grant_epoch !== current.principal.grant_epoch) {
-      throw new ServeError("error", "authority changed during request; retry");
-    }
-    postSourceEpoch = after.sourceEpoch;
+    before = readGateEpochs(live.db, {
+      includeClaims: tool === "search" || tool === "context_packet",
+      includeCanon: isReadOnlyTool(tool),
+      captureToken: (bound || live.principal.kind === "owner") && isReadOnlyTool(tool),
+    });
+    served = await run({ ctx: live, at, ...(before.claimsEpoch === null ? {} : { claimsEpoch: before.claimsEpoch }) });
   } catch (error) {
-    failed(live, tool, args, at, audit_id, error);
+    failed(live, tool, args, at, finishAudit, error);
   }
-  return envelopeOf<T, C, V, Q>(live, tool, args, at, audit_id, served, contract, postSourceEpoch);
+  return publishV1<T, C, V, Q>(ctx, entered, tool, args, at, served, contract, before, true);
   } finally {
     live.requestCanon?.clear();
   }

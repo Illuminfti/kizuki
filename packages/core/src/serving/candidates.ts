@@ -1,4 +1,4 @@
-import { currentSemanticNomination, type RetrievalDomain } from "./retrieval-domain";
+import { filterCurrentSemanticNominations, type RetrievalDomain } from "./retrieval-domain";
 import { canonBlockV2 } from "./v2/packet-render";
 import { denyClassesOf } from "../agents";
 import { searchableText, servedTextMatcher } from "./search-match";
@@ -21,12 +21,14 @@ import type { SearchOptions } from "../search/query";
 import { compareText } from "../util/order";
 import { stringArray } from "../vault/pages";
 import type { CanonPage } from "../vault/pages";
+import { registerServingCacheTrimmer } from "./cache-registry";
 import {
   canonChunk,
   createPageReadAccess,
   eligible,
   excerptOf,
   loadCanon,
+  ownerDbStamp,
   pageDecision,
 } from "./canon";
 import { CanonAccessPhase } from "./canon-access";
@@ -38,13 +40,13 @@ import {
   createSourceGrantLookup,
   currentQuotedSourcesBatch,
   quotedChunk,
+  WITHHELD_SCAN_BOUND,
 } from "./ledger";
 import type { SourceGrantLookup } from "../ledger/source-grants";
 import { MAX_RETRIEVAL_LIMIT } from "../contracts/retrieval";
 import { blockquote, oneLine, redactorOf, stripInvisible } from "./redact";
 import type { Redactor } from "./redact";
 import { eventsCitedByPages } from "./dedupe";
-import { WITHHELD_SCAN_BOUND } from "./query-events";
 import { retrievalCandidates, retrievalGraphCandidates } from "./retrieval";
 import { CallDecisions, requiresClassScopedGraph } from "./graph-scope";
 import type { PacketSection, SessionSection } from "./sections";
@@ -220,6 +222,24 @@ function loadWorkingClaims(db: Database, wanted: string[] | undefined, reader: R
   return out;
 }
 
+let ownerKeyedClaimsCache = new WeakMap<Database, { stamp: string; hasKeyed: boolean }>();
+registerServingCacheTrimmer(() => {
+  ownerKeyedClaimsCache = new WeakMap();
+});
+
+/** Owner-only fast check: false only when zero rows in `claims` have a non-null `claim_key`. */
+export function ownerHasKeyedClaims(ctx: ServeContext): boolean {
+  if (ctx.principal.kind !== "owner" || ctx.selection !== undefined) return true;
+  const stamp = ownerDbStamp(ctx.db);
+  if (stamp !== null) {
+    const cached = ownerKeyedClaimsCache.get(ctx.db);
+    if (cached !== undefined && cached.stamp === stamp) return cached.hasKeyed;
+  }
+  const hasKeyed = ctx.db.query("SELECT 1 FROM claims WHERE claim_key IS NOT NULL LIMIT 1").get() !== null;
+  if (stamp !== null) ownerKeyedClaimsCache.set(ctx.db, { stamp, hasKeyed });
+  return hasKeyed;
+}
+
 export function loadSubjectConflicts(db: Database, wanted: string[] | undefined, canRead: (claim: Claim) => boolean, scope?: ClaimReadScope) {
   if (wanted === undefined || wanted.length === 0) {
     return listLiveConflicts(db, { limit: 8, canRead, ...(scope === undefined ? {} : { scope }) });
@@ -344,7 +364,7 @@ export async function collectPieces(
       ...(request.types === undefined ? {} : { types: request.types }),
     }, { canon: CANON_EXCERPT });
   const index = loadCanon(ctx);
-  const grantOf = createSourceGrantLookup(ctx.db);
+  let grantOf = createSourceGrantLookup(ctx.db);
   const readAccess = createPageReadAccess(index, grant, grantOf);
   const pieces: Piece[] = [];
   const packed = new Set<string>();
@@ -355,24 +375,20 @@ export async function collectPieces(
   const decisions = new CallDecisions(index, grant);
   const localPageDecisions = new Map<string, ReturnType<typeof pageDecision>>();
   if (request.include.includes("canon")) {
+    let phaseAccess: CanonAccessPhase | undefined;
     const decisionFor = (page: CanonPage): ReturnType<typeof pageDecision> => {
       const known = localPageDecisions.get(page.id);
       if (known !== undefined) return known;
-      const decided = pageDecision(index, grant, page, readAccess);
+      const decided = phaseAccess !== undefined
+        ? phaseAccess.decision(page)
+        : pageDecision(index, grant, page, readAccess);
       localPageDecisions.set(page.id, decided);
       return decided;
     };
-    const fromPort: CanonPage[] = nominated.ids.flatMap((id) => {
-      const page = id.startsWith("page:") ? index.byId.get(bareRetrievalId(id)) : undefined;
-      if (page === undefined) return [];
-      if ("semantic" in nominated && nominated.semantic !== undefined && !currentSemanticNomination(ctx, index, nominated.semantic, id)) return [];
-      if (request.subjects !== undefined && !stringArray(page.data["subjects"]).some((id) => request.subjects!.includes(id))) return [];
-      return [page];
-    });
     const candidates: CanonPage[] = [];
     if (request.query !== undefined) {
-      const access = new CanonAccessPhase(index, grant);
-      const { canonIds } = cachedSearchCanonScope(index, grant, access);
+      phaseAccess = new CanonAccessPhase(index, grant);
+      const { canonIds } = cachedSearchCanonScope(index, grant, phaseAccess);
       const opts = {
         ...(ctx.selection === undefined ? {} : { selection: ctx.selection }),
       scope: "canon",
@@ -401,6 +417,28 @@ export async function collectPieces(
       // anything matched at all is decided once the whole packet is known.
       if (found.degraded.includes(RELAXED_LABEL)) nominated.degraded.push(RELAXED_LABEL);
     }
+    const semanticDomain = "semantic" in nominated ? nominated.semantic : undefined;
+    const verifiedSemantic = semanticDomain === undefined
+      ? undefined
+      : phaseAccess === undefined || !phaseAccess.appliesTo(index, semanticDomain.grant)
+        ? filterCurrentSemanticNominations(ctx, index, semanticDomain, nominated.ids, readAccess, grantOf)
+        : phaseAccess.runBatch(() =>
+            filterCurrentSemanticNominations(
+              ctx,
+              index,
+              semanticDomain,
+              nominated.ids,
+              { evidence: (candidate) => phaseAccess!.evidence(candidate), grantOf: phaseAccess!.grantOf },
+              phaseAccess!.grantOf,
+            ),
+          );
+    const fromPort: CanonPage[] = nominated.ids.flatMap((id) => {
+      const page = id.startsWith("page:") ? index.byId.get(bareRetrievalId(id)) : undefined;
+      if (page === undefined) return [];
+      if (verifiedSemantic !== undefined && !verifiedSemantic.has(id)) return [];
+      if (request.subjects !== undefined && !stringArray(page.data["subjects"]).some((id) => request.subjects!.includes(id))) return [];
+      return [page];
+    });
     // Keywords may use an engine's fuzzy match. Question candidates still
     // need the floor's content coverage; port text is never evidence.
     if (request.query === undefined || !isQuestionQuery(request.query)) candidates.push(...fromPort);
@@ -425,26 +463,30 @@ export async function collectPieces(
     const matcher = request.query === undefined || ctx.principal.kind === "owner"
       ? undefined : servedTextMatcher(request.query);
     try {
-      for (const page of candidates) {
-        if (packed.has(page.id) || !eligible(page)) continue;
-        const decision = decisionFor(page);
-        if (!decision.allow) continue;
-        if (matcher !== undefined) {
-          const title = typeof page.data["title"] === "string" ? page.data["title"] : "";
-          if (!(nominated.ids.includes(`page:${page.id}`) && currentSemanticNomination(ctx, index, "semantic" in nominated ? nominated.semantic : undefined, `page:${page.id}`)) && !matcher.matches(searchableText(title, undefined, ctx.servingSecrets), searchableText(page.body, CANON_EXCERPT, ctx.servingSecrets))) continue;
+      const packCandidates = (): void => {
+        for (const page of candidates) {
+          if (packed.has(page.id) || !eligible(page)) continue;
+          const decision = decisionFor(page);
+          if (!decision.allow) continue;
+          if (matcher !== undefined) {
+            const title = typeof page.data["title"] === "string" ? page.data["title"] : "";
+            if (verifiedSemantic?.has(`page:${page.id}`) !== true && !matcher.matches(searchableText(title, undefined, ctx.servingSecrets), searchableText(page.body, CANON_EXCERPT, ctx.servingSecrets))) continue;
+          }
+          if (queryPages.has(page.id)) queryMatched = true;
+          packed.add(page.id);
+          const { excerpt, truncated } = excerptOf(page.body, CANON_EXCERPT, ctx);
+          const chunk = canonChunk(index, page, decision, excerpt, truncated, true);
+          pieces.push({
+            section: "canon",
+            heading: pageHeading(chunk, "## canon"),
+            block: canonBlock(chunk, redactorOf(ctx)),
+            canon: chunk,
+            canonHash: page.contentHash,
+          });
         }
-        if (queryPages.has(page.id)) queryMatched = true;
-        packed.add(page.id);
-        const { excerpt, truncated } = excerptOf(page.body, CANON_EXCERPT, ctx);
-        const chunk = canonChunk(index, page, decision, excerpt, truncated, true);
-        pieces.push({
-          section: "canon",
-          heading: pageHeading(chunk, "## canon"),
-          block: canonBlock(chunk, redactorOf(ctx)),
-          canon: chunk,
-          canonHash: page.contentHash,
-        });
-      }
+      };
+      if (phaseAccess !== undefined) phaseAccess.runBatch(packCandidates);
+      else packCandidates();
     } finally {
       matcher?.close();
     }
@@ -477,6 +519,7 @@ export async function collectPieces(
     }
     const liveIndex = awaitedPort ? loadCanon(ctx) : index;
     const liveReadAccess = awaitedPort ? createPageReadAccess(liveIndex, grant) : readAccess;
+    if (awaitedPort) grantOf = createSourceGrantLookup(ctx.db);
     let localScope: ReturnType<typeof decisions.graphScope> | undefined;
     let added = 0;
     const consider = (targetId: string): void => {
@@ -579,7 +622,7 @@ export async function collectPieces(
       });
     }
     const events = [...matched, ...recent];
-    const cited = eventsCitedByPages(
+    const cited = index === null ? new Set<string>() : eventsCitedByPages(
       pieces.flatMap(piece => piece.canon === undefined ? [] : index.byId.get(piece.canon.page_id) ?? []),
       events.map(chunk => chunk.event_id),
     );
@@ -594,9 +637,9 @@ export async function collectPieces(
     }
   }
 
-  if (request.include.includes("claims")) {
+  if (request.include.includes("claims") && ownerHasKeyedClaims(ctx)) {
     const wanted = request.subjects;
-    const reader = claimReader(ctx.db, grant, { owner: ctx.principal.kind === "owner", purpose: ctx.sourcePurpose ?? "recall" }, ctx.selection);
+    const reader = claimReader(ctx.db, grant, { owner: ctx.principal.kind === "owner", purpose: ctx.sourcePurpose ?? "recall", grantOf }, ctx.selection);
     const live = loadWorkingClaims(ctx.db, wanted, reader, request.query);
     for (const claim of live) {
       pieces.push({

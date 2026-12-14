@@ -1,11 +1,11 @@
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { OWNER } from "../../src/agents";
 import { getClaim, insertClaim, markClaimReverted } from "../../src/claims/store";
 import type { RetrievalDoc } from "../../src/contracts/retrieval";
-import { accept, liveEventIds, readLiveEvent, replayLive } from "../../src/ledger/ledger";
+import { accept, liveEventIds, readLiveEvent, recordNativeCorrectionEvent, replayLive } from "../../src/ledger/ledger";
 import { registerConnection } from "../../src/ledger/connections";
-import { bindLocalSourcePort, isLocalSourcePort, setSourceGrant, sourcePolicyEpoch } from "../../src/ledger/source-grants";
+import { bindLocalSourcePort, bindSourceJudgePort, isLocalSourcePort, setSourceGrant, sourcePolicyEpoch } from "../../src/ledger/source-grants";
 import { sourceStoreStatuses } from "../../src/ledger/source-stores";
 import { readRetrievalDocuments, rebuildRetrieval } from "../../src/retrieval/rebuild";
 import { claimReader } from "../../src/serving/claims";
@@ -236,4 +236,112 @@ test("acknowledged rebuild cancellation retains same-snapshot progress and relea
   expect(snapshots).toHaveLength(2);
   expect(snapshots[0]).toMatch(/^[a-f0-9]{64}$/);
   expect(snapshots[1]).toBe(snapshots[0]);
+});
+
+const derivePolicy = {
+  purposes: ["capture", "recall", "derive"], allowed_fields: ["text", "subjects", "attachments", "metadata"],
+  retention: "persistent_owned_until_revoked", egress: "local_only", sensitivity_floor: "private",
+};
+function enroll(f: CanonFixture): string {
+  const source = ulid();
+  registerConnection(f.db, "fixture", source);
+  setSourceGrant(f.db, { source_key: source, expected_revision: 0, operation_id: "grant-" + source, policy: derivePolicy });
+  return source;
+}
+function correction(f: CanonFixture): string {
+  return recordNativeCorrectionEvent(f.db, {
+    ...validEvent(), connector_id: "kizuki.owner", source_record_id: "native-note", text: "Owner correction.",
+  }, "a".repeat(64)).event_id;
+}
+const judge = { model_endpoint: "https://judge.example.test/v1/systemone", model: "fixture" };
+
+test("rebuild admission batches distinct evidence across checks without holding a transaction over the port", async () => {
+  const f = fixture();
+  const a = enroll(f), b = enroll(f);
+  const ids = Array.from({ length: 503 }, (_, i) =>
+    capture(f, "record-" + i, i + 1, false, false, i % 2 ? a : b));
+  const claim = await storeClaim(f.db, ids[0]!, { provenance: [ids[0]!, ids[500]!, ids[502]!] });
+  const port = bindLocalSourcePort(new SettlementPort(), { store_id: "local:batched" });
+  let checks = 0;
+  port.rebuildFromDocuments = async (docs: readonly RetrievalDoc[], options?: { assertCurrent?: () => void }) => {
+    expect(f.db.inTransaction).toBe(false);
+    options!.assertCurrent!();
+    checks++;
+    await port.upsert(docs);
+    options!.assertCurrent!();
+    checks++;
+    expect(f.db.inTransaction).toBe(false);
+  };
+  const query = spyOn(f.db, "query");
+  try {
+    const report = await rebuildRetrieval(f.db, f.vault, port);
+    expect(checks).toBe(2);
+    expect(report.documents).toBe(ids.length + 1);
+    expect(port.docs.get("claim:" + claim.claim_id)?.provenance).toEqual(claim.provenance);
+    for (const id of ids) expect(port.docs.has("event:" + id)).toBe(true);
+    // Admission, two port checks and settlement each get a fresh policy view.
+    // The number of epoch probes and event lookups must not grow per document.
+    const probes = query.mock.calls.filter(([sql]) => sql.includes("max(sequence)") && sql.includes("source_grant_receipts"));
+    const meta = query.mock.calls.filter(([sql]) => sql.includes("has_attachments") && sql.includes("source_event_bindings"));
+    expect(probes.length).toBeLessThan(32);
+    expect(meta.length).toBeLessThan(32);
+  } finally { query.mockRestore(); }
+}, 30_000);
+
+test("rebuild admission distinguishes historical evidence, native corrections and a new managed epoch", async () => {
+  const f = fixture();
+  const legacy = capture(f, "historical", 1);
+  const native = correction(f);
+  const judged = bindSourceJudgePort(new SettlementPort(), judge);
+  await expect(rebuildRetrieval(f.db, f.vault, judged)).rejects.toThrow("source_access_denied");
+  expect(judged.docs.size).toBe(0);
+  const port = bindLocalSourcePort(new SettlementPort(), { store_id: "local:transition" });
+  port.afterPublish = () => { enroll(f); };
+  await expect(rebuildRetrieval(f.db, f.vault, port)).rejects.toThrow("source authorization changed");
+  expect(port.removed).toEqual([["event:" + legacy]]);
+  expect([...port.docs.keys()]).toEqual(["event:" + native]);
+  await expect(rebuildRetrieval(f.db, f.vault, port)).rejects.toThrow("source_access_denied");
+});
+
+test("rebuild admission renews port authority even when every revision and the policy epoch match", async () => {
+  const f = fixture();
+  const a = enroll(f);
+  const event = capture(f, "managed", 1, false, false, a);
+  const native = correction(f);
+  const claim = await storeClaim(f.db, event, { provenance: [native, event] });
+  const epoch = sourcePolicyEpoch(f.db);
+  const port = bindLocalSourcePort(new SettlementPort(), { store_id: "local:recheck" });
+  let rejected = false;
+  port.rebuildFromDocuments = async (docs: readonly RetrievalDoc[], options?: { assertCurrent?: () => void }) => {
+    options!.assertCurrent!();
+    await port.upsert(docs);
+    bindSourceJudgePort(port, judge);
+    expect(() => options!.assertCurrent!()).toThrow("source authorization changed");
+    rejected = true;
+  };
+  await expect(rebuildRetrieval(f.db, f.vault, port)).rejects.toThrow("source authorization changed");
+  expect(rejected).toBe(true);
+  expect(sourcePolicyEpoch(f.db)).toBe(epoch);
+  expect(port.removed).toEqual([["claim:" + claim.claim_id, "event:" + event]]);
+  expect(port.checked).toEqual(port.removed);
+  expect([...port.docs.keys()]).toEqual(["event:" + native]);
+});
+
+test("rebuild admission keeps empty optional fields, withholds populated fields and rejects a corrupt grant", async () => {
+  const f = fixture();
+  const source = enroll(f);
+  const withheld = capture(f, "populated", 1, false, false, source);
+  const empty = accept(f.db, { ...validEvent(), source_record_id: "empty", subjects: [], attachments: [], metadata: {} },
+    { source: { source_key: source, expected_revision: 1 } });
+  if (empty.status !== "stored") throw new Error("empty fixture was refused");
+  const port = bindLocalSourcePort(new SettlementPort(), { store_id: "local:fields" });
+  port.afterPublish = () => {
+    setSourceGrant(f.db, { source_key: source, expected_revision: 1, operation_id: "restrict",
+      policy: { ...derivePolicy, allowed_fields: ["text"] } });
+  };
+  await expect(rebuildRetrieval(f.db, f.vault, port)).rejects.toThrow("source authorization changed");
+  expect(port.removed).toEqual([["event:" + withheld]]);
+  expect([...port.docs.keys()]).toEqual(["event:" + empty.event.event_id]);
+  f.db.query("UPDATE source_grants SET policy_digest=? WHERE source_key=?").run("0".repeat(64), source);
+  await expect(rebuildRetrieval(f.db, f.vault, port)).rejects.toThrow("source_policy_corrupt");
 });

@@ -4,7 +4,7 @@ import type { HeaderField } from "./mime/headers";
 import { decodeHeaderText } from "./mime/parse";
 import { MAX_DISPLAY_NAME_CHARS, MAX_SUBJECTS, stripControls } from "./text";
 
-/** Splits an address list on commas that are not inside quotes or brackets. */
+/** Splits an address list on top-level commas outside quotes, brackets, comments, and groups. */
 export function splitAddressList(value: string): string[] {
   const entries: string[] = [];
   let current = "";
@@ -12,91 +12,61 @@ export function splitAddressList(value: string): string[] {
   let angle = false;
   let comment = 0;
   let group = false;
-  for (const character of value) {
+  for (const ch of value) {
     if (quoted) {
-      current += character;
-      if (character === '"') quoted = false;
+      current += ch;
+      if (ch === '"') quoted = false;
       continue;
     }
     if (group) {
-      // Everything from `Team:` to the closing `;` is a group, not a mailbox.
-      if (character === ";") group = false;
+      if (ch === ";") group = false;
       continue;
     }
-    if (character === '"') {
+    if (ch === '"') {
       quoted = true;
-      current += character;
+      current += ch;
       continue;
     }
-    if (character === "(") comment += 1;
-    if (character === ")" && comment > 0) comment -= 1;
-    if (character === "<") angle = true;
-    if (character === ">") angle = false;
-    if (character === ":" && !angle && comment === 0) {
+    if (ch === "(") comment += 1;
+    if (ch === ")" && comment > 0) comment -= 1;
+    if (ch === "<") angle = true;
+    if (ch === ">") angle = false;
+    if (ch === ":" && !angle && comment === 0) {
       group = true;
       current = "";
       continue;
     }
-    if (character === "," && !angle && comment === 0) {
+    if (ch === "," && !angle && comment === 0) {
       entries.push(current);
       current = "";
       continue;
     }
-    current += character;
+    current += ch;
   }
   entries.push(current);
-  return entries
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
+  return entries.map((entry) => entry.trim()).filter((entry) => entry.length > 0);
 }
 
-interface ParsedAddress {
-  address: string;
-  phrase: string;
-}
-
-/**
- * A control character is stripped out of a display name but must never be
- * carried into a subject id: two identities that render alike in a terminal
- * would become two rows the owner cannot tell apart.
- */
-function hasControlCharacter(value: string): boolean {
-  for (const character of value) {
-    const code = character.codePointAt(0) ?? 0;
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
-}
-
-function parseAddress(
-  entry: string,
-  fallbacks: string[],
-): ParsedAddress | null {
+function parseAddress(entry: string, fallbacks: string[]): { address: string; phrase: string } | null {
   const angle = /<([^>]*)>/.exec(entry);
   const address = (angle === null ? entry : (angle[1] ?? "")).trim();
+  // Reject control chars in addresses rather than stripping so distinct rows never render alike.
   if (
     address.split("@").length !== 2 ||
     /\s/.test(address) ||
-    hasControlCharacter(address) ||
+    /[\x00-\x1f\x7f]/.test(address) ||
     address.length < 3
   ) {
     return null;
   }
-  const rawPhrase =
-    angle === null ? "" : entry.slice(0, angle.index).replace(/"/g, "").trim();
+  const rawPhrase = angle === null ? "" : entry.slice(0, angle.index).replace(/"/g, "").trim();
   return {
     address,
-    phrase: stripControls(
-      decodeHeaderText(rawPhrase, fallbacks),
-      MAX_DISPLAY_NAME_CHARS,
-    ),
+    phrase: stripControls(decodeHeaderText(rawPhrase, fallbacks), MAX_DISPLAY_NAME_CHARS),
   };
 }
 
-export function collectSubjects(
-  fields: HeaderField[],
-  fallbacks: string[],
-): SubjectRef[] {
+export function collectSubjects(fields: HeaderField[], fallbacks: string[]): SubjectRef[] {
   const subjects: SubjectRef[] = [];
   const seen = new Set<string>();
   const add = (header: string, role: "from" | "to"): void => {

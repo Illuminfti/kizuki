@@ -290,4 +290,18 @@ describe("the jsonl reader", () => {
       /cannot open/,
     );
   });
+
+  test("closing a JSONL source twice is idempotent and negative offsets are refused", () => {
+    const path = jsonlAt("close-twice.jsonl", '{"a":1}\n');
+    const source = openJsonlSource(path);
+    expect(() => source.read(-1n, 10)).toThrow(/out of range/);
+    source.close();
+    expect(() => source.close()).not.toThrow();
+  });
+
+  test("openSqliteSource refuses an invalid table identifier before opening the path", () => {
+    expect(() => openSqliteSource(join(root, "never-opened.db"), "bad;DROP TABLE x")).toThrow(
+      /unusable identifier/,
+    );
+  });
 });

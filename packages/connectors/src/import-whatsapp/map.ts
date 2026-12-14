@@ -1,29 +1,19 @@
 import type { AttachmentRef, CaptureEventInput } from "@kizuki/core";
 import { resolveSensitivity } from "../sensitivity";
 import type { SensitivityPolicy } from "../sensitivity";
+import { sha256Hex } from "../source-id";
 import { mediaTypeFor, subjectName, subjectSlug } from "../util";
 import { localToUtc } from "./dates";
 import type { DateOrder } from "./dates";
 import { splitWhatsAppMessages } from "./grammar";
-import type { ParsedWhatsAppMessage } from "./grammar";
 import { detectMedia } from "./media";
 import type { MediaLookup } from "./media";
 
 export const WHATSAPP_IMPORT_CONNECTOR_ID = "kizuki.import-whatsapp" as const;
-
-/**
- * A personal chat, and an export cannot tell a group from a direct
- * conversation, so the stricter label wins. Nothing in a chat export is
- * public, so the floor is the label a shared reading list would get.
- */
-export const WHATSAPP_SENSITIVITY: SensitivityPolicy = {
-  default_sensitivity: "private",
-  sensitivity_floor: "personal",
-};
+export const WHATSAPP_SENSITIVITY: SensitivityPolicy = { default_sensitivity: "private", sensitivity_floor: "personal" };
 
 export interface WhatsAppParseOptions {
   date_order?: DateOrder;
-  /** Already resolved to a zone name or a fixed offset. */
   timezone: string;
   self?: string;
   chat: string;
@@ -31,70 +21,20 @@ export interface WhatsAppParseOptions {
   media: MediaLookup;
 }
 
-function digest(value: string, length: number): string {
-  return new Bun.CryptoHasher("sha256")
-    .update(value)
-    .digest("hex")
-    .slice(0, length);
-}
+const subjectIdFor = (namespace: string, name: string): string => `${namespace}:${subjectSlug(name)}`;
 
-/**
- * One segment after the namespace, so the handle a subject id yields is the
- * name a person would read and the id is one an owner can type into a purge.
- * A slug is lossy — that is what makes it readable — so two display names that
- * shorten to one handle are one subject, and an export carries nothing else to
- * tell them apart. The README says so.
- */
-function subjectIdFor(namespace: string, name: string): string {
-  return `${namespace}:${subjectSlug(name)}`;
-}
-
-/**
- * `whatsapp:self` is the owner: an export names every participant by whatever
- * they set on their own profile, so which of those names is the owner's comes
- * from configuration rather than from the file. An ordinary slug of `self`
- * would mint that reserved id, so any other such name is filed under
- * `whatsapp:participant:` plus a digest of the normalized display name — a
- * colon namespace no slug can produce, and distinct for `self` and `Self!`.
- */
 function senderSubjectId(sender: string, self: string | undefined): string {
   if (self !== undefined && sender === self) return "whatsapp:self";
   if (subjectSlug(sender) !== "self") return subjectIdFor("whatsapp", sender);
-  return `whatsapp:participant:${digest(subjectName(sender), 16)}`;
+  return `whatsapp:participant:${sha256Hex(subjectName(sender)).slice(0, 16)}`;
 }
 
-/**
- * There are no message ids in an export, so identity is content-derived:
- * stable across exports whatever the position, and different for a message
- * edited between two exports, which is a new version rather than a deletion.
- */
-function sourceRecordId(
-  message: ParsedWhatsAppMessage,
-  occurrence: number,
-): string {
-  return `${message.local_timestamp}/${digest(`${message.sender}\n${message.text}`, 16)}/${occurrence}`;
-}
-
-async function attachmentFor(
-  filename: string,
-  media: MediaLookup,
-): Promise<AttachmentRef[]> {
+async function attachmentFor(filename: string, media: MediaLookup): Promise<AttachmentRef[]> {
   const found = await media(filename);
-  if (found === null) return [];
-  return [
-    {
-      attachment_id: filename,
-      media_type: mediaTypeFor(filename),
-      filename,
-      byte_size: found.byte_size,
-    },
-  ];
+  return found === null ? [] : [{ attachment_id: filename, media_type: mediaTypeFor(filename), filename, byte_size: found.byte_size }];
 }
 
-export async function parseWhatsAppExport(
-  text: string,
-  opts: WhatsAppParseOptions,
-): Promise<CaptureEventInput[]> {
+export async function parseWhatsAppExport(text: string, opts: WhatsAppParseOptions): Promise<CaptureEventInput[]> {
   const { messages } = splitWhatsAppMessages(text, opts.date_order);
   const chat = subjectName(opts.chat);
   const selfName = opts.self === undefined ? "" : subjectName(opts.self);
@@ -110,45 +50,28 @@ export async function parseWhatsAppExport(
 
     const media = detectMedia(message.text);
     const filename = media?.filename ?? null;
-    const attachments =
-      media?.kind === "file" && filename !== null
-        ? await attachmentFor(filename, opts.media)
-        : [];
-    const senderId = senderSubjectId(message.sender, self);
+    const attachments = media?.kind === "file" && filename !== null ? await attachmentFor(filename, opts.media) : [];
 
     events.push({
       schema: "kizuki.event/v1",
       connector_id: WHATSAPP_IMPORT_CONNECTOR_ID,
-      source_record_id: sourceRecordId(message, occurrence),
+      source_record_id: `${message.local_timestamp}/${sha256Hex(`${message.sender}\n${message.text}`).slice(0, 16)}/${occurrence}`,
       kind: "message",
       occurred_at: localToUtc(message.local_timestamp, opts.timezone),
       observed_at: opts.observed_at,
       text: message.text,
       subjects: [
-        {
-          subject_id: senderId,
-          role: "from",
-          display_name: message.sender,
-        },
-        {
-          subject_id: subjectIdFor("whatsapp:chat", chat),
-          role: "about",
-          display_name: chat,
-        },
+        { subject_id: senderSubjectId(message.sender, self), role: "from", display_name: message.sender },
+        { subject_id: subjectIdFor("whatsapp:chat", chat), role: "about", display_name: chat },
       ],
       sensitivity_hint,
       deleted: false,
       attachments,
       metadata: {
-        chat,
-        sender: message.sender,
-        local_timestamp: message.local_timestamp,
-        timezone: opts.timezone,
-        media: media?.kind ?? null,
-        filename,
+        chat, sender: message.sender, local_timestamp: message.local_timestamp,
+        timezone: opts.timezone, media: media?.kind ?? null, filename,
       },
     });
   }
-
   return events;
 }

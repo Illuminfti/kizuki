@@ -119,9 +119,85 @@ export function chunkDocument(
   return chunks;
 }
 
+// Only the built-in UTF-8 byte counter is additive across Unicode scalars.
+// Opaque counters still measure complete spans, including all separators.
+function byteChunks(text: string, size: number, overlap: number, maxChunks: number): string[] {
+  const chunks: string[] = [];
+  const ascii = Buffer.byteLength(text) === text.length;
+  for (let start = 0; start < text.length; ) {
+    if (chunks.length >= maxChunks) throw new ChunkLimitError(maxChunks);
+    let end = start;
+    if (ascii) {
+      end = Math.min(text.length, start + size);
+    } else {
+      let left = size;
+      while (end < text.length) {
+        const point = text.codePointAt(end)!;
+        left -= utf8Cost(point);
+        if (left < 0) break;
+        end += point > 0xffff ? 2 : 1;
+      }
+    }
+    if (end === start) throw new PortError("budget_exhausted", "one character exceeds the embedding chunk budget", false);
+    if (end === text.length) { chunks.push(text.slice(start).trim()); break; }
+
+    // All ECMAScript whitespace is in the BMP. Do not select the very
+    // first character as a preferred cut, even if it is whitespace.
+    const first = start + (ascii || text.codePointAt(start)! <= 0xffff ? 1 : 2);
+    let at = end;
+    while (at > first && !whiteAt(text, at - 1)) at--;
+    const boundary = at > first;
+    if (boundary) end = at;
+    chunks.push(text.slice(start, end).trim());
+
+    // Find the longest complete suffix within the overlap while guaranteeing
+    // at least one scalar of progress.
+    let next = end;
+    if (ascii) {
+      next = Math.max(first, end - overlap);
+    } else {
+      let left = overlap;
+      while (next > first && left > 0) {
+        let prev = next - 1;
+        const tail = text.charCodeAt(prev);
+        if (tail >= 0xdc00 && tail <= 0xdfff && prev > first &&
+            text.codePointAt(prev - 1)! > 0xffff) prev--;
+        left -= utf8Cost(text.codePointAt(prev)!);
+        if (left < 0) break;
+        next = prev;
+      }
+    }
+    if (boundary || whiteAt(text, start)) {
+      while (next < end && !whiteAt(text, next - 1)) next++;
+    }
+    start = next;
+  }
+  return chunks;
+}
+
+function utf8Cost(point: number): number {
+  return point < 0x80 ? 1 : point < 0x800 ? 2 : point <= 0xffff ? 3 : 4;
+}
+
+function whiteAt(text: string, index: number): boolean {
+  const c = text.charCodeAt(index);
+  return c === 32 || (c >= 9 && c <= 13) || (c >= 0x80 && /\s/u.test(text[index]!));
+}
+
+// The project types target ES2023. Only specialize on runtimes that
+// implement the standard, native UTF-16 validity check.
+function wellFormed(text: string & { isWellFormed?(): boolean }): boolean {
+  return text.isWellFormed?.() === true;
+}
+
 /** Count complete spans, including separators, and cut only at Unicode boundaries. */
 function tokenChunks(text: string, size: number, overlap: number, count: (text: string) => number, maxChunks: number): string[] {
   if (text.length === 0) return [""];
+  // Malformed UTF-16 must still use the full-span byte counter.
+  if (count === Buffer.byteLength && Number.isSafeInteger(size) && Number.isSafeInteger(overlap) &&
+      overlap >= 0 && wellFormed(text)) {
+    return byteChunks(text, size, overlap, maxChunks);
+  }
   const offsets = new Uint32Array(text.length + 1);
   let length = 0;
   let offset = 0;

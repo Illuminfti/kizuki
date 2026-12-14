@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added & Improved (2026-12-13)
+- **Batched retrieval, serving & scope resolution:** Eliminated N+1 SQLite scans and redundant `structuredClone`/`JSON.stringify` work across `retrieval-domain.ts`, `canon.ts`, `ledger.ts`, `search.ts`, `candidates.ts`, `publication.ts`, `chunks.ts`, `claims.ts`, and `native-store.ts` (6.88x faster domain verification / 694x fewer SQL queries, 4.42x faster scoped agent search, 25.9 ms warm ledger search, -65 to -90 MB peak RSS). Deleted dead `query-events.ts` and `ledgerHitSource`.
+- **Page-level canon citation consolidation on >100-claim overflow:** `citedSources` now consolidates live `gateRepresentatives` at the page level when per-claim representatives exceed `MAX_FRONTMATTER_ARRAY_ITEMS` (100), preserving every `(source_key, native, filled_fields)`, `origin`, `event_class`, overall `[earliest, latest]` `occurred_at`, and non-live/ended evidence without dropping ledger provenance.
+- **Hardened ledger state-file custody & `:memory:` bootstrap:** `readRegularStateFile` enforces `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, BigInt `fstatSync` post-read mutation detection, path-redacted `LedgerError` mapping, and left-to-right canonical containment blocking symlink + `..`, ancestor ping-pong loops, outside bounce-back, and raw `..` re-entry. `:memory:` opens use a verified `Database.deserialize` template cache (~75x faster). Source-canon erasure writes atomically with `O_CREAT | O_EXCL | O_NOFOLLOW` + `fsyncSync` + failure cleanup.
+- **Scoped MemT experiment isolation & connector hardening:** Required explicit domain and scope for `harness-sim` experiment recall, closed `InMemoryLedger` handle leaks, guarded `mediaTypeFor` and cursor `kinds` against prototype pollution, and sanitized connector health detail strings.
+- See [docs/release/2026-12-13-release-notes.md](docs/release/2026-12-13-release-notes.md) for full benchmarks and verification receipts.
+
 - Make session hooks require a scoped credential or explicit `--owner`, scrub
   every principal's output, bypass proxies on loopback, isolate fallback startup
   and environment, remove terminal controls, cap output at 64 KiB, and keep

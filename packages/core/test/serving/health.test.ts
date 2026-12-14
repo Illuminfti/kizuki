@@ -1,12 +1,22 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { OWNER, getAgent, initAgents } from "../../src/agents";
 import { openLedger } from "../../src/ledger/db";
+import { acceptInBatch, createAcceptBatchContext } from "../../src/ledger/ledger";
 import { readSqliteRuntime } from "../../src/ledger/runtime";
 import { bindSourceEvent, setSourceGrant, sourceCaptureAdmission } from "../../src/ledger/source-grants";
-import { serveHealth } from "../../src/serving/health";
+import { extractionDoctor } from "../../src/serve/doctor-extraction";
+import { advanceExtractCheckpoint } from "../../src/serve/extract-checkpoint";
+import { EXTRACT_BACKLOG_CAP } from "../../src/serve/types";
+import { serveHealth, type HealthV2Data } from "../../src/serving/health";
+import type { ServeContext } from "../../src/serving/types";
 import { servePropose } from "../../src/serving/propose";
-import { serveFixture } from "./helpers";
+import { validEvent } from "../fixtures";
+import { serveFixture, storeEvent } from "./helpers";
 import type { Fixture } from "./helpers";
+
+function healthV2(ctx: ServeContext): HealthV2Data {
+  return serveHealth(ctx, "kizuki.envelope/v2").data as unknown as HealthV2Data;
+}
 
 let fixture: Fixture;
 
@@ -68,6 +78,8 @@ describe("serveHealth", () => {
         retention: "persistent_owned_until_revoked", egress: "local_only", sensitivity_floor: "public" },
     });
     bindSourceEvent(fixture.db, fixture.events["public"]!, sourceCaptureAdmission(fixture.db, "fixture", fixture.sourceKey)!);
+    expect(healthV2(fixture.owner()).backlog.extract_events).toBe(0);
+    expect(healthV2(fixture.agent("reader-public")).backlog.extract_events).toBe(0);
     const data = serveHealth(fixture.agent("reader-public")).data;
     expect(data?.principal.kind).toBe("agent");
     expect(data?.principal.name).toBe("reader-public");
@@ -136,6 +148,94 @@ describe("serveHealth", () => {
     expect(data?.connections).toEqual([]);
     db.close();
   });
+
+  test("v2 follows the extract cursor even with no extraction receipts or staged batches", async () => {
+    const f = await serveFixture();
+    try {
+      const event = f.db.query<{ accepted_at: string; event_id: string }, [string]>(
+        "SELECT accepted_at, event_id FROM events WHERE event_id = ?",
+      ).get(f.events["public"]!)!;
+      const reader = f.agent("reader-public");
+      const advance = (id: string) => f.db.transaction(() =>
+        advanceExtractCheckpoint(f.db, "extract", `${event.accepted_at}\t${id}`),
+      ).immediate();
+
+      // A purged predecessor can leave a cursor at the same instant, just before this event.
+      advance("0".repeat(26));
+      expect(healthV2(reader).backlog.extract_events).toBe(1);
+      advance(event.event_id);
+      expect(healthV2(reader).backlog.extract_events).toBe(0);
+      const doctor = extractionDoctor(f.db, [], true);
+      expect(doctor.last_extracted_at).not.toBeNull();
+      const owner = healthV2(f.owner());
+      expect(owner.backlog.extract_events).toBe(doctor.backlog_events);
+      expect(owner.last_extracted_at).toBe(doctor.last_extracted_at);
+      expect(healthV2(reader).last_extracted_at).toBeNull();
+    } finally {
+      f.dispose();
+    }
+  });
+
+  test("v2 intersects extraction consent with the caller's readable events", async () => {
+    const f = await serveFixture();
+    try {
+      setSourceGrant(f.db, {
+        source_key: f.sourceKey, expected_revision: 0, operation_id: "health-extract",
+        policy: {
+          purposes: ["capture", "recall", "extract"],
+          allowed_fields: ["text", "subjects", "attachments", "metadata"],
+          retention: "persistent_owned_until_revoked", sensitivity_floor: "public",
+          egress: { model_endpoint: "https://fixture.invalid/v1", model: "fixture", external_retention: "provider_managed" },
+        },
+      });
+      const admission = sourceCaptureAdmission(f.db, "fixture", f.sourceKey)!;
+      bindSourceEvent(f.db, f.events["public"]!, admission);
+      const reader = f.agent("reader-public");
+      const visible = healthV2(reader);
+      expect(visible.backlog.extract_events).toBe(1);
+      for (const name of ["personal", "private", "unhinted"]) {
+        bindSourceEvent(f.db, f.events[name]!, admission);
+      }
+      expect(healthV2(reader)).toEqual(visible);
+      expect(healthV2(f.owner()).backlog.extract_events).toBe(4);
+      expect(healthV2(f.agent("reader-private")).backlog.extract_events).toBe(3);
+      expect(healthV2(f.agent("subjected")).backlog.extract_events).toBe(2);
+      expect(healthV2(f.agent("windowed")).backlog.extract_events).toBe(2);
+      expect(healthV2(f.agent("typed")).backlog.extract_events).toBe(0);
+      const selection = { source: { sourceKey: null, captureEventId: f.events["private"]! } };
+      expect(healthV2({ ...reader, selection }).backlog.extract_events).toBe(0);
+      expect(healthV2({ ...f.owner(), selection }).backlog.extract_events).toBe(1);
+    } finally {
+      f.dispose();
+    }
+  });
+
+  test("hidden events consume neither the v2 backlog cap nor its degradation threshold", async () => {
+    const f = await serveFixture();
+    try {
+      const { db } = f;
+      db.transaction(() => {
+        const batch = createAcceptBatchContext(db);
+        const input = { ...validEvent(), sensitivity_hint: "private" as const };
+        for (let i = 0; i < EXTRACT_BACKLOG_CAP; i++) {
+          const result = acceptInBatch(db, { ...input, source_record_id: `health-${i}` }, batch);
+          if (result.status !== "stored") throw new Error("failed to seed health backlog");
+        }
+      }).immediate();
+      storeEvent(db, "after-cap", "2026-03-01T00:00:00Z", "after cap", "person:ada", "public");
+      const owner = healthV2(f.owner());
+      expect(owner.backlog.extract_events).toBe(EXTRACT_BACKLOG_CAP);
+      expect(owner.counts.counts_capped).toBe(true);
+      expect(owner.degraded).toContain("extraction_backlog_high");
+      const reader = healthV2(f.agent("reader-public"));
+      expect(reader.backlog.extract_events).toBe(2);
+      expect(reader.counts.counts_capped).toBeUndefined();
+      expect(reader.degraded).not.toContain("extraction_backlog_high");
+      expect(reader.degraded).not.toContain("counts_capped");
+    } finally {
+      f.dispose();
+    }
+  }, 60_000);
 
   test("v2 system_health returns a redacted operational summary for scoped agents", () => {
     const envelope = serveHealth(fixture.agent("reader-personal"), "kizuki.envelope/v2");

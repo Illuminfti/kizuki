@@ -10,7 +10,7 @@ export interface WorldCliOp<Data extends WorldOpData = WorldOpData> {
   /** Bounds for the help schema. */
   readonly bounds: Readonly<Record<string, string>>;
   /** The complete world_view input for the options given, or null when they are not a valid call. */
-  buildInput(options: ReadonlyMap<string, string>): Record<string, unknown> | null;
+  buildInput(options: ReadonlyMap<string, string>): Record<string, unknown> | null | Promise<Record<string, unknown> | null>;
   render(data: Data, quoted?: readonly WorldQuotedEvidence[]): readonly string[];
   /** A hint for stderr that follows the output, when the answer warrants one. */
   notice?(data: Data): string | null;

@@ -95,12 +95,8 @@ function parseField(raw: string): unknown {
   try { return JSON.parse(raw); } catch { throw new EventRecordError(); }
 }
 
-/** Check serialized field bounds before parsing historical or duplicate rows. */
-export function eventFromRow(row: EventRow, db: Database, format: "legacy"): LegacyEventRecord;
-export function eventFromRow(row: EventRow, db: Database, format?: "current"): CaptureEvent;
-export function eventFromRow(row: EventRow, db: Database, format: "legacy" | "current" = "current"): LegacyEventRecord | CaptureEvent {
-  if ((row.deleted !== 0 && row.deleted !== 1) || !isRfc3339(row.accepted_at) || row.accepted_at.length > EVENT_LIMITS.timestampBytes) throw new EventRecordError();
-  const raw = {
+function eventFields(row: EventRow, format: "legacy" | "current") {
+  return {
     schema: EVENT_SCHEMA, event_id: row.event_id, connector_id: row.connector_id,
     source_record_id: row.source_record_id, kind: row.kind,
     occurred_at: row.occurred_at, observed_at: row.observed_at, text: row.text,
@@ -114,13 +110,22 @@ export function eventFromRow(row: EventRow, db: Database, format: "legacy" | "cu
       origin_binding: row.origin_binding,
     }),
   };
-  if (format === "legacy") return parseEventRecord(raw, "legacy");
+}
+
+/** Check serialized field bounds before parsing historical or duplicate rows. */
+export function eventFromRow(row: EventRow, db: Database, format: "legacy"): LegacyEventRecord;
+export function eventFromRow(row: EventRow, db: Database, format?: "current"): CaptureEvent;
+export function eventFromRow(row: EventRow, db: Database, format: "legacy" | "current" = "current"): LegacyEventRecord | CaptureEvent {
+  if ((row.deleted !== 0 && row.deleted !== 1) || !isRfc3339(row.accepted_at) || row.accepted_at.length > EVENT_LIMITS.timestampBytes) throw new EventRecordError();
+  if (format === "legacy") return parseEventRecord(eventFields(row, format), format);
   try {
     const digest = nativeRequestDigest(db, row.event_id);
     const memo = validatedRowsOf(db);
     const known = memo.rows.get(row.event_id);
     if (known !== undefined && known.digest === digest && EVENT_ROW_FIELDS.every(field => known.row[field] === row[field])) return { ...known.event };
-    const event = validateEventRecord(raw, { accepted_at: row.accepted_at, native_request_digest: digest });
+    // The current native referent and every serialized column matched on
+    // a hit. Parse JSON only when a new validation is required.
+    const event = validateEventRecord(eventFields(row, format), { accepted_at: row.accepted_at, native_request_digest: digest });
     rememberValidated(memo, row, digest, event);
     return event;
   } catch { throw new EventRecordError(); }
@@ -144,6 +149,79 @@ const EVENT_ROW_FIELDS = [
   "sensitivity_hint", "deleted", "attachments", "metadata", "content_hash", "accepted_at", "content_hash_version",
   "text_hash", "origin", "origin_binding_version", "origin_binding_kind", "origin_binding",
 ] as const satisfies readonly (keyof EventRow)[];
+// Proof consumers need the identity, text and subject IDs, never a copy of
+// the complete attachment list or metadata. A hit certifies only the pure
+// record validation. It cannot certify liveness, source bindings or access.
+export type EvidenceEvent = Pick<CaptureEvent,
+  "event_id" | "connector_id" | "source_record_id" | "kind" | "occurred_at" |
+  "text" | "sensitivity_hint" | "deleted" | "content_hash" | "content_hash_version" |
+  "text_hash" | "origin" | "origin_binding"
+> & { readonly subjects: readonly { readonly subject_id: string }[] };
+
+const positiveRows = new WeakMap<Database, Set<string>>();
+const MAX_POSITIVE_ROWS = 32_768;
+
+function eventFingerprint(row: EventRow, request: string | null): string | null {
+  const values: (string | number | null)[] = [request];
+  let size = 0;
+  for (const key of EVENT_ROW_FIELDS) {
+    const value = row[key];
+    // JSON collapses NaN, infinities and undefined to null in an array.
+    // Unknown SQLite storage classes must take the complete parser.
+    if (typeof value === "string") size += value.length;
+    else if (value !== null && !Number.isSafeInteger(value)) return null;
+    values.push(value);
+  }
+  if (size > EVENT_LIMITS.eventBytes * 2) return null;
+  return sha256Hex(JSON.stringify(values));
+}
+
+/** Read the native referent on both paths. Store only fixed-size digests
+ * across calls. Derive every exposed field from the caller's current row. */
+export function evidenceEventFromRow(input: EventRow, db: Database): EvidenceEvent {
+  return verifyEvidenceRow(input, db).identity;
+}
+
+/** The fingerprint covers the complete stored record and its current native
+ * referent. It is valid only for this freshly loaded, successfully checked row. */
+export function verifyEvidenceRow(input: EventRow, db: Database): {
+  identity: EvidenceEvent; fingerprint: string | null;
+} {
+  const row = { ...input };
+  if (row.deleted !== 0 && row.deleted !== 1) throw new EventRecordError();
+  try {
+    const request = nativeRequestDigest(db, row.event_id);
+    const digest = eventFingerprint(row, request);
+    let known = positiveRows.get(db);
+    let subjects: CaptureEvent["subjects"];
+    if (digest !== null && known?.has(digest)) {
+      subjects = parseField(row.subjects) as CaptureEvent["subjects"];
+    } else {
+      const current = validateEventRecord(eventFields(row, "current"), {
+        accepted_at: row.accepted_at, native_request_digest: request,
+      });
+      subjects = current.subjects;
+      if (digest !== null) {
+        if (!known) positiveRows.set(db, known = new Set());
+        if (known.size >= MAX_POSITIVE_ROWS) known.delete(known.values().next().value!);
+        known.add(digest);
+      }
+    }
+    const identity: EvidenceEvent = {
+      event_id: row.event_id, connector_id: row.connector_id, source_record_id: row.source_record_id,
+      kind: row.kind, occurred_at: row.occurred_at, text: row.text,
+      subjects: subjects.map(({ subject_id }) => ({ subject_id })),
+      ...(row.sensitivity_hint === null ? {} : {
+        // Both paths have validated these exact fields with validateEventRecord.
+        sensitivity_hint: row.sensitivity_hint as NonNullable<CaptureEvent["sensitivity_hint"]>,
+      }),
+      deleted: row.deleted === 1, content_hash: row.content_hash, content_hash_version: row.content_hash_version,
+      text_hash: row.text_hash, origin: row.origin, origin_binding: row.origin_binding,
+    };
+    return { identity, fingerprint: digest };
+  } catch { throw new EventRecordError(); }
+}
+
 /** Holds one served call's source events on a large vault; the row's text is shared with the event, not copied. */
 const MAX_VALIDATED_CHARS = 64 * 1024 * 1024;
 interface ValidatedRows {

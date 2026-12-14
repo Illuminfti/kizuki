@@ -458,7 +458,10 @@ usage: kizuki query <text> [--scope canon|ledger|all] [--limit N] [--json] [--de
 FTS floor. Ceiling is `private`. Unlabeled hits are withheld on stderr
 (`withheld=N (no sensitivity label)`). A stale or partial index exits `1`
 unless `--degraded` is set. Zero labeled hits and zero withheld prints
-`0 hits` on stderr.
+`0 hits` on stderr. With `--response-contract kizuki.envelope/v2`,
+a text query reports incomplete retrieval on stderr even when it prints
+hits. Structured callers can check `result.data.gaps` for
+`retrieval_unavailable`, `coverage` or `budget`.
 
 Ledger hits carry an excerpt of the captured record, at most 600 characters.
 A cut excerpt ends with `…` in text output and has `"truncated": true` in
@@ -605,6 +608,11 @@ the daemon did:
 ```text
 canon writing: configured; daemon last_success=<ts|never> last_failure=<reason> at <ts> consecutive_failures=N
 ```
+
+MCP `system_health` v2 uses the same extraction cursor and grant checks as
+doctor. Only events visible to the caller count toward the 10,000-event limit.
+At that limit, `counts_capped` is true. Earlier deferred items are separate.
+Only an unrestricted owner sees the global `last_extracted_at` timestamp.
 
 It says `unverified` only when the daemon has left no receipts for the
 configured model. The `extraction` line shows the events waiting past the
@@ -1684,7 +1692,48 @@ excluded-directory semantics.
 usage: kizuki memt <status|recall|engram|questions|answer|dream|brief|sync|snapshot|deploy-check> [options] [--json]
 ```
 
-Living engram memory (`@kizuki/memt`):
+The `harness-sim` domain holds project experiments and approved summaries.
+To retrieve them with `memt engram search` or `memt recall`, specify both
+`--domain harness-sim` and an exact `--scope-key`. A project lookup and a
+summary lookup are separate operations. The sensitivity ceiling still
+applies. General results, lists, experience counts, briefings, background
+consolidation and new snapshot inputs omit this domain. Lifecycle counters
+can still include activity from all scopes. An explicit scope selects
+evidence. It does not authenticate a caller or restrict an owner's direct
+access to the underlying registry.
+
+Use the same domain and scope for project records even when verifying a
+known ID or logging a use. Project experiments require private sensitivity.
+A work-level summary must still have two active, matching successes.
+Search and recall omit the private supporting IDs and quote the result as
+evidence. The scoped owner history command retains the complete receipt.
+Treat all suggestions as evidence only. A scope, a score or a remembered
+action cannot grant permission to act.
+
+Current source access is checked before ranking or applying a limit. A
+withdrawn source can therefore remove a result, a question or a supporting
+example. The owner can still retire inaccessible evidence by specifying
+only the target, scope and `--outcome superseded`. The acknowledgement in
+that case contains just the ID and outcome. Retirement preserves history
+for audit purposes. It does not erase the underlying file or backups.
+
+A recall that outlives a grant, registry, training file or page change can
+be held. Retry the request against the current evidence. A native answer
+cites its verified training generation. Newly retrieved local procedures
+carry their own citations. In MCP, status and health apply current
+evidence permissions to experience counts. MCP health resolves citations
+against the same ledger snapshot as the event count, including on a retry.
+Snapshot inspection and checks
+also filter the source records before revealing partition details. The
+owner's local status command remains a registry inventory.
+
+For private evidence, `memt engram add` and `memt engram verify` accept
+`--verification-stdin`. Pipe one nonempty UTF-8 document of at most 32,768
+bytes. Malformed UTF-8 is rejected before the registry opens. This keeps
+verification text out of process arguments. It cannot be combined with
+`--verification`. The output can still contain the evidence.
+
+Living engram memory (`@kizuki/memt`) includes the following commands.
 
 - `memt status [--json]`: strictly read-only inspection of mode (`local-hybrid`
   or `native-gpu`), GPU backend status, engram lifecycle counts (`active`,
@@ -1695,6 +1744,26 @@ Living engram memory (`@kizuki/memt`):
   fuses authorized System 2 search hits with living engrams (two-timescale
   traces, interference-aware ranking, and 2-hop spreading activation) under the
   caller's sensitivity ceiling. Strictly read-only.
+- `memt engram history --domain harness-sim --scope-key sim-PROJECT [--condition TAG] [--with-shared] [--ceiling L] [--limit 1..100] [--json]`
+  reads the owner's active experiments in a single registry snapshot. The
+  response includes `registry_present` and a `history` window with
+  `experiences` and `truncated`. A missing registry stays absent.
+  The optional `--with-shared` flag adds a separate `shared` window of
+  work-level summaries. For summaries alone use `--scope-key sim-harnesses`.
+  Both windows apply the same sensitivity ceiling and each has its own
+  limit, which defaults to 100. A diagnosis tag (`simkey` plus 24 lowercase
+  hexadecimal digits) or an attempt tag (`simid` plus 24) selects an exact
+  match before ranking. A summary-only lookup also accepts the 24-digit
+  hexadecimal ID of one supporting attempt. Use the tags from the writer.
+  Within a full window the reader favors the latest scored attempt per
+  problem, then counterexamples and clean results. Read `truncated` before
+  drawing conclusions from an absence. An exact tag can still retrieve a
+  specific active attempt outside the general window.
+  The writer freezes a managed plan and permits one result. Retirement
+  hides the row from active history. The reader checks both supporting
+  results on every summary read. Removing either one hides the summary.
+  Client checksums detect changes to a record. They confer no authority
+  and do not establish that a reported measurement was accurate.
 - `memt engram <add|list|search|verify|used|standing|trace|link> ...`
   (alias `memt experience`): records, lists, searches, verifies, reinforces
   (`used --ids ... --session ...`, once per engram per session), pins
@@ -1716,11 +1785,38 @@ Living engram memory (`@kizuki/memt`):
   strictly read-only session continuity briefing (standing engrams, recent
   activity, distilled lessons, and one open question).
 - `memt sync [--domain D] [--partition P] [--ceiling L] [--min-confidence N] [--dry-run] [--include-canon-summaries] [--json]`:
-  internalizes uninternalized engrams into MemT-1.0 KV snapshots when the
-  optional GPU backend is online; remains safe and non-destructive offline.
+  trains pending engrams into MemT-1.0 KV snapshots when the optional GPU
+  backend is online. Offline, the command leaves them pending. The JSON
+  totals `experiences_internalized` and `tokens_committed` count all
+  completed work. For each partition, `internalized_partitions` includes
+  only the latest successful write that still passes verification, plus
+  the reasons for any skipped work. If a partition fails verification,
+  the response omits it and reports `snapshot-changed`. A change to the
+  configured registry or snapshot directory, or loss of evidence during
+  the final checks, can instead fail the entire command. Work already
+  committed may remain on disk. Check `memt snapshot verify` before retrying.
+  The `internalized` flag means at least one current write survived.
 - `memt snapshot <list|verify|export> ...`: lists stored partitions, validates
   `memt-memory-v1` `.safetensors` custody and purge taint state, or exports a
-  verified snapshot.
+  verified snapshot. Checking an explicit file path checks its format
+  alone. To check a registered generation, use the partition name. The
+  registry must match the file bytes, source permissions and training
+  records. Keep each snapshot and its adjacent `.proof` file together
+  when moving private data. Managed reads hold unverified generations,
+  including older files without a receipt. They can still use eligible
+  local records. Export writes a new file and refuses to replace an
+  existing one. An explicit `--domain` on export must match every
+  training record, including inherited records, even with an explicit
+  `--partition` alias or an offline model. A mixed generation or a free
+  summary cannot establish that guarantee. The same applies to
+  `memt_snapshot` with `action="export"` and a domain.
+- Correcting a trained procedure marks its old generation stale. A
+  verified generation consisting only of records for its own domain
+  can return its members to the queue together. A fresh sync must admit
+  the complete pending set (up to 1,000 active records). It trains on
+  current evidence without loading stale bytes. Aliases, incomplete
+  proofs and mixed generations stay out of automatic recovery. Their
+  eligible procedures remain available locally.
 - `memt deploy-check [--url URL] [--model memt-nano|memt-flash|memt-pro] [--require-online] [--json]`:
   checks optional RunPod/SGLang GPU tunnel readiness while preserving automatic
   `local-hybrid` fallback when offline.
@@ -1756,3 +1852,22 @@ rebuildable SQLite layer at `<vault>/.kizuki/ontology.sqlite`:
   compiled ontology in Apache Ossie-compatible YAML or JSON.
 - `ontology import --file FILE [--json]`: imports an Ossie YAML or JSON
   semantic model into the local ontology store.
+
+## history
+
+```text
+usage: kizuki history [log] [--limit N] [--branch NAME] [--since TIME] [--until TIME] [--json] | history snapshot [--name NAME] [--message TEXT] [--branch NAME] [--json] | history diff <from> <to> [--json] | history revert <ref-or-receipt-ids...> [--dry-run] [--apply] [--json]
+```
+
+Versioned memory history over vault canon receipts and snapshots:
+
+- `history [log] [--limit N] [--branch NAME] [--since TIME] [--until TIME] [--json]`:
+  lists recorded snapshots and canon receipts in reverse chronological order.
+- `history snapshot [--name NAME] [--message TEXT] [--branch NAME] [--json]`:
+  records an immutable point-in-time memory snapshot.
+- `history diff <from> <to> [--json]`: compares added, modified, and reverted
+  canon pages plus added and superseded claims between two snapshots, names,
+  timestamps, or receipt IDs.
+- `history revert <ref-or-receipt-ids...> [--dry-run] [--apply] [--json]`:
+  previews by default (`--dry-run`) or applies (`--apply`) an atomic batch
+  revert through Kizuki's receipt reverser.

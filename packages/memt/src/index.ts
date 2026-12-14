@@ -10,6 +10,7 @@ export {
   maxSensitivity,
   normalizeSourceRefVariants,
   openMemtRegistryDb,
+  openReadOnlyRegistry,
   withinSensitivityCeiling,
 } from "./db";
 export type { MemtSensitivity, OpenMemtRegistryOptions } from "./db";
@@ -136,6 +137,9 @@ export {
   ENGRAM_QUESTION_KINDS,
   ENGRAM_QUESTION_STATUSES,
   EXPERIENCE_OUTCOMES,
+  HARNESS_EXPERIMENT_DOMAIN,
+  isExperimentDomain,
+  recallView,
   ExperienceBank,
   cosineSimilarity,
   decodeFloat32Vector,
@@ -249,3 +253,6 @@ export type {
   UndoHandoffResult,
   UpdateConnectionProgressInput,
 } from "./collaboration";
+
+export { withReadOnlyBank, searchExperienceRegistry, registryIdentity, recallExperiments } from "./reader";
+export { validExperimentQuery, type ExperimentQuery, type ExperimentWindow } from "./history";

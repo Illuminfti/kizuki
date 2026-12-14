@@ -1,7 +1,6 @@
-import { isWorldWireToken } from "@kizuki/core/world";
 import type { WorldData } from "@kizuki/core/world";
 import { clean } from "../../../output";
-import { CURRENT, coverageLine } from "./shared";
+import { isWorldWireToken, CURRENT, coverageLine } from "./shared";
 import type { WorldCliOp } from "./types";
 
 type Matches = Extract<WorldData, { matches: unknown }>;
@@ -11,7 +10,11 @@ const bounds = {
   "--cursor": "32-byte base64url token from the previous page",
 } as const;
 
-export const discoverCli: WorldCliOp<Matches> = {
+interface DiscoveryOp extends WorldCliOp<Matches> {
+  buildInput(options: ReadonlyMap<string, string>): Record<string, unknown> | null;
+}
+
+export const discoverCli: DiscoveryOp = {
   usage: "[--label TEXT] [--cursor TOKEN] [--prior-view TOKEN]",
   options: ["--label", "--cursor"],
   bounds,

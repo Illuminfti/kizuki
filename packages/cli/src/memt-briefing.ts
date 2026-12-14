@@ -1,8 +1,7 @@
-import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { toolAllowed, type ServeContext } from "@kizuki/core";
 import { createEngramEvidenceAuthorizer } from "@kizuki/core/internal";
-import { ExperienceBank, loadMemtConfig } from "@kizuki/memt";
+import { withReadOnlyBank, loadMemtConfig } from "@kizuki/memt";
 
 export const BRIEFING_DEFAULT_CHARS = 2_000;
 const BRIEFING_MIN_CHARS = 200;
@@ -27,17 +26,16 @@ export function memtBriefingPort(
     const config = loadMemtConfig(ctx.vaultPath, env);
     if (!config.enabled || !existsSync(config.registryPath)) return null;
     const allow = createEngramEvidenceAuthorizer(ctx, principal);
-    const db = new Database(config.registryPath, { readonly: true });
-    try {
-      const briefing = new ExperienceBank({ db }).briefing({
+    const text = withReadOnlyBank(config.registryPath, bank => {
+      const briefing = bank.briefing({
         sensitivityCeiling: principal.grant.ceiling,
         maxChars: Math.min(BRIEFING_DEFAULT_CHARS, Math.max(BRIEFING_MIN_CHARS, maxChars)),
-        allow,
+        allowEvidence: allow,
       });
       if (briefing.text.length === 0) return briefing.truncated ? "" : null;
       return briefing.text.length <= maxChars ? briefing.text : "";
-    } finally {
-      db.close();
-    }
+    });
+    const selected = loadMemtConfig(ctx.vaultPath, env);
+    return selected.enabled && selected.registryPath === config.registryPath ? text : null;
   };
 }

@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { isPlainObject } from "../util/validate";
 
 export const DEFAULT_LIVE_PAGE_CEILING = 20_000;
@@ -8,8 +8,13 @@ const MIN_WALK_FILES = 40_000;
 const MIN_WALK_BYTES = 64 * 1_048_576;
 const WALK_BYTES_PER_FILE = 4_096;
 const CONFIG_BYTES = 65_536;
+const LIMITS_RACY_WINDOW_MS = 2_000;
+const MAX_LIMITS_CACHE = 16;
 export const CANON_SCAN_FILE_BOUNDS = { min: 100, max: 1_000_000 } as const;
 export const CANON_SCAN_BYTE_BOUNDS = { min: 65_536, max: 1_073_741_824 } as const;
+
+const DEFAULT_CANON_LIMITS: CanonLimits = Object.freeze(canonLimitsFor(DEFAULT_LIVE_PAGE_CEILING));
+const limitsCache = new Map<string, { signature: string; limits: CanonLimits }>();
 
 /** Writer capacity and independent resource budgets for complete reads. */
 export interface CanonLimits {
@@ -35,19 +40,35 @@ function integer(value: unknown, fallback: number, min: number, max: number): nu
 
 /** Bounded local configuration, with the same default-on-invalid convention as serve config. */
 export function loadCanonLimits(vaultPath: string): CanonLimits {
-  const path = join(vaultPath, ".kizuki", "serve.toml");
+  const path = resolve(join(vaultPath, ".kizuki", "serve.toml"));
   try {
-    if (!existsSync(path) || statSync(path).size > CONFIG_BYTES) return canonLimitsFor(DEFAULT_LIVE_PAGE_CEILING);
+    const stat = statSync(path, { bigint: true });
+    if (Number(stat.size) > CONFIG_BYTES) return DEFAULT_CANON_LIMITS;
+    const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    const cached = limitsCache.get(path);
+    if (cached !== undefined && cached.signature === signature) return cached.limits;
+    const readAtMs = Date.now();
+    const changedMs = Number((stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs) / 1_000_000n);
     const parsed: unknown = Bun.TOML.parse(readFileSync(path, "utf8"));
     const table = isPlainObject(parsed) && isPlainObject(parsed["canon"]) ? parsed["canon"] : {};
     const defaults = canonLimitsFor(integer(table["max_live_pages"], DEFAULT_LIVE_PAGE_CEILING, LIVE_PAGE_CEILING_BOUNDS.min, LIVE_PAGE_CEILING_BOUNDS.max));
-    return {
+    const limits: CanonLimits = {
       live_pages: defaults.live_pages,
       walk_files: integer(table["max_scan_files"], defaults.walk_files, CANON_SCAN_FILE_BOUNDS.min, CANON_SCAN_FILE_BOUNDS.max),
       walk_bytes: integer(table["max_scan_bytes"], defaults.walk_bytes, CANON_SCAN_BYTE_BOUNDS.min, CANON_SCAN_BYTE_BOUNDS.max),
     };
+    if (changedMs + LIMITS_RACY_WINDOW_MS <= readAtMs) {
+      if (limitsCache.size >= MAX_LIMITS_CACHE && !limitsCache.has(path)) {
+        limitsCache.delete(limitsCache.keys().next().value!);
+      }
+      limitsCache.set(path, { signature, limits });
+    } else {
+      limitsCache.delete(path);
+    }
+    return limits;
   } catch {
-    return canonLimitsFor(DEFAULT_LIVE_PAGE_CEILING);
+    limitsCache.delete(path);
+    return DEFAULT_CANON_LIMITS;
   }
 }
 

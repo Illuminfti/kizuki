@@ -23,13 +23,11 @@ import { object as calendarObject } from "../../packages/connector-google-calend
 import { event as googleEvent } from "../../packages/connector-google-calendar/src/events";
 import { SessionReader } from "../../packages/connector-agent-sessions/src/session";
 import { mapFrame, mapTranscription } from "../../packages/connector-screenpipe/src/map";
-import { recordEvent } from "../../packages/connector-whoop/src/events";
-import { RESOURCES } from "../../packages/connector-whoop/src/state";
 import { createBeeperConnector } from "../../packages/connector-beeper/src/connector";
 import type { FuzzCase } from "./cases";
 
 export const NOW = "2026-01-15T12:00:00.000Z";
-export const PARSERS = ["canon-frontmatter", "wiki-frontmatter", "chatgpt", "claude", "pocket", "whatsapp", "omnivore", "beacon", "receipt", "render-output", "ics", "ics-rrule", "ics-feed", "imap-mime", "imap-response", "telegram", "x-ytd", "x-api", "gmail", "google-calendar", "session-claude", "session-codex", "screenpipe-frame", "screenpipe-audio", "whoop", "beeper"] as const;
+export const PARSERS = ["canon-frontmatter", "wiki-frontmatter", "chatgpt", "claude", "pocket", "whatsapp", "omnivore", "beacon", "receipt", "render-output", "ics", "ics-rrule", "ics-feed", "imap-mime", "imap-response", "telegram", "x-ytd", "x-api", "gmail", "google-calendar", "session-claude", "session-codex", "screenpipe-frame", "screenpipe-audio", "beeper"] as const;
 export type Parser = typeof PARSERS[number];
 
 function json(text: string): unknown {
@@ -134,17 +132,6 @@ export function parseCase(target: Parser, input: FuzzCase, wrapped: boolean): un
         is_input_device: true, speaker_id: null, speaker_name: null,
         transcription_engine: "synthetic", start_time: null, end_time: null }, NOW);
       checkEvents([result]); return result;
-    }
-    case "whoop": {
-      const id = "00000000-0000-0000-0000-000000000001";
-      const result = RESOURCES.map(resource => recordEvent(resource, wrapped ? {
-        user_id: 1, id: resource === "cycle" ? 1 : id, cycle_id: 1, sleep_id: id,
-        created_at: NOW, updated_at: NOW, score_state: "SCORED", start: NOW,
-        end: NOW, timezone_offset: "Z", nap: false, sport_name: "Synthetic",
-        // Mutate selected metric bags, not just an ignored provider field.
-        score: json(text),
-      } : json(text), "1", ["metrics", "activity"], NOW));
-      checkEvents(result); return result;
     }
     case "beeper": {
       const ceiling = 2 * 1024 * 1024; // the connector's response ceiling

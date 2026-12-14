@@ -2,7 +2,7 @@ import { selectedPage } from "../query/selection";
 import { boundScrubText } from "../producer/scrub";
 import { resolve } from "node:path";
 import type { Database } from "bun:sqlite";
-import { inspectSourceGrant, sourceEventsAllowed, sourceSensitivity, sourceServingSql, type SourceGrant, type SourceGrantLookup } from "../ledger/source-grants";
+import { inspectSourceGrant, sourceEventsAllowed, sourceSensitivity, sourceServingSql, type SourceGrant, type SourceGrantLookup, type SourcePurpose } from "../ledger/source-grants";
 import { readLiveEvent } from "../ledger/ledger";
 import { CanonAuthorityResolver, canonAuthorities } from "../canon/authority";
 import { classesOfEvents } from "../ledger/event-classes";
@@ -15,12 +15,14 @@ import { authorize, sensitivity, denyClassesOf } from "../agents";
 import { auditRowChanges } from "../agents/audit";
 import type { DenyReason, Grant, Sensitivity, Servable } from "../agents";
 import type { AuthorityTier } from "../contracts/proposal";
+import { raiseSensitivity } from "../contracts/event";
 import { getWorldCanonReceipt } from "../canon/receipts";
 import { purgeDiscoveryPending } from "../derived-holds";
 import { eventIdFromReference } from "../retrieval/ids";
 import { isHeld } from "../ledger/purge";
 import { tableExists } from "../ledger/schema";
 import {
+  canonAdmissionFailures,
   createCanonPageCache,
   isLiveCanonPage,
   listCanonPagesReport,
@@ -32,9 +34,7 @@ import type { CanonPage, SkippedPage } from "../vault/pages";
 import { assessLivePageEvidence, type LivePageEvidence, type PageEvidenceReader } from "../vault/provenance";
 import { PAGE_TAINTS } from "../vault/schema";
 import type { PageTaint } from "../vault/schema";
-import { purgeReadEpoch } from "../derived-holds";
-import { sourcePolicyEpoch } from "../ledger/source-grants";
-import { claimsEpoch } from "./epoch";
+import { registerServingCacheTrimmer, runServingCacheTrimmers } from "./cache-registry";
 import { redactorOf } from "./redact";
 import { ServeError } from "./types";
 import type { CanonChunk, ServeContext } from "./types";
@@ -55,6 +55,9 @@ export interface CanonIndex {
   withheld: SkippedPage[];
 }
 
+/** Membership and durable holds only. No authority tier is exposed by this view. */
+export type CanonOverview = Omit<CanonIndex, "authority" | "byId" | "byPath">;
+
 export { sensitivity as asSensitivity };
 
 /** A frontmatter value only when it is a string; every other shape is absent. */
@@ -63,7 +66,7 @@ export function stringField(page: CanonPage, key: string): string | null {
   return typeof value === "string" ? value : null;
 }
 
-/** RFC 0002 §10.5: a page carries `clean` produced prose or `quoted` capture. */
+/** RFC 0002 `10.5: a page carries `clean` produced prose or `quoted` capture. */
 export function asTaint(value: unknown): PageTaint | null {
   return typeof value === "string" &&
     (PAGE_TAINTS as readonly string[]).includes(value)
@@ -98,21 +101,162 @@ interface AuthorityMemo {
 }
 interface VaultMemo {
   pages: CanonPageCache;
+  admission: CanonPageCache;
   authorities: Map<string, AuthorityMemo>;
 }
 
 /** A process serves one vault; a few more cover tests and multi-vault hosts. */
 const MEMO_VAULTS = 4;
 const MEMO_SCOPES = 8;
-const MAX_MEMO_PAGES = 16_384;
-const MAX_MEMO_BODY_BYTES = 32 * 1024 * 1024;
-const MAX_SINGLE_CACHED_BODY_BYTES = 131_072;
+const MAX_MEMO_PAGES = 32_768;
+const MAX_MEMO_ARCHIVED = 100_000;
+const MAX_MEMO_BODY_BYTES = 48 * 1024 * 1024;
+const MAX_SINGLE_CACHED_BODY_BYTES = 1_048_576;
 const MEMO_IDLE_TTL_MS = 120_000;
-const MAX_OWNER_DECISION_CACHE = 512;
+const MAX_OWNER_DECISION_CACHE = 2_048;
+const MAX_OWNER_ASSEMBLY_SCOPES = 8;
+const MAX_OWNER_LIVE_EVENTS = 32_768;
+const MAX_LAZY_OWNER_RESOLVERS = 64;
 const memos = new Map<string, VaultMemo>();
 let ownerDecisionByDb = new WeakMap<Database, Map<string, ReturnType<typeof pageSnapshotDecision>>>();
-const servingCacheTrimmers: (() => void)[] = [];
+let ownerStampStmtByDb = new WeakMap<Database, ReturnType<Database["query"]>>();
+let ownerCleanTxBaseline = new WeakMap<Database, { sv: number; netTc: number }>();
+interface OwnerCanonDbCache {
+  stamp: string;
+  generation: number;
+  purgePending: boolean;
+  activeHolds: Set<string>;
+  /** Exact purged event IDs when event_purges has <= 1024 rows; null falls back to SQL. */
+  purgedEventIds: Set<string> | null;
+  deniedByScope: Map<string, Set<string>>;
+}
+export interface ReadOnlyCanonView {
+  pages: CanonPage[];
+  byId: Map<string, CanonPage>;
+  byPath: Map<string, CanonPage>;
+  unconstrainedPageDigest?: string;
+}
+interface CachedCanonAssembly {
+  pageVersion: number;
+  ownerStamp: string;
+  generation: number;
+  deniedPaths: Set<string>;
+  holds: Set<string>;
+  authority: Map<string, AuthorityTier>;
+  withheld: SkippedPage[];
+  readOnlyView?: ReadOnlyCanonView;
+}
+let ownerCanonDbCache = new WeakMap<Database, OwnerCanonDbCache>();
+let ownerCanonAssemblyByDb = new WeakMap<Database, Map<string, CachedCanonAssembly>>();
+let ownerLiveEventsByDb = new WeakMap<Database, { stamp: string; events: Map<string, boolean> }>();
+const readOnlyAssemblyByIndex = new WeakMap<CanonOverview, CachedCanonAssembly>();
 let memoIdleTimer: ReturnType<typeof setTimeout> | null = null;
+
+export interface OwnerDbStampState {
+  stamp: string | null;
+  /**
+   * True when it is safe to store cross-call cache entries under `stamp`.
+   * Inside a dirty transaction (uncommitted local writes), `stamp` reflects the
+   * new `total_changes()` so stale caches miss, while `cacheable` is false so a
+   * later `ROLLBACK` or `ROLLBACK TO SAVEPOINT` can never read uncommitted state.
+   */
+  cacheable: boolean;
+}
+
+export function isUnconstrainedOwnerGrant(ctx: ServeContext, grant: Grant): boolean {
+  return (
+    ctx.principal.kind === "owner" &&
+    grant.ceiling === "private" &&
+    grant.types === null &&
+    grant.subjects === null &&
+    grant.since === null &&
+    grant.until === null &&
+    denyClassesOf(grant).length === 0
+  );
+}
+
+/** Internal hook for read-only index digest caching (never set on mutable loadCanon indexes). */
+export function getReadOnlyCanonView(index: CanonOverview): ReadOnlyCanonView | null {
+  return readOnlyAssemblyByIndex.get(index)?.readOnlyView ?? null;
+}
+
+/**
+ * Owner-only global content version stamp (ignores committed `agent_audit` writes).
+ * Uses SQLite's `data_version`, `schema_version`, and `total_changes()` directly so
+ * any external commit, DDL, or local DML (including uncommitted writes inside a
+ * transaction) changes the stamp in O(1) without scanning `claims`.
+ * Never used for scoped agents so hidden mutations cannot invalidate agent caches.
+ */
+export function ownerDbStampState(db: Database, allowReadTransaction = false): OwnerDbStampState {
+  const inTx = db.inTransaction;
+  if (!allowReadTransaction && inTx) return { stamp: null, cacheable: false };
+  let stmt = ownerStampStmtByDb.get(db);
+  if (stmt === undefined) {
+    stmt = db.query<{ dv: number; sv: number; tc: number }, []>(
+      "SELECT (SELECT data_version FROM pragma_data_version) AS dv, (SELECT schema_version FROM pragma_schema_version) AS sv, total_changes() AS tc",
+    );
+    ownerStampStmtByDb.set(db, stmt);
+  }
+  const ver = stmt.get() as { dv: number; sv: number; tc: number } | null;
+  if (ver === null) return { stamp: null, cacheable: false };
+  const netTc = ver.tc - auditRowChanges(db);
+  const stamp = `${ver.dv}:${ver.sv}:${netTc}`;
+  if (!inTx) {
+    ownerCleanTxBaseline.set(db, { sv: ver.sv, netTc });
+    return { stamp, cacheable: true };
+  }
+  const base = ownerCleanTxBaseline.get(db);
+  const cacheable = ver.tc === 0 || (base !== undefined && base.sv === ver.sv && base.netTc === netTc);
+  return { stamp, cacheable };
+}
+
+export function ownerDbStamp(db: Database, allowReadTransaction = false): string | null {
+  return ownerDbStampState(db, allowReadTransaction).stamp;
+}
+
+function loadOwnerCanonDbCache(db: Database, stamp: string, cacheable: boolean): OwnerCanonDbCache {
+  const existing = ownerCanonDbCache.get(db);
+  if (existing !== undefined && existing.stamp === stamp) return existing;
+  const generation = canonReadGeneration(db);
+  const purgePending = purgeDiscoveryPending(db);
+  const activeHolds = new Set<string>();
+  if (tableExists(db, "canon_holds")) {
+    const rows = db.query<{ page_path: string }, []>(`
+      SELECT page_path FROM canon_holds
+      UNION SELECT page_path FROM canon_write_intents
+      UNION SELECT page_path FROM canon_projection_obligations
+    `).all();
+    for (const row of rows) activeHolds.add(row.page_path);
+  }
+  let purgedEventIds: Set<string> | null = new Set<string>();
+  if (tableExists(db, "event_purges")) {
+    const rows = db.query<{ event_id: string }, []>("SELECT event_id FROM event_purges LIMIT 1025").all();
+    if (rows.length <= 1024) {
+      for (const row of rows) purgedEventIds.add(row.event_id);
+    } else {
+      purgedEventIds = null;
+    }
+  }
+  const created: OwnerCanonDbCache = {
+    stamp,
+    generation,
+    purgePending,
+    activeHolds,
+    purgedEventIds,
+    deniedByScope: new Map(),
+  };
+  if (cacheable) ownerCanonDbCache.set(db, created);
+  return created;
+}
+
+function ownerCanonAssemblies(db: Database): Map<string, CachedCanonAssembly> {
+  let map = ownerCanonAssemblyByDb.get(db);
+  if (map === undefined) {
+    map = new Map();
+    ownerCanonAssemblyByDb.set(db, map);
+  }
+  return map;
+}
 
 function ownerDecisionMap(db: Database): Map<string, ReturnType<typeof pageSnapshotDecision>> {
   let cache = ownerDecisionByDb.get(db);
@@ -123,9 +267,7 @@ function ownerDecisionMap(db: Database): Map<string, ReturnType<typeof pageSnaps
   return cache;
 }
 
-export function registerServingCacheTrimmer(trimmer: () => void): void {
-  servingCacheTrimmers.push(trimmer);
-}
+export { registerServingCacheTrimmer };
 
 function scheduleMemoIdleTrim(): void {
   if (memoIdleTimer !== null) clearTimeout(memoIdleTimer);
@@ -133,7 +275,12 @@ function scheduleMemoIdleTrim(): void {
     memoIdleTimer = null;
     memos.clear();
     ownerDecisionByDb = new WeakMap();
-    for (const trimmer of servingCacheTrimmers) trimmer();
+    ownerCanonDbCache = new WeakMap();
+    ownerCanonAssemblyByDb = new WeakMap();
+    ownerLiveEventsByDb = new WeakMap();
+    ownerCleanTxBaseline = new WeakMap();
+    ownerStampStmtByDb = new WeakMap();
+    runServingCacheTrimmers();
   }, MEMO_IDLE_TTL_MS);
   memoIdleTimer.unref?.();
 }
@@ -145,25 +292,55 @@ export function trimServingCaches(): void {
   }
   memos.clear();
   ownerDecisionByDb = new WeakMap();
-  for (const trimmer of servingCacheTrimmers) trimmer();
+  ownerCanonDbCache = new WeakMap();
+  ownerCanonAssemblyByDb = new WeakMap();
+  ownerLiveEventsByDb = new WeakMap();
+  ownerCleanTxBaseline = new WeakMap();
+  ownerStampStmtByDb = new WeakMap();
+  runServingCacheTrimmers();
 }
 
 function boundCanonPageCache(cache: CanonPageCache): void {
+  let liveCount = 0;
+  let archivedCount = 0;
   let totalBytes = 0;
+  let evicted = false;
   for (const [relPath, entry] of cache.files) {
+    if (entry.archived === true && entry.full === false) {
+      archivedCount += 1;
+      continue;
+    }
     const len = entry.body.length;
     if (len > MAX_SINGLE_CACHED_BODY_BYTES) {
       cache.files.delete(relPath);
+      evicted = true;
       continue;
     }
+    liveCount += 1;
     totalBytes += len;
   }
-  if (cache.files.size > MAX_MEMO_PAGES || totalBytes > MAX_MEMO_BODY_BYTES) {
+  if (liveCount > MAX_MEMO_PAGES || totalBytes > MAX_MEMO_BODY_BYTES) {
     for (const [relPath, entry] of cache.files) {
-      if (cache.files.size <= MAX_MEMO_PAGES && totalBytes <= MAX_MEMO_BODY_BYTES) break;
+      if (liveCount <= MAX_MEMO_PAGES && totalBytes <= MAX_MEMO_BODY_BYTES) break;
+      if (entry.archived === true && entry.full === false) continue;
+      liveCount -= 1;
       totalBytes -= entry.body.length;
       cache.files.delete(relPath);
+      evicted = true;
     }
+  }
+  if (archivedCount > MAX_MEMO_ARCHIVED) {
+    for (const [relPath, entry] of cache.files) {
+      if (archivedCount <= MAX_MEMO_ARCHIVED) break;
+      if (entry.archived !== true || entry.full !== false) continue;
+      archivedCount -= 1;
+      cache.files.delete(relPath);
+      evicted = true;
+    }
+  }
+  if (evicted) {
+    cache.lastWalk = undefined;
+    cache.lastAdmission = undefined;
   }
 }
 
@@ -173,7 +350,7 @@ function vaultMemo(vaultPath: string): VaultMemo {
   const known = memos.get(key);
   if (known !== undefined) return known;
   if (memos.size >= MEMO_VAULTS) memos.delete(memos.keys().next().value!);
-  const created: VaultMemo = { pages: createCanonPageCache(), authorities: new Map() };
+  const created: VaultMemo = { pages: createCanonPageCache(), admission: createCanonPageCache(), authorities: new Map() };
   memos.set(key, created);
   return created;
 }
@@ -204,7 +381,27 @@ function deniedCanonPaths(ctx: ServeContext): Set<string> {
   // counters by adding returned rows or per-page authorization queries.
   const grant = ctx.principal.grant;
   const ceiling = requireCeiling(grant.ceiling);
-  const source = ctx.principal.kind === "owner" ? null : sourceServingSql(ctx.db, { owner: false, purpose: ctx.sourcePurpose ?? "recall", deny_classes: denyClassesOf(grant) }, ceiling);
+  const denyClasses = denyClassesOf(grant);
+  if (
+    ctx.principal.kind === "owner" &&
+    grant.ceiling === "private" &&
+    grant.types === null &&
+    grant.subjects === null &&
+    grant.since === null &&
+    grant.until === null &&
+    denyClasses.length === 0
+  ) {
+    // Unconstrained owner permits every standard sensitivity tier; only malformed/unlabeled latest receipts can deny.
+    const row = ctx.db.query<{ paths: string }, []>(`
+      SELECT json_group_array(page_path) AS paths FROM canon_receipts r
+      WHERE page_path <> ''
+        AND r.sensitivity NOT IN ('public', 'personal', 'private')
+        AND NOT EXISTS (SELECT 1 FROM canon_receipts newer WHERE newer.page_path=r.page_path
+          AND (newer.at, newer.receipt_id) > (r.at, r.receipt_id))
+    `).get()!;
+    return new Set(JSON.parse(row.paths) as string[]);
+  }
+  const source = ctx.principal.kind === "owner" ? null : sourceServingSql(ctx.db, { owner: false, bulk: true, purpose: ctx.sourcePurpose ?? "recall", deny_classes: denyClasses }, ceiling);
   const deniedSource = source === null ? "0" : `EXISTS (
     SELECT 1 FROM json_each(r.provenance) p WHERE NOT EXISTS (
       SELECT 1 FROM events WHERE events.event_id=CASE WHEN p.value LIKE 'event:%' THEN substr(p.value,7) ELSE p.value END
@@ -288,23 +485,33 @@ export function deniedPageAudit(index: CanonIndex, selector: { id: string } | { 
 }
 
 /** Resolves only the pages whose bytes, or the receipt history, changed since the last call. */
-function resolveAuthorities(db: Database, memo: AuthorityMemo, pages: readonly CanonPage[]): Map<string, AuthorityTier> {
-  const stamp = receiptStamp(db, pages);
-  if (memo.authorityStamp !== stamp) {
-    memo.authority = new Map();
-    memo.authorityStamp = stamp;
-  }
-  const stale = pages.filter((page) => memo.authority.get(page.relPath)?.contentHash !== page.contentHash);
+function resolveAuthorities(
+  db: Database,
+  memo: AuthorityMemo,
+  pages: readonly CanonPage[],
+  ownerStamp?: string | null,
+  cacheable = true,
+): Map<string, AuthorityTier> {
+  const stamp = ownerStamp !== undefined && ownerStamp !== null
+    ? `owner:${ownerStamp}`
+    : receiptStamp(db, pages);
+  const existing = memo.authorityStamp === stamp ? memo.authority : null;
+  const stale = existing === null
+    ? pages
+    : pages.filter((page) => existing.get(page.relPath)?.contentHash !== page.contentHash);
   const resolved = stale.length === 0 ? new Map<string, AuthorityTier>() : canonAuthorities(db, stale);
   // Rebuilt from the current pages, so a deleted page's entry does not linger.
-  const next = new Map<string, { contentHash: string; tier: AuthorityTier }>();
+  const next = cacheable ? new Map<string, { contentHash: string; tier: AuthorityTier }>() : null;
   const tiers = new Map<string, AuthorityTier>();
   for (const page of pages) {
-    const tier = resolved.get(page.relPath) ?? memo.authority.get(page.relPath)!.tier;
-    next.set(page.relPath, { contentHash: page.contentHash, tier });
+    const tier = resolved.get(page.relPath) ?? existing!.get(page.relPath)!.tier;
+    if (next !== null) next.set(page.relPath, { contentHash: page.contentHash, tier });
     tiers.set(page.relPath, tier);
   }
-  memo.authority = next;
+  if (next !== null) {
+    memo.authority = next;
+    memo.authorityStamp = stamp;
+  }
   return tiers;
 }
 
@@ -318,25 +525,205 @@ function resolveAuthorities(db: Database, memo: AuthorityMemo, pages: readonly C
  * `system_health` reports it. Schema-invalid and oversized files are withheld
  * and reported by doctor.
  */
-export function loadCanon(ctx: ServeContext, options: { readonly include_archived?: boolean } = {}): CanonIndex {
+export function loadCanon(ctx: ServeContext, options: CanonOptions = {}): CanonIndex {
+  return readCanon(ctx, options, true);
+}
+
+/**
+ * An event-only query never ranks or releases a page. An admitted identity
+ * claim can still name one, so keep the complete, hash-bound reader available
+ * for that case. Check syntax, duplicate IDs, walk limits and incomplete
+ * directories on every request without retaining unrelated page bodies.
+ */
+export function ledgerSearchCanon(ctx: ServeContext): CanonIndex {
   const generation = canonReadGeneration(ctx.db);
   assertCanonReadAdmission(ctx);
+  const { admission } = vaultMemo(ctx.vaultPath);
+  const fatal = canonAdmissionFailures(ctx.vaultPath, admission, deniedCanonPaths(ctx));
+  if (!admission.unchanged) boundCanonPageCache(admission);
+  if (fatal.length > 0) throw new CanonUnreadableError(fatal);
+  assertCanonReadAdmission(ctx);
+  if (canonReadGeneration(ctx.db) !== generation) throw new ServeError("held", "canon changed during request; retry");
+  let snapshot: CanonIndex | undefined;
+  const pages = (): CanonIndex => {
+    if (snapshot === undefined) {
+      const current = loadCanon(ctx, { read_only: true });
+      if (current.generation !== generation) throw new ServeError("held", "canon changed during request; retry");
+      snapshot = current;
+    }
+    return snapshot;
+  };
+  return {
+    sourceContext: ctx, generation,
+    get pages() { return pages().pages; },
+    get byId() { return pages().byId; },
+    get byPath() { return pages().byPath; },
+    get holds() { return pages().holds; },
+    get deniedPaths() { return pages().deniedPaths; },
+    get authority() { return pages().authority; },
+    get withheld() { return pages().withheld; },
+  };
+}
+
+interface CanonOptions { readonly include_archived?: boolean; readonly read_only?: boolean }
+
+/** Agent health verifies revision bases in pageDecision. Skip building a
+ * second full resolver for projection tiers that the count never reads.
+ * Keep the owner's existing cross-call snapshot and its invalidation rules. */
+export function loadHealthCanon(ctx: ServeContext): CanonOverview {
+  return ctx.principal.kind === "owner"
+    ? loadCanon(ctx, { read_only: true, include_archived: true })
+    : readCanon(ctx, { read_only: true }, false);
+}
+
+function readCanon(ctx: ServeContext, options: CanonOptions, full: true): CanonIndex;
+function readCanon(ctx: ServeContext, options: CanonOptions, full: false): CanonOverview;
+function readCanon(ctx: ServeContext, options: CanonOptions, full: boolean): CanonOverview {
+  const isOwnerFast = ctx.principal.kind === "owner" && ctx.selection === undefined;
+  const ownerStateBefore = isOwnerFast ? ownerDbStampState(ctx.db, true) : null;
+  const ownerStampBefore = ownerStateBefore?.stamp ?? null;
+  const ownerDb = ownerStampBefore === null
+    ? null
+    : loadOwnerCanonDbCache(ctx.db, ownerStampBefore, ownerStateBefore!.cacheable);
+  const generation = ownerDb !== null ? ownerDb.generation : canonReadGeneration(ctx.db);
+  if (ownerDb !== null) {
+    if (ownerDb.purgePending) throw new ServeError("held", "canon unavailable during purge recovery");
+  } else {
+    assertCanonReadAdmission(ctx);
+  }
   const grant = ctx.principal.grant;
   const includeArchived = options.include_archived === true;
-  const reqKey = JSON.stringify([includeArchived, ctx.principal.kind, ctx.sourcePurpose ?? "recall", grant.ceiling, grant.types, grant.subjects, grant.since, grant.until, denyClassesOf(grant)]);
+  const readOnly = options.read_only === true;
+  const denyClasses = denyClassesOf(grant);
+  const scopeKey = JSON.stringify([ctx.principal.kind, ctx.sourcePurpose ?? "recall", grant.ceiling, grant.types, grant.subjects, grant.since, grant.until, denyClasses]);
+  const reqKey = `${includeArchived ? "1" : "0"}:${readOnly ? "1" : "0"}:${scopeKey}`;
   const cachedIndex = ctx.requestCanon?.get(reqKey);
   if (cachedIndex !== undefined && cachedIndex.generation === generation) {
     return cachedIndex;
   }
   const memo = vaultMemo(ctx.vaultPath);
-  const denied = deniedCanonPaths(ctx);
-  const report = listCanonPagesReport(ctx.vaultPath, memo.pages, denied, { include_archived: includeArchived });
-  boundCanonPageCache(memo.pages);
+  let denied: Set<string>;
+  if (ownerDb !== null) {
+    const cachedDenied = ownerDb.deniedByScope.get(scopeKey);
+    if (cachedDenied !== undefined) {
+      denied = readOnly ? cachedDenied : new Set(cachedDenied);
+    } else {
+      denied = deniedCanonPaths(ctx);
+      if (ownerStateBefore!.cacheable) {
+        ownerDb.deniedByScope.set(scopeKey, new Set(denied));
+      }
+    }
+  } else {
+    denied = deniedCanonPaths(ctx);
+  }
+  const report = listCanonPagesReport(ctx.vaultPath, memo.pages, denied, {
+    include_archived: includeArchived,
+    clone_frontmatter: !readOnly,
+    skip_signatures: true,
+  });
+  const walkUnchanged = memo.pages.unchanged;
+  const pageVersion = memo.pages.version;
+  if (!walkUnchanged) {
+    boundCanonPageCache(memo.pages);
+  }
   const { fatal, withheld } = splitServingSkips(report.skipped);
   if (fatal.length > 0) {
     throw new CanonUnreadableError(fatal);
   }
-  const scopeKey = JSON.stringify([ctx.principal.kind, ctx.sourcePurpose ?? "recall", grant.ceiling, grant.types, grant.subjects, grant.since, grant.until, denyClassesOf(grant)]);
+
+  const ownerStateAfter = isOwnerFast ? ownerDbStampState(ctx.db, true) : null;
+  const ownerStampAfter = ownerStateAfter?.stamp ?? null;
+  const ownerSnapshotStable = ownerStampBefore !== null && ownerStampAfter === ownerStampBefore;
+  if (!ownerSnapshotStable) {
+    assertCanonReadAdmission(ctx);
+    if (canonReadGeneration(ctx.db) !== generation) throw new ServeError("held", "canon changed during request; retry");
+  }
+
+  const assemblyKey = isOwnerFast ? `${resolve(ctx.vaultPath)}:${includeArchived ? "1" : "0"}:${scopeKey}` : null;
+  const assemblies = assemblyKey !== null ? ownerCanonAssemblies(ctx.db) : null;
+  const cachedAssembly = assemblyKey !== null && assemblies !== null ? assemblies.get(assemblyKey) : undefined;
+  if (
+    cachedAssembly !== undefined &&
+    ownerSnapshotStable &&
+    walkUnchanged &&
+    cachedAssembly.pageVersion === pageVersion &&
+    cachedAssembly.ownerStamp === ownerStampAfter
+  ) {
+    if (readOnly) {
+      let view = cachedAssembly.readOnlyView;
+      if (view === undefined) {
+        const byId = new Map<string, CanonPage>();
+        const byPath = new Map<string, CanonPage>();
+        for (const page of report.pages) {
+          byId.set(page.id, page);
+          byPath.set(page.relPath, page);
+        }
+        view = { pages: report.pages, byId, byPath };
+        if (ownerStateAfter!.cacheable) cachedAssembly.readOnlyView = view;
+      }
+      const index: CanonIndex = {
+        sourceContext: ctx,
+        generation: cachedAssembly.generation,
+        pages: view.pages,
+        byId: view.byId,
+        byPath: view.byPath,
+        deniedPaths: cachedAssembly.deniedPaths,
+        holds: cachedAssembly.holds,
+        authority: cachedAssembly.authority,
+        withheld: cachedAssembly.withheld,
+      };
+      readOnlyAssemblyByIndex.set(index, cachedAssembly);
+      ctx.requestCanon?.set(reqKey, index);
+      return index;
+    }
+    const byId = new Map<string, CanonPage>();
+    const byPath = new Map<string, CanonPage>();
+    for (const page of report.pages) {
+      byId.set(page.id, page);
+      byPath.set(page.relPath, page);
+    }
+    const index: CanonIndex = {
+      sourceContext: ctx,
+      generation: cachedAssembly.generation,
+      pages: report.pages,
+      byId,
+      byPath,
+      deniedPaths: new Set(cachedAssembly.deniedPaths),
+      holds: new Set(cachedAssembly.holds),
+      authority: new Map(cachedAssembly.authority),
+      withheld: [...cachedAssembly.withheld],
+    };
+    ctx.requestCanon?.set(reqKey, index);
+    return index;
+  }
+
+  const unconstrainedOwner = isUnconstrainedOwnerGrant(ctx, grant);
+  const permitted = unconstrainedOwner
+    ? report.pages.filter((page) => !denied.has(page.relPath) && sensitivity(page.data["sensitivity"]) !== null)
+    : report.pages.filter((page) => !denied.has(page.relPath) && authorize(grant, pageScope(ctx, page, grant)).allow);
+  let holdsSet: Set<string>;
+  if (ownerDb !== null) {
+    if (ownerDb.activeHolds.size === 0) {
+      holdsSet = new Set();
+    } else {
+      holdsSet = new Set();
+      for (const page of permitted) {
+        if (ownerDb.activeHolds.has(page.relPath)) holdsSet.add(page.relPath);
+      }
+    }
+  } else {
+    const holds = tableExists(ctx.db, "canon_holds") ? ctx.db.query<{ page_path: string }, [string]>(`
+      SELECT page_path FROM (
+        SELECT page_path FROM canon_holds UNION SELECT page_path FROM canon_write_intents
+        UNION SELECT page_path FROM canon_projection_obligations
+      ) WHERE page_path IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify(permitted.map(page => page.relPath))) : [];
+    holdsSet = new Set(holds.map(hold => hold.page_path));
+  }
+  if (!full) {
+    // Never publish the partial view into either full-index cache.
+    return { sourceContext: ctx, generation, pages: report.pages, deniedPaths: denied, holds: holdsSet, withheld };
+  }
   let authorityMemo = memo.authorities.get(scopeKey);
   if (authorityMemo === undefined) {
     if (memo.authorities.size >= MEMO_SCOPES) memo.authorities.delete(memo.authorities.keys().next().value!);
@@ -349,15 +736,8 @@ export function loadCanon(ctx: ServeContext, options: { readonly include_archive
     byId.set(page.id, page);
     byPath.set(page.relPath, page);
   }
-  const permitted = report.pages.filter(page => !denied.has(page.relPath) && authorize(grant, pageScope(ctx, page, grant)).allow);
-  const holds = tableExists(ctx.db, "canon_holds") ? ctx.db.query<{ page_path: string }, [string]>(`
-    SELECT page_path FROM (
-      SELECT page_path FROM canon_holds UNION SELECT page_path FROM canon_write_intents
-      UNION SELECT page_path FROM canon_projection_obligations
-    ) WHERE page_path IN (SELECT value FROM json_each(?))
-  `).all(JSON.stringify(permitted.map(page => page.relPath))) : [];
-  assertCanonReadAdmission(ctx);
-  if (canonReadGeneration(ctx.db) !== generation) throw new ServeError("held", "canon changed during request; retry");
+  const authorityCacheable = !isOwnerFast || (ownerStateAfter?.cacheable ?? false);
+  const authority = resolveAuthorities(ctx.db, authorityMemo, permitted, ownerStampAfter, authorityCacheable);
   const index: CanonIndex = {
     sourceContext: ctx,
     generation,
@@ -365,16 +745,82 @@ export function loadCanon(ctx: ServeContext, options: { readonly include_archive
     byId,
     byPath,
     deniedPaths: denied,
-    holds: new Set(holds.map(hold => hold.page_path)),
-    authority: resolveAuthorities(ctx.db, authorityMemo, permitted),
+    holds: holdsSet,
+    authority,
     withheld,
   };
+  if (
+    assemblyKey !== null &&
+    assemblies !== null &&
+    ownerSnapshotStable &&
+    ownerStateAfter!.cacheable
+  ) {
+    if (!assemblies.has(assemblyKey) && assemblies.size >= MAX_OWNER_ASSEMBLY_SCOPES) {
+      assemblies.delete(assemblies.keys().next().value!);
+    }
+    const stored: CachedCanonAssembly = {
+      pageVersion,
+      ownerStamp: ownerStampAfter!,
+      generation,
+      deniedPaths: readOnly ? denied : new Set(denied),
+      holds: readOnly ? holdsSet : new Set(holdsSet),
+      authority: readOnly ? authority : new Map(authority),
+      withheld: readOnly ? withheld : [...withheld],
+      ...(readOnly ? { readOnlyView: { pages: report.pages, byId, byPath } } : {}),
+    };
+    assemblies.set(assemblyKey, stored);
+    if (readOnly) readOnlyAssemblyByIndex.set(index, stored);
+  }
   ctx.requestCanon?.set(reqKey, index);
   return index;
 }
 
 /** Recheck durable admission even for a canon snapshot loaded before recovery. */
-function canonReadHeld(ctx: ServeContext, page?: CanonPage): boolean {
+function canonReadHeld(
+  ctx: ServeContext,
+  page?: CanonPage,
+  ownerDb?: OwnerCanonDbCache | null,
+  scopedBatch?: ScopedCanonReadBatch,
+): boolean {
+  if (ownerDb !== undefined && ownerDb !== null) {
+    if (ownerDb.purgePending) return true;
+    if (page === undefined) return false;
+    if (ownerDb.activeHolds.has(page.relPath)) return true;
+    if (ownerDb.purgedEventIds !== null && ownerDb.purgedEventIds.size === 0) return false;
+    const sources = stringArray(page.data["sources"]).map(eventIdFromReference);
+    if (sources.length === 0) return false;
+    if (ownerDb.purgedEventIds !== null) {
+      for (const id of sources) {
+        if (ownerDb.purgedEventIds.has(id)) return true;
+      }
+      return false;
+    }
+    return ctx.db.query(
+      "SELECT 1 FROM event_purges WHERE event_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+    ).get(JSON.stringify(sources)) !== null;
+  }
+  if (scopedBatch !== undefined) {
+    if (scopedBatch.purgePending) return true;
+    if (page === undefined) return false;
+    if (scopedBatch.checkedPaths.has(page.relPath)) {
+      if (scopedBatch.heldPaths.has(page.relPath)) return true;
+      const sources = stringArray(page.data["sources"]).map(eventIdFromReference);
+      if (sources.length === 0) return false;
+      let unchecked: string[] | undefined;
+      for (let i = 0; i < sources.length; i += 1) {
+        const id = sources[i]!;
+        if (scopedBatch.checkedSourceIds.has(id)) {
+          if (scopedBatch.purgedEventIds.has(id)) return true;
+        } else {
+          (unchecked ??= []).push(id);
+        }
+      }
+      if (unchecked === undefined) return false;
+      return ctx.db.query(
+        "SELECT 1 FROM event_purges WHERE event_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+      ).get(JSON.stringify(unchecked)) !== null;
+    }
+  }
   if (purgeDiscoveryPending(ctx.db)) return true;
   if (page === undefined) return false;
   if (canonPageRecoveryPending(ctx.db, page.relPath)) return true;
@@ -401,17 +847,48 @@ export function pageScope(ctx: ServeContext, page: CanonPage, grant?: Grant): Se
   return scopeForSources(ctx, page, stringArray(page.data["sources"]).map(eventIdFromReference), grant);
 }
 
+function sourceFacts(ctx: ServeContext, page: CanonPage, ids: readonly string[], grant?: Grant) {
+  const span = grant !== undefined && grant.since === null && grant.until === null ? null : sourceSpan(ctx.db, ids);
+  const classes = grant !== undefined && denyClassesOf(grant).length === 0
+    ? [] : [...new Set([...classesOfPage(ctx.db, page), ...classesOfEvents(ctx.db, ids)])];
+  return { span, classes };
+}
+
+type PageFacts = {
+  ids: readonly string[];
+  hash: string;
+  facts: ReturnType<typeof sourceFacts>;
+};
+const healthFacts = new WeakMap<ServeContext, { pages: Map<CanonPage, PageFacts>; remaining: number }>();
+
+/** One synchronous agent projection. Share raw class and occurrence facts,
+ * never the decision or a raised label. A retry starts with an empty map. */
+export function withHealthPageFacts<T>(ctx: ServeContext, project: () => T): T {
+  if (!ctx.db.inTransaction || ctx.principal.kind !== "agent" || ctx.selection !== undefined ||
+      ctx.worldReadBudget !== undefined || healthFacts.has(ctx)) return project();
+  healthFacts.set(ctx, { pages: new Map(), remaining: 65_536 });
+  try { return project(); }
+  finally { healthFacts.delete(ctx); }
+}
+
 function scopeForSources(ctx: ServeContext, page: CanonPage, ids: readonly string[], grant?: Grant): Servable {
   const type = stringField(page, "type");
-  const span = grant !== undefined && grant.since === null && grant.until === null ? null : sourceSpan(ctx.db, ids);
+  const batch = grant === ctx.principal.grant ? healthFacts.get(ctx) : undefined;
+  const prior = batch?.pages.get(page);
+  const same = prior !== undefined && prior.hash === page.contentHash &&
+    prior.ids.length === ids.length && ids.every((id,i) => prior.ids[i] === id);
+  const facts = same ? prior.facts : sourceFacts(ctx, page, ids, grant);
+  if (!prior && batch && batch.remaining >= 1 + ids.length) {
+    batch.pages.set(page, { ids, hash: page.contentHash, facts });
+    batch.remaining -= 1 + ids.length;
+  }
   return {
     id: page.id,
     sensitivity: stringField(page, "sensitivity"),
     ...(type === null ? {} : { type }),
     subjects: stringArray(page.data["subjects"]),
-    ...(span === null ? {} : { occurred_span: span }),
-    classes: grant !== undefined && denyClassesOf(grant).length === 0
-      ? [] : [...new Set([...classesOfPage(ctx.db, page), ...classesOfEvents(ctx.db, ids)])],
+    ...(facts.span === null ? {} : { occurred_span: facts.span }),
+    classes: facts.classes,
   };
 }
 
@@ -445,14 +922,41 @@ function sourceSpan(db: Database, ids: readonly string[]): { from: string; to: s
   return from === null || to === null ? null : { from, to };
 }
 
+/** Single-transaction caller-scoped batch metadata for non-owner page walks. Never crosses calls. */
+export interface ScopedCanonReadBatch {
+  readonly generation: number;
+  readonly purgePending: boolean;
+  readonly checkedPaths: ReadonlySet<string>;
+  readonly heldPaths: ReadonlySet<string>;
+  readonly checkedSourceIds: ReadonlySet<string>;
+  readonly purgedEventIds: ReadonlySet<string>;
+  readonly sourceFloors: ReadonlyMap<string, Sensitivity>;
+}
+
 /** Internal phase readers; omitted for every final publication/writer check. */
 export interface CanonReadAccess {
   evidence: PageEvidenceReader;
   grantOf: SourceGrantLookup;
   /** Optional owner-only DB stamp memoized for one synchronous call. */
   ownerStamp?: () => string | null;
+  /** Optional owner-only DB stamp + cacheability memoized for one synchronous call. */
+  ownerStampState?: () => OwnerDbStampState;
+  /** Optional owner-only cached DB metadata (holds/purges/generation) for one synchronous call. */
+  ownerDb?: () => OwnerCanonDbCache | null;
+  /** Optional single-transaction caller-scoped preloaded holds, purges, and source floors. */
+  readonly scopedBatch?: ScopedCanonReadBatch;
+  /** Optional owner-only batch prefetch of authority resolvers for a candidate slice. */
+  prefetchPaths?: (paths: readonly string[]) => void;
   /** Opt in to the owner-only cross-call page-decision cache (never set by CanonAccessPhase). */
   allowOwnerDecisionCache?: boolean;
+  /** Skip the cross-call owner page-decision cache during full-walk batch loops. */
+  readonly skipDecisionCache?: boolean;
+  /** Optional owner-only preverified source-policy verdict from `assessWalkEvidence`. */
+  readonly preverifiedSourcesAllowed?: (
+    page: CanonPage,
+    purpose: SourcePurpose,
+    historical: boolean,
+  ) => boolean | undefined;
 }
 
 /**
@@ -461,15 +965,20 @@ export interface CanonReadAccess {
  * DB counter queries. Must never outlive a synchronous call phase.
  */
 export function createPageReadAccess(
-  index: CanonIndex,
+  index: CanonOverview,
   grant: Grant,
   grantOf?: SourceGrantLookup,
 ): CanonReadAccess {
   const ctx = index.sourceContext;
   const db = ctx.db;
+  const isOwner = ctx.principal.kind === "owner";
   let resolver: CanonAuthorityResolver | undefined;
   let resolverPaths: Set<string> | undefined;
-  let cachedOwnerStamp: string | null | undefined;
+  const ownerResolvers = isOwner ? new Map<string, CanonAuthorityResolver>() : undefined;
+  let cachedOwnerStampState: OwnerDbStampState | undefined;
+  let cachedOwnerDb: OwnerCanonDbCache | null | undefined;
+  let ownerLiveCache: Map<string, boolean> | null | undefined;
+  let ownerLiveCacheable = false;
   const liveEvents = new Map<string, boolean>();
   const sourceGrants = new Map<string, SourceGrant | null>();
   const lookupGrant: SourceGrantLookup = grantOf ?? ((sourceKey: string): SourceGrant | null => {
@@ -478,29 +987,119 @@ export function createPageReadAccess(
     sourceGrants.set(sourceKey, loaded);
     return loaded;
   });
+  const getOwnerStampState = (): OwnerDbStampState => {
+    if (!isOwner) return { stamp: null, cacheable: false };
+    if (cachedOwnerStampState === undefined) {
+      cachedOwnerStampState = ownerDbStampState(db, true);
+    }
+    return cachedOwnerStampState;
+  };
+  const getOwnerDb = (): OwnerCanonDbCache | null => {
+    if (!isOwner || ctx.selection !== undefined) return null;
+    if (cachedOwnerDb === undefined) {
+      const state = getOwnerStampState();
+      cachedOwnerDb = state.stamp === null ? null : loadOwnerCanonDbCache(db, state.stamp, state.cacheable);
+    }
+    return cachedOwnerDb;
+  };
   const liveExternalEvent = (id: string): boolean => {
     const cached = liveEvents.get(id);
     if (cached !== undefined) return cached;
+    if (isOwner) {
+      if (ownerLiveCache === undefined) {
+        const state = getOwnerStampState();
+        ownerLiveCacheable = state.cacheable;
+        if (state.stamp !== null) {
+          const existing = ownerLiveEventsByDb.get(db);
+          if (existing !== undefined && existing.stamp === state.stamp) {
+            ownerLiveCache = existing.events;
+          } else if (state.cacheable) {
+            const fresh = new Map<string, boolean>();
+            ownerLiveEventsByDb.set(db, { stamp: state.stamp, events: fresh });
+            ownerLiveCache = fresh;
+          } else {
+            ownerLiveCache = null;
+          }
+        } else {
+          ownerLiveCache = null;
+        }
+      }
+      if (ownerLiveCache !== null) {
+        const crossHit = ownerLiveCache.get(id);
+        if (crossHit !== undefined) {
+          if (liveEvents.size < 65_536) liveEvents.set(id, crossHit);
+          return crossHit;
+        }
+      }
+    }
     const ok = readLiveEvent(db, id)?.origin === "external";
     if (liveEvents.size < 65_536) liveEvents.set(id, ok);
+    if (ownerLiveCache !== null && ownerLiveCache !== undefined && ownerLiveCacheable && ownerLiveCache.size < MAX_OWNER_LIVE_EVENTS) {
+      ownerLiveCache.set(id, ok);
+    }
     return ok;
+  };
+  const buildBulkResolver = (): void => {
+    if (resolver !== undefined) return;
+    const unconstrainedOwner = isUnconstrainedOwnerGrant(ctx, grant);
+    const eligiblePaths = unconstrainedOwner
+      ? index.pages
+        .filter((candidate) => !index.deniedPaths.has(candidate.relPath) && eligible(candidate) && sensitivity(candidate.data["sensitivity"]) !== null)
+        .map((candidate) => candidate.relPath)
+      : index.pages
+        .filter((candidate) => !index.deniedPaths.has(candidate.relPath) && eligible(candidate) && authorize(grant, pageScope(ctx, candidate, grant)).allow)
+        .map((candidate) => candidate.relPath);
+    resolver = new CanonAuthorityResolver(db, eligiblePaths);
+    resolverPaths = new Set(eligiblePaths);
   };
   return {
     grantOf: lookupGrant,
     allowOwnerDecisionCache: true,
     ownerStamp() {
-      if (ctx.principal.kind !== "owner") return null;
-      if (cachedOwnerStamp === undefined) cachedOwnerStamp = ownerPageDecisionStamp(db);
-      return cachedOwnerStamp;
+      return getOwnerStampState().stamp;
+    },
+    ownerStampState: getOwnerStampState,
+    ownerDb: getOwnerDb,
+    prefetchPaths(paths) {
+      if (ownerResolvers === undefined || resolver !== undefined || paths.length === 0) return;
+      const missing: string[] = [];
+      for (const path of paths) {
+        if (path !== "" && !ownerResolvers.has(path)) missing.push(path);
+      }
+      if (missing.length === 0) return;
+      const batch = new CanonAuthorityResolver(db, missing);
+      for (const path of missing) ownerResolvers.set(path, batch);
     },
     evidence(page, context, historical) {
-      if (resolver === undefined) {
-        const eligiblePaths = index.pages
-          .filter((candidate) => !index.deniedPaths.has(candidate.relPath) && eligible(candidate) && authorize(grant, pageScope(ctx, candidate, grant)).allow)
-          .map((candidate) => candidate.relPath);
-        resolver = new CanonAuthorityResolver(db, eligiblePaths);
-        resolverPaths = new Set(eligiblePaths);
+      if (ownerResolvers !== undefined) {
+        const ownerDb = getOwnerDb();
+        const skipRecovery = ownerDb !== null && ownerDb.activeHolds.size === 0;
+        let pageResolver: CanonAuthorityResolver | undefined;
+        if (resolver !== undefined) {
+          pageResolver = resolverPaths!.has(page.relPath) ? resolver : undefined;
+        } else {
+          pageResolver = ownerResolvers.get(page.relPath);
+          if (pageResolver === undefined) {
+            if (ownerResolvers.size < MAX_LAZY_OWNER_RESOLVERS) {
+              pageResolver = new CanonAuthorityResolver(db, [page.relPath]);
+              ownerResolvers.set(page.relPath, pageResolver);
+            } else {
+              buildBulkResolver();
+              pageResolver = resolverPaths!.has(page.relPath) ? resolver : undefined;
+            }
+          }
+        }
+        return assessLivePageEvidence(
+          db,
+          page,
+          pageResolver,
+          context,
+          historical,
+          liveExternalEvent,
+          skipRecovery,
+        );
       }
+      if (resolver === undefined) buildBulkResolver();
       return assessLivePageEvidence(
         db,
         page,
@@ -513,40 +1112,29 @@ export function createPageReadAccess(
   };
 }
 
-/**
- * Owner-only comprehensive DB stamp covering all tables read by page/evidence
- * authorization (including typed world-canon support), while ignoring
- * committed `agent_audit` writes on the same handle. Never used for scoped agents.
- */
-function ownerPageDecisionStamp(db: Database): string | null {
-  if (db.inTransaction) return null;
-  const ver = db.query<{ dv: number; sv: number; tc: number }, []>(
-    "SELECT (SELECT data_version FROM pragma_data_version) AS dv, (SELECT schema_version FROM pragma_schema_version) AS sv, total_changes() AS tc",
-  ).get();
-  if (ver === null) return null;
-  return `${ver.dv}:${ver.sv}:${ver.tc - auditRowChanges(db)}:${canonReadGeneration(db)}:${sourcePolicyEpoch(db)}:${purgeReadEpoch(db)}:${claimsEpoch(db)}`;
-}
-
-function ownerDecisionCacheKey(
+function ownerDecisionCacheInfo(
   sourceCtx: ServeContext,
   grant: Grant,
   page: CanonPage,
   read?: CanonReadAccess,
-): string | null {
+): { key: string; cacheable: boolean } | null {
   if (
     read?.allowOwnerDecisionCache !== true ||
     sourceCtx.principal.kind !== "owner" ||
     sourceCtx.selection !== undefined ||
-    sourceCtx.db.inTransaction ||
     denyClassesOf(grant).length > 0
   ) {
     return null;
   }
-  const stamp = read?.ownerStamp !== undefined ? read.ownerStamp() : ownerPageDecisionStamp(sourceCtx.db);
-  if (stamp === null) return null;
-  return JSON.stringify([
+  const state = read?.ownerStampState !== undefined
+    ? read.ownerStampState()
+    : read?.ownerStamp !== undefined
+      ? { stamp: read.ownerStamp(), cacheable: !sourceCtx.db.inTransaction }
+      : ownerDbStampState(sourceCtx.db, true);
+  if (state.stamp === null) return null;
+  const key = JSON.stringify([
     resolve(sourceCtx.vaultPath),
-    stamp,
+    state.stamp,
     sourceCtx.sourcePurpose ?? "recall",
     grant.ceiling,
     grant.types,
@@ -565,6 +1153,7 @@ function ownerDecisionCacheKey(
     page.data["subjects"] ?? null,
     page.data["sources"] ?? null,
   ]);
+  return { key, cacheable: state.cacheable };
 }
 
 function cloneDecision(decision: ReturnType<typeof pageSnapshotDecision>): ReturnType<typeof pageSnapshotDecision> {
@@ -582,13 +1171,23 @@ function cloneDecision(decision: ReturnType<typeof pageSnapshotDecision>): Retur
 }
 
 export function pageDecision(
-  index: CanonIndex,
+  index: CanonOverview,
   grant: Grant,
   page: CanonPage,
   read?: CanonReadAccess,
 ): ReturnType<typeof pageSnapshotDecision> {
-  if (!selectedPage(index.sourceContext.db, index.sourceContext.selection, stringArray(page.data.sources).map(eventIdFromReference))) return { allow: false, reason: "held" };
-  if (index.deniedPaths.has(page.relPath) || index.generation !== canonReadGeneration(index.sourceContext.db) || index.holds.has(page.relPath)) return { allow: false, reason: "held" };
+  if (
+    index.sourceContext.selection !== undefined &&
+    !selectedPage(index.sourceContext.db, index.sourceContext.selection, stringArray(page.data.sources).map(eventIdFromReference))
+  ) return { allow: false, reason: "held" };
+  const ownerDb = read?.ownerDb?.() ?? null;
+  const currentGeneration =
+    ownerDb !== null
+      ? ownerDb.generation
+      : read?.scopedBatch !== undefined
+        ? read.scopedBatch.generation
+        : canonReadGeneration(index.sourceContext.db);
+  if (index.deniedPaths.has(page.relPath) || index.generation !== currentGeneration || index.holds.has(page.relPath)) return { allow: false, reason: "held" };
   return pageSnapshotDecision(index.sourceContext, grant, page, false, read);
 }
 
@@ -602,10 +1201,13 @@ export function pageSnapshotDecision(
 ):
   | { allow: true; sensitivity: Sensitivity; taint: PageTaint; evidence: Extract<LivePageEvidence, { admitted: true }> }
   | { allow: false; reason: DenyReason } {
-  const cacheKey = historicalSnapshot ? null : ownerDecisionCacheKey(sourceCtx, grant, page, read);
-  const decisionCache = cacheKey === null ? null : ownerDecisionMap(sourceCtx.db);
-  if (cacheKey !== null && decisionCache !== null) {
-    const cached = decisionCache.get(cacheKey);
+  const cacheInfo =
+    historicalSnapshot || read?.skipDecisionCache === true
+      ? null
+      : ownerDecisionCacheInfo(sourceCtx, grant, page, read);
+  const decisionCache = cacheInfo === null ? null : ownerDecisionMap(sourceCtx.db);
+  if (cacheInfo !== null && decisionCache !== null) {
+    const cached = decisionCache.get(cacheInfo.key);
     if (cached !== undefined) return cloneDecision(cached);
   }
   // Both labels are read first so the served chunk carries narrowed types
@@ -613,33 +1215,83 @@ export function pageSnapshotDecision(
   // owner included: an unstamped page may be verbatim capture, and serving
   // it as canon would hand a reader capture dressed as produced prose.
   const store = (result: ReturnType<typeof pageSnapshotDecision>): ReturnType<typeof pageSnapshotDecision> => {
-    if (cacheKey !== null && decisionCache !== null) {
+    if (cacheInfo !== null && cacheInfo.cacheable && decisionCache !== null) {
       if (decisionCache.size >= MAX_OWNER_DECISION_CACHE) {
         decisionCache.delete(decisionCache.keys().next().value!);
       }
-      decisionCache.set(cacheKey, cloneDecision(result));
+      decisionCache.set(cacheInfo.key, cloneDecision(result));
     }
     return result;
   };
-  const scope = authorize(grant, pageScope(sourceCtx, page, grant));
-  if (!scope.allow) return store(scope);
-  if (canonReadHeld(sourceCtx, page)) return store({ allow: false, reason: "held" });
+  const unconstrainedOwner = isUnconstrainedOwnerGrant(sourceCtx, grant);
+  if (unconstrainedOwner) {
+    if (sensitivity(page.data["sensitivity"]) === null) return store({ allow: false, reason: "missing_sensitivity" });
+  } else {
+    const scope = authorize(grant, pageScope(sourceCtx, page, grant));
+    if (!scope.allow) return store(scope);
+  }
+  const ownerDb = read?.ownerDb?.() ?? null;
+  const scopedBatch = read?.scopedBatch;
+  if (canonReadHeld(sourceCtx, page, ownerDb, scopedBatch)) return store({ allow: false, reason: "held" });
   const context = {...sourceCtx,principal:{...sourceCtx.principal,grant}};
   const evidence = read === undefined
     ? assessLivePageEvidence(sourceCtx.db, page, undefined, context, historicalSnapshot)
     : read.evidence(page, context, historicalSnapshot);
   if (!evidence.admitted) return store({ allow: false, reason: "held" });
-  if (!sourceEventsAllowed(sourceCtx.db, evidence.sourceIds, { owner: sourceCtx.principal.kind === "owner", purpose: sourceCtx.sourcePurpose ?? "recall", ...(read === undefined ? {} : { grantOf: read.grantOf }) })) return store({ allow: false, reason: "held" });
-  const original = sensitivity(page.data["sensitivity"]);
-  const label = original === null ? null : sourceSensitivity(sourceCtx.db, evidence.sourceIds, original, read?.grantOf);
+  const sourcePurpose = sourceCtx.sourcePurpose ?? "recall";
+  const batchCoversSources =
+    scopedBatch !== undefined &&
+    !historicalSnapshot &&
+    evidence.sourceIds.every((id) => scopedBatch.checkedSourceIds.has(id));
+  let label: Sensitivity | null;
+  if (batchCoversSources) {
+    for (let i = 0; i < evidence.sourceIds.length; i += 1) {
+      if (!scopedBatch!.sourceFloors.has(evidence.sourceIds[i]!)) {
+        return store({ allow: false, reason: "held" });
+      }
+    }
+    const original = sensitivity(page.data["sensitivity"]);
+    if (original === null) {
+      label = null;
+    } else {
+      let raised: Sensitivity = original;
+      for (let i = 0; i < evidence.sourceIds.length; i += 1) {
+        raised = raiseSensitivity(raised, scopedBatch!.sourceFloors.get(evidence.sourceIds[i]!)!);
+      }
+      label = raised;
+    }
+  } else {
+    const preverifiedAllowed =
+      sourceCtx.principal.kind === "owner" && sourceCtx.selection === undefined
+        ? read?.preverifiedSourcesAllowed?.(page, sourcePurpose, historicalSnapshot)
+        : undefined;
+    if (
+      preverifiedAllowed === false ||
+      (preverifiedAllowed === undefined &&
+        !sourceEventsAllowed(sourceCtx.db, evidence.sourceIds, {
+          owner: sourceCtx.principal.kind === "owner",
+          purpose: sourcePurpose,
+          ...(read === undefined ? {} : { grantOf: read.grantOf }),
+        }))
+    ) {
+      return store({ allow: false, reason: "held" });
+    }
+    const original = sensitivity(page.data["sensitivity"]);
+    label = original === null ? null : sourceSensitivity(sourceCtx.db, evidence.sourceIds, original, read?.grantOf);
+  }
   if (label === null) return store({ allow: false, reason: "missing_sensitivity" });
   const recordedTaint = asTaint(page.data["taint"]);
   if (recordedTaint === null) return store({ allow: false, reason: "missing_taint" });
   // Earlier typed model pages may have a receipted clean stamp. Tighten their
   // served trust class without rewriting the immutable receipt or page image.
-  const receipt = evidence.revision.authority === "model_inference"
-    ? getWorldCanonReceipt(sourceCtx.db, evidence.revision.receipt_id) : null;
+  const receipt =
+    recordedTaint !== "quoted" && evidence.revision.authority === "model_inference"
+      ? getWorldCanonReceipt(sourceCtx.db, evidence.revision.receipt_id)
+      : null;
   const taint = receipt !== null ? "quoted" : recordedTaint;
+  if (unconstrainedOwner) {
+    return store({ allow: true, sensitivity: label, taint, evidence });
+  }
   // A page is as old as its evidence and carries the classes of its sources.
   const decision = authorize(grant, {
     ...scopeForSources(sourceCtx, page, evidence.sourceIds, grant),
@@ -681,8 +1333,8 @@ export function canonChunk(
     sensitivity: decision.sensitivity,
     taint: decision.taint,
     authority: evidence.revision.authority,
-    subjects: stringArray(page.data["subjects"]),
-    sources: stringArray(page.data["sources"]),
+    subjects: [...stringArray(page.data["subjects"])],
+    sources: [...stringArray(page.data["sources"])],
     excerpt,
     truncated,
   };

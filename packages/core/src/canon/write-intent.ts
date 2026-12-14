@@ -1,7 +1,7 @@
 import { completedEventPurgeProofs, type CompletedEventPurgeProof } from "../ledger/purge";
 import { isErasedReceipt, rowToReceiptRecord, type CanonReceiptRow } from "./receipts";
 import { CANON_RECEIPT_V1_KEYS, isWorldCanonReceipt, parseWorldCanonReceipt, type RetainedWorldCanonReceipt, type WorldCanonReceiptRecord, type ErasedWorldCanonReceipt, eraseWorldReceipt } from "./world-receipt";
-import { assertRetainedWorldBasis, assertWorldBasis, assertWorldCanonPage, selectWorldMaterialization } from "./world-materialization";
+import { assertWorldCanonAdmission, assertWorldCanonPage, selectWorldMaterialization } from "./world-materialization";
 import { validateRetainedReceipt } from "./receipt-validation";
 import type { Database } from "bun:sqlite";
 import { requireSourceEvents, sourcePolicyEpoch } from "../ledger/source-grants";
@@ -215,15 +215,6 @@ function boundedRows(db: Database, sql: string, ...args: (string | null)[]): unk
   if (rows.length > MAX_BINDINGS) recoveryFailure("intent_invalid");
   return rows;
 }
-function eventDigest(db: Database, eventId: string): string {
-  return digest([
-    db.query("SELECT event_id,content_hash,origin,origin_binding,origin_binding_version FROM events WHERE event_id=?").get(eventId),
-    db.query("SELECT * FROM source_event_bindings WHERE event_id=?").get(eventId),
-    db.query("SELECT * FROM native_owner_evidence WHERE event_id=?").get(eventId),
-    db.query("SELECT g.* FROM source_grants g JOIN source_event_bindings b ON b.source_key=g.source_key WHERE b.event_id=?").get(eventId),
-    boundedRows(db, "SELECT receipt_id,event_id,connector_id,reason,purged_at FROM event_purges WHERE event_id=? ORDER BY receipt_id", eventId),
-  ]);
-}
 function pageSources(bytes: Buffer | null): string[] {
   if (bytes === null) return [];
   const sources = parseFrontmatter(FATAL_UTF8.decode(bytes)).data["sources"];
@@ -241,15 +232,96 @@ export function captureCanonAdmission(db: Database, receipt: CanonReceipt, compl
     ...db.query<{ claim_id: string }, [string]>(`SELECT c.claim_id FROM claims c JOIN canon_receipts r ON r.receipt_id=c.receipt_id WHERE r.page_path=? ORDER BY c.claim_id LIMIT ${MAX_BINDINGS + 1}`).all(receipt.page_path).map(row => row.claim_id),
   ])].sort();
   if (claimIds.length > MAX_BINDINGS) recoveryFailure("intent_invalid");
-  const eventIds = [...new Set([...receipt.provenance, ...pageSources(before), ...pageSources(after)].map(eventIdFromReference))].sort();
+  const beforeSources = pageSources(before);
+  const afterSources = pageSources(after);
+  const eventIds = [...new Set([...receipt.provenance, ...beforeSources, ...afterSources].map(eventIdFromReference))].sort();
   if (eventIds.length > MAX_BINDINGS) recoveryFailure("intent_invalid");
-  const sources = eventIds.map(event_id => ({ event_id, source_key: db.query<{ source_key: string }, [string]>("SELECT source_key FROM source_event_bindings WHERE event_id=?").get(event_id)?.source_key ?? "" }));
+
+  // Batch SQL lookups across claims and events instead of 7*N per-row queries.
+  const claimRows = new Map<string, Record<string, unknown>>();
+  for (let offset = 0; offset < claimIds.length; offset += 500) {
+    const batch = claimIds.slice(offset, offset + 500);
+    const slots = batch.map(() => "?").join(",");
+    for (const row of db.query<Record<string, unknown>, string[]>(`SELECT * FROM claims WHERE claim_id IN (${slots})`).all(...batch)) {
+      claimRows.set(row["claim_id"] as string, row);
+    }
+  }
+
+  const evRows = new Map<string, Record<string, unknown>>();
+  const bindRows = new Map<string, Record<string, unknown>>();
+  const nativeRows = new Map<string, Record<string, unknown>>();
+  const purgeRows = new Map<string, Record<string, unknown>[]>();
+  const sourceKeys = new Set<string>();
+  for (let offset = 0; offset < eventIds.length; offset += 500) {
+    const batch = eventIds.slice(offset, offset + 500);
+    const slots = batch.map(() => "?").join(",");
+    for (const row of db.query<Record<string, unknown>, string[]>(
+      `SELECT event_id,content_hash,origin,origin_binding,origin_binding_version FROM events WHERE event_id IN (${slots})`,
+    ).all(...batch)) {
+      evRows.set(row["event_id"] as string, row);
+    }
+    for (const row of db.query<Record<string, unknown>, string[]>(
+      `SELECT * FROM source_event_bindings WHERE event_id IN (${slots})`,
+    ).all(...batch)) {
+      const eventId = row["event_id"] as string;
+      bindRows.set(eventId, row);
+      if (typeof row["source_key"] === "string") sourceKeys.add(row["source_key"]);
+    }
+    for (const row of db.query<Record<string, unknown>, string[]>(
+      `SELECT * FROM native_owner_evidence WHERE event_id IN (${slots})`,
+    ).all(...batch)) {
+      nativeRows.set(row["event_id"] as string, row);
+    }
+    for (const row of db.query<Record<string, unknown>, string[]>(
+      `SELECT receipt_id,event_id,connector_id,reason,purged_at FROM event_purges WHERE event_id IN (${slots}) ORDER BY receipt_id`,
+    ).all(...batch)) {
+      const eventId = row["event_id"] as string;
+      let list = purgeRows.get(eventId);
+      if (list === undefined) { list = []; purgeRows.set(eventId, list); }
+      list.push(row);
+      if (list.length > MAX_BINDINGS) recoveryFailure("intent_invalid");
+    }
+  }
+
+  const grantRows = new Map<string, Record<string, unknown>>();
+  if (sourceKeys.size > 0) {
+    const keys = [...sourceKeys];
+    for (let offset = 0; offset < keys.length; offset += 500) {
+      const batch = keys.slice(offset, offset + 500);
+      const slots = batch.map(() => "?").join(",");
+      for (const row of db.query<Record<string, unknown>, string[]>(
+        `SELECT * FROM source_grants WHERE source_key IN (${slots})`,
+      ).all(...batch)) {
+        grantRows.set(row["source_key"] as string, row);
+      }
+    }
+  }
+
+  const sources = eventIds.map(event_id => ({
+    event_id,
+    source_key: (bindRows.get(event_id)?.["source_key"] as string | undefined) ?? "",
+  }));
+  const events = eventIds.map(id => {
+    const binding = bindRows.get(id) ?? null;
+    const grantKey = binding === null ? undefined : (binding["source_key"] as string | undefined);
+    return {
+      id,
+      digest: digest([
+        evRows.get(id) ?? null,
+        binding,
+        nativeRows.get(id) ?? null,
+        grantKey === undefined ? null : (grantRows.get(grantKey) ?? null),
+        purgeRows.get(id) ?? [],
+      ]),
+    };
+  });
   const claimJson = JSON.stringify(claimIds);
   return {
     source_epoch: sourcePolicyEpoch(db),
-    claims: claimIds.map(id => ({ id, digest: queryDigest(db, "SELECT * FROM claims WHERE claim_id=?", id) })),
-    events: eventIds.map(id => ({ id, digest: eventDigest(db, id) })), sources,
-    derive_ids: [...new Set((completion.mode === "purge" ? pageSources(after) : [...receipt.provenance, ...pageSources(after)]).map(eventIdFromReference))].sort(),
+    claims: claimIds.map(id => ({ id, digest: digest(claimRows.get(id) ?? null) })),
+    events,
+    sources,
+    derive_ids: [...new Set((completion.mode === "purge" ? afterSources : [...receipt.provenance, ...afterSources]).map(eventIdFromReference))].sort(),
     predecessor_digest: canonPredecessorDigest(db, receipt),
     original_digest: digest(completion.original_receipt_id === null ? null : getCanonReceipt(db, completion.original_receipt_id)),
     page_index_digest: digest(pageIndexByPath(db, receipt.page_path)),
@@ -278,51 +350,77 @@ function currentClaimGuards(db: Database, current: Guard[], admitted: readonly G
     return digest(legacy) === expected ? { id: guard.id, digest: expected } : guard;
   });
 }
+const lastTxAdmission = new WeakMap<Database, { stamp: string; intentJson: string }>();
+
+function txDbStamp(db: Database): string {
+  const row = db.query<{ dv: number; sv: number; tc: number }, []>(
+    "SELECT (SELECT data_version FROM pragma_data_version) AS dv, (SELECT schema_version FROM pragma_schema_version) AS sv, total_changes() AS tc",
+  ).get()!;
+  return `${row.dv}:${row.sv}:${row.tc}`;
+}
+
 export function assertCanonAdmission(db: Database, intent: CanonWriteIntent): void {
+  const inTx = db.inTransaction;
+  let intentJson = "";
+  let txStamp = "";
+  if (inTx) {
+    txStamp = txDbStamp(db);
+    intentJson = JSON.stringify(intent);
+    const cached = lastTxAdmission.get(db);
+    if (cached !== undefined && cached.stamp === txStamp && cached.intentJson === intentJson) {
+      return;
+    }
+  }
+  const beforeBytes = decodeCanonImage(intent.before_base64);
+  const afterBytes = decodeCanonImage(intent.after_base64);
   if (isWorldCanonReceipt(intent.receipt)) {
-    if ((latestWorldReceiptRecord(db,intent.receipt.page_path)?.receipt_id??null)!==intent.receipt.prior_receipt_id) recoveryFailure("predecessor_changed",intent.receipt.receipt_id);
+    if ((latestWorldReceiptRecord(db, intent.receipt.page_path)?.receipt_id ?? null) !== intent.receipt.prior_receipt_id) recoveryFailure("predecessor_changed", intent.receipt.receipt_id);
     try {
-      if(intent.version!==3)assertRetainedWorldBasis(db, intent.receipt.basis.before);
-      assertWorldBasis(db, intent.receipt.basis.after, intent.completion.mode === "revert");
-      if(intent.version!==3){assertWorldCanonPage(db,intent.receipt,decodeCanonImage(intent.before_base64),"before","receipt_custody");assertWorldCanonPage(db,intent.receipt,decodeCanonImage(intent.after_base64),"after");}
+      assertWorldCanonAdmission(db, intent.receipt, beforeBytes, afterBytes, {
+        revert: intent.completion.mode === "revert",
+        verifyBefore: intent.version !== 3,
+        verifyPages: intent.version !== 3,
+      });
     } catch { recoveryFailure("authority_changed", intent.receipt.receipt_id); }
   }
-  if(intent.version===3) {
-    const proofs=completedEventPurgeProofs(db,intent.erasure.proofs.map(item=>item.event_id));
-    if(proofs===null||JSON.stringify(proofs)!==JSON.stringify(intent.erasure.proofs))recoveryFailure("authority_changed",intent.receipt.receipt_id);
-    const match=/^auto\/world\/([0-9a-f]{32})\.md$/.exec(intent.receipt.page_path);
-    const prior=latestWorldReceiptRecord(db,intent.receipt.page_path);
-    if(match===null||prior===null||(isErasedReceipt(prior)?intent.receipt.before_hash!==ABSENT_PAGE_HASH||intent.receipt.basis.before!==null:prior.after_hash!==intent.receipt.before_hash||digest(prior.basis.after)!==digest(intent.receipt.basis.before)))recoveryFailure("predecessor_changed",intent.receipt.receipt_id);
-    const purged=new Set(proofs.map(proof=>proof.event_id));
-    const rows=db.query<CanonReceiptRow,[string]>("SELECT * FROM canon_receipts WHERE page_path=? AND record_codec='kizuki.canon-receipt/v2' ORDER BY receipt_id LIMIT 8193").all(intent.receipt.page_path);
-    if(rows.length>8192)recoveryFailure("intent_invalid",intent.receipt.receipt_id);
-    const affected:RetainedWorldCanonReceipt[]=[];
-    for(const row of rows){const record=rowToReceiptRecord(row);if(isErasedReceipt(record)||!isWorldCanonReceipt(record))recoveryFailure("receipt_changed",intent.receipt.receipt_id);if(record.provenance.some(id=>purged.has(eventIdFromReference(id))))affected.push(record);}
-    const guards=affected.map(record=>({receipt_id:record.receipt_id,digest:digest(record)}));
-    if(digest(guards)!==digest(intent.erasure.receipt_guards))recoveryFailure("receipt_changed",intent.receipt.receipt_id);
-    const archives=new Map<string,string>();
-    for(const record of affected)if(record.archive_path!==null&&record.before_hash!==null){const existing=archives.get(record.archive_path);if(existing!==undefined&&existing!==record.before_hash)recoveryFailure("archive_changed",intent.receipt.receipt_id);archives.set(record.archive_path,record.before_hash);}
-    if(digest([...archives].map(([path,hash])=>({path,hash})))!==digest(intent.erasure.archives))recoveryFailure("archive_changed",intent.receipt.receipt_id);
-    const selected=intent.receipt.before_hash===ABSENT_PAGE_HASH?null:selectWorldMaterialization(db,match[1]!);
+  if (intent.version === 3) {
+    const proofs = completedEventPurgeProofs(db, intent.erasure.proofs.map(item => item.event_id));
+    if (proofs === null || JSON.stringify(proofs) !== JSON.stringify(intent.erasure.proofs)) recoveryFailure("authority_changed", intent.receipt.receipt_id);
+    const match = /^auto\/world\/([0-9a-f]{32})\.md$/.exec(intent.receipt.page_path);
+    const prior = latestWorldReceiptRecord(db, intent.receipt.page_path);
+    if (match === null || prior === null || (isErasedReceipt(prior) ? intent.receipt.before_hash !== ABSENT_PAGE_HASH || intent.receipt.basis.before !== null : prior.after_hash !== intent.receipt.before_hash || digest(prior.basis.after) !== digest(intent.receipt.basis.before))) recoveryFailure("predecessor_changed", intent.receipt.receipt_id);
+    const purged = new Set(proofs.map(proof => proof.event_id));
+    const rows = db.query<CanonReceiptRow, [string]>("SELECT * FROM canon_receipts WHERE page_path=? AND record_codec='kizuki.canon-receipt/v2' ORDER BY receipt_id LIMIT 8193").all(intent.receipt.page_path);
+    if (rows.length > 8192) recoveryFailure("intent_invalid", intent.receipt.receipt_id);
+    const affected: RetainedWorldCanonReceipt[] = [];
+    for (const row of rows) { const record = rowToReceiptRecord(row); if (isErasedReceipt(record) || !isWorldCanonReceipt(record)) recoveryFailure("receipt_changed", intent.receipt.receipt_id); if (record.provenance.some(id => purged.has(eventIdFromReference(id)))) affected.push(record); }
+    const guards = affected.map(record => ({ receipt_id: record.receipt_id, digest: digest(record) }));
+    if (digest(guards) !== digest(intent.erasure.receipt_guards)) recoveryFailure("receipt_changed", intent.receipt.receipt_id);
+    const archives = new Map<string, string>();
+    for (const record of affected) if (record.archive_path !== null && record.before_hash !== null) { const existing = archives.get(record.archive_path); if (existing !== undefined && existing !== record.before_hash) recoveryFailure("archive_changed", intent.receipt.receipt_id); archives.set(record.archive_path, record.before_hash); }
+    if (digest([...archives].map(([path, hash]) => ({ path, hash }))) !== digest(intent.erasure.archives)) recoveryFailure("archive_changed", intent.receipt.receipt_id);
+    const selected = intent.receipt.before_hash === ABSENT_PAGE_HASH ? null : selectWorldMaterialization(db, match[1]!);
     // An unfinished older intent must keep its recorded rendering, not adopt
     // new prose during recovery. All semantic/support identities still match,
     // and the stored image below is reconstructed using its exact discriminator.
-    const selectedBasis=selected?.basis.map(item=>{
-      const expected=intent.receipt.basis.after?.find(prior=>prior.claim_id===item.claim_id);
-      if(expected?.rendering!==undefined)return item;
-      const {rendering:_rendering,...legacy}=item;return legacy;
-    })??null;
-    if(digest(selectedBasis)!==digest(intent.receipt.basis.after))recoveryFailure("authority_changed",intent.receipt.receipt_id);
-    const final=intent.erasure.final_receipt,after=decodeCanonImage(intent.after_base64);
-    if(isErasedReceipt(final)&&(after!==null||intent.receipt.after_hash!==ABSENT_PAGE_HASH||intent.receipt.basis.after!==null))recoveryFailure("intent_invalid",intent.receipt.receipt_id);
-    if(!isErasedReceipt(final)){try{assertWorldCanonPage(db,final,after,"after");}catch{recoveryFailure("authority_changed",intent.receipt.receipt_id);}}
-
+    const selectedBasis = selected?.basis.map(item => {
+      const expected = intent.receipt.basis.after?.find(prior => prior.claim_id === item.claim_id);
+      if (expected?.rendering !== undefined) return item;
+      const { rendering: _rendering, ...legacy } = item; return legacy;
+    }) ?? null;
+    if (digest(selectedBasis) !== digest(intent.receipt.basis.after)) recoveryFailure("authority_changed", intent.receipt.receipt_id);
+    const final = intent.erasure.final_receipt;
+    if (isErasedReceipt(final) && (afterBytes !== null || intent.receipt.after_hash !== ABSENT_PAGE_HASH || intent.receipt.basis.after !== null)) recoveryFailure("intent_invalid", intent.receipt.receipt_id);
+    if (!isErasedReceipt(final)) { try { assertWorldCanonPage(db, final, afterBytes, "after"); } catch { recoveryFailure("authority_changed", intent.receipt.receipt_id); } }
   }
-  const captured = captureCanonAdmission(db, intent.receipt, intent.completion, decodeCanonImage(intent.before_base64), decodeCanonImage(intent.after_base64), intent.admission.claims.map(claim => claim.id));
+  const captured = captureCanonAdmission(db, intent.receipt, intent.completion, beforeBytes, afterBytes, intent.admission.claims.map(claim => claim.id));
   const current = { ...captured, claims: currentClaimGuards(db, captured.claims, intent.admission.claims) };
   if (current.source_epoch !== intent.admission.source_epoch || digest(current.events) !== digest(intent.admission.events) || digest(current.claims) !== digest(intent.admission.claims) || digest(current.sources) !== digest(intent.admission.sources)) recoveryFailure("authority_changed", intent.receipt.receipt_id);
   if (digest(current) !== digest(intent.admission)) recoveryFailure("predecessor_changed", intent.receipt.receipt_id);
   requireSourceEvents(db, intent.admission.derive_ids, { owner: true, purpose: "derive" });
+  if (inTx) {
+    lastTxAdmission.set(db, { stamp: txDbStamp(db), intentJson });
+  }
 }
 
 /** Restoring a committed independent page does not complete the pending intent. */

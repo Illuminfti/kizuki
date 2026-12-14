@@ -1,31 +1,18 @@
-import { TelegramConnectorError } from "./api";
-import type {
-  MessagesQuery,
-  SignInFlow,
-  TelegramApi,
-  TelegramDialog,
-  TelegramMessage,
-  TelegramUser,
-} from "./api";
+import { telegramError } from "./api";
+import type { MessagesQuery, SignInFlow, TelegramApi, TelegramConnectorError, TelegramDialog, TelegramMessage, TelegramUser } from "./api";
 import type { TelegramDeps } from "./connector";
-import {
-  FIXTURE_CREDENTIALS,
-  FIXTURE_OBSERVED_AT,
-  FIXTURE_SESSION,
-  fixtureAccount,
-} from "./fixture";
+import { FIXTURE_CREDENTIALS, FIXTURE_OBSERVED_AT, FIXTURE_SESSION, fixtureAccount } from "./fixture";
 import type { ScriptedAccount, ScriptedSignIn } from "./fixture";
 
 export class ScriptedTelegramApi implements TelegramApi {
   readonly calls: { method: keyof TelegramApi; args: unknown[] }[] = [];
-  /** Every answer the sign-in flow handed over, so a test can see what was sent. */
   readonly answers: string[] = [];
   readonly #account: ScriptedAccount;
   readonly #session: string;
+  readonly #hidden: TelegramDialog[] = [];
   #authorized: boolean;
   #reachable = true;
   #messageCalls = 0;
-  readonly #hidden: TelegramDialog[] = [];
   #floodFired = false;
   #signInFloods = 0;
   #listingFlood: number | null = null;
@@ -38,96 +25,67 @@ export class ScriptedTelegramApi implements TelegramApi {
     this.#authorized = account.authorized;
   }
 
-  async connect(): Promise<void> {
-    this.#record("connect", []);
-    this.#assertReachable();
-  }
-
-  async disconnect(): Promise<void> {
-    this.#record("disconnect", []);
-  }
+  async connect(): Promise<void> { this.#enter("connect", []); }
+  async disconnect(): Promise<void> { this.calls.push({ method: "disconnect", args: [] }); }
 
   async isAuthorized(): Promise<boolean> {
-    this.#record("isAuthorized", []);
-    this.#assertReachable();
-    const probeFlood = this.#probeFlood;
-    if (probeFlood !== null) {
+    this.#enter("isAuthorized", []);
+    if (this.#probeFlood !== null) {
+      const seconds = this.#probeFlood;
       this.#probeFlood = null;
-      throw waitError(probeFlood);
+      throw waitError(seconds);
     }
     return this.#authorized;
   }
 
   async start(flow: SignInFlow): Promise<void> {
-    this.#record("start", [flow.phone]);
-    this.#assertReachable();
+    this.#enter("start", [flow.phone]);
     const script = this.#account.sign_in;
     if (script === undefined) {
-      throw new TelegramConnectorError(
-        "unauthenticated",
-        "kizuki.telegram: the scripted account refuses interactive sign-in",
-      );
+      throw telegramError("unauthenticated", "the scripted account refuses interactive sign-in");
     }
-    const flood = script.flood;
-    if (flood !== undefined && this.#signInFloods < flood.times) {
+    if (script.flood !== undefined && this.#signInFloods < script.flood.times) {
       this.#signInFloods += 1;
-      throw waitError(flood.seconds);
+      throw waitError(script.flood.seconds);
     }
     await this.#collect(flow, script, "code");
-    if (script.password !== undefined) {
-      await this.#collect(flow, script, "password");
-    }
+    if (script.password !== undefined) await this.#collect(flow, script, "password");
     this.#authorized = true;
   }
 
   async me(): Promise<TelegramUser> {
-    this.#record("me", []);
-    this.#assertReachable();
-    this.#assertAuthorized();
+    this.#enter("me", [], true);
     return this.#account.me;
   }
 
   saveSession(): string {
-    this.#record("saveSession", []);
+    this.calls.push({ method: "saveSession", args: [] });
     return this.#session;
   }
 
   async *dialogs(limit: number): AsyncGenerator<TelegramDialog> {
-    this.#record("dialogs", [limit]);
-    this.#assertReachable();
-    this.#assertAuthorized();
+    this.#enter("dialogs", [limit], true);
     await this.#latency?.wait(this.#latency.ms);
-    const listingFlood = this.#listingFlood;
-    if (listingFlood !== null) {
+    if (this.#listingFlood !== null) {
+      const seconds = this.#listingFlood;
       this.#listingFlood = null;
-      throw waitError(listingFlood);
+      throw waitError(seconds);
     }
-    for (const dialog of this.#account.dialogs.slice(0, limit)) {
-      yield dialog;
-    }
+    yield* this.#account.dialogs.slice(0, limit);
   }
 
-  async *messages(
-    peer_id: string,
-    query: MessagesQuery,
-  ): AsyncGenerator<TelegramMessage> {
-    this.#record("messages", [peer_id, query]);
-    this.#assertReachable();
-    this.#assertAuthorized();
+  async *messages(peer_id: string, query: MessagesQuery): AsyncGenerator<TelegramMessage> {
+    this.#enter("messages", [peer_id, query], true);
     await this.#latency?.wait(this.#latency.ms);
     this.#messageCalls += 1;
     const flood = this.#account.flood;
-    const floods =
-      flood !== undefined &&
-      !this.#floodFired &&
-      this.#messageCalls > flood.after_calls;
+    const floods = flood !== undefined && !this.#floodFired && this.#messageCalls > flood.after_calls;
     let yielded = 0;
     for (const message of this.#account.messages[peer_id] ?? []) {
       if (message.id <= query.min_id) continue;
       if (query.max_id !== undefined && message.id >= query.max_id) continue;
       if (yielded >= query.limit) return;
-      // A wait mid-dialog is the interesting case: the caller must keep the
-      // records it already has and resume from exactly the last one.
+      // Trigger mid-dialog wait after one message so resume semantics are exercised.
       if (floods && yielded === 1) break;
       yield message;
       yielded += 1;
@@ -139,137 +97,66 @@ export class ScriptedTelegramApi implements TelegramApi {
   }
 
   async logOut(): Promise<void> {
-    this.#record("logOut", []);
-    this.#assertReachable();
-    this.#assertAuthorized();
+    this.#enter("logOut", [], true);
     this.#authorized = false;
   }
 
   edit(peer_id: string, id: number, text: string, edit_date: number): void {
-    const message = (this.#account.messages[peer_id] ?? []).find(
-      (candidate) => candidate.id === id,
-    );
+    const message = (this.#account.messages[peer_id] ?? []).find((c) => c.id === id);
     if (message === undefined) {
-      throw new TelegramConnectorError(
-        "parse_error",
-        "kizuki.telegram: the scripted account has no such message",
-      );
+      throw telegramError("parse_error", "the scripted account has no such message");
     }
     message.text = text;
     message.edit_date = edit_date;
   }
 
-  append(peer_id: string, message: TelegramMessage): void {
-    const existing = this.#account.messages[peer_id];
-    if (existing === undefined) {
-      this.#account.messages[peer_id] = [message];
-      return;
-    }
-    existing.push(message);
-  }
+  append(peer_id: string, message: TelegramMessage): void { (this.#account.messages[peer_id] ??= []).push(message); }
 
   addDialog(dialog: TelegramDialog, messages: TelegramMessage[] = []): void {
     this.#account.dialogs.push(dialog);
     this.#account.messages[dialog.peer_id] = messages;
   }
 
-  /**
-   * Drops a dialog from the listing while its history stays readable: what a
-   * chat past the listing ceiling, or one the owner archived, looks like.
-   */
   hideDialog(peer_id: string): void {
-    this.#hidden.push(
-      ...this.#account.dialogs.filter((dialog) => dialog.peer_id === peer_id),
-    );
-    this.#account.dialogs = this.#account.dialogs.filter(
-      (dialog) => dialog.peer_id !== peer_id,
-    );
+    const kept: TelegramDialog[] = [];
+    for (const dialog of this.#account.dialogs) {
+      (dialog.peer_id === peer_id ? this.#hidden : kept).push(dialog);
+    }
+    this.#account.dialogs = kept;
   }
 
-  /** Puts back everything `hideDialog` took out, in its original order. */
-  showDialogs(): void {
-    this.#account.dialogs.push(...this.#hidden.splice(0));
-  }
+  showDialogs(): void { this.#account.dialogs.push(...this.#hidden.splice(0)); }
+  latency(ms: number, wait: (ms: number) => Promise<void>): void { this.#latency = { ms, wait }; }
+  floodProbe(seconds: number): void { this.#probeFlood = seconds; }
+  floodListing(seconds: number): void { this.#listingFlood = seconds; }
+  revoke(): void { this.#authorized = false; }
+  disconnectNetwork(): void { this.#reachable = false; }
+  reconnectNetwork(): void { this.#reachable = true; }
 
-  /**
-   * Every `dialogs()` and `messages()` call waits `ms` first. `wait` is the
-   * caller's: a test advances a virtual clock there instead of sleeping.
-   */
-  latency(ms: number, wait: (ms: number) => Promise<void>): void {
-    this.#latency = { ms, wait };
-  }
-
-  /** Arms one wait report on the next authorization probe. */
-  floodProbe(seconds: number): void {
-    this.#probeFlood = seconds;
-  }
-
-  /** Arms one wait report on the next dialog listing. */
-  floodListing(seconds: number): void {
-    this.#listingFlood = seconds;
-  }
-
-  /** Arms one wait report `calls` further `messages()` calls from now. */
   floodAfter(calls: number, seconds: number): void {
     this.#account.flood = { after_calls: this.#messageCalls + calls, seconds };
     this.#floodFired = false;
   }
 
-  /** Models the account signing this session out elsewhere. */
-  revoke(): void {
-    this.#authorized = false;
-  }
-
-  disconnectNetwork(): void {
-    this.#reachable = false;
-  }
-
-  reconnectNetwork(): void {
-    this.#reachable = true;
-  }
-
-  async #collect(
-    flow: SignInFlow,
-    script: ScriptedSignIn,
-    field: "code" | "password",
-  ): Promise<void> {
+  async #collect(flow: SignInFlow, script: ScriptedSignIn, field: "code" | "password"): Promise<void> {
     const expected = field === "code" ? script.code : script.password;
-    const name =
-      field === "code" ? "PHONE_CODE_INVALID" : "PASSWORD_HASH_INVALID";
+    const name = field === "code" ? "PHONE_CODE_INVALID" : "PASSWORD_HASH_INVALID";
     for (;;) {
-      const supplied =
-        field === "code"
-          ? await flow.code()
-          : await flow.password(script.password_hint);
+      const supplied = field === "code" ? await flow.code() : await flow.password(script.password_hint);
       this.answers.push(supplied);
       if (supplied === expected) return;
       if (await flow.onError(name)) {
-        throw new TelegramConnectorError(
-          "parse_error",
-          `kizuki.telegram: telegram rejected the sign-in attempt (${name})`,
-        );
+        throw telegramError("parse_error", `telegram rejected the sign-in attempt (${name})`);
       }
     }
   }
 
-  #record(method: keyof TelegramApi, args: unknown[]): void {
+  #enter(method: keyof TelegramApi, args: unknown[], requireAuth = false): void {
     this.calls.push({ method, args });
-  }
-
-  #assertReachable(): void {
-    if (this.#reachable) return;
-    throw new TelegramConnectorError(
-      "unreachable",
-      "kizuki.telegram: telegram is unreachable",
-    );
-  }
-
-  #assertAuthorized(): void {
-    if (this.#authorized) return;
-    throw new TelegramConnectorError(
-      "unauthenticated",
-      "kizuki.telegram: this session is no longer authorized",
-    );
+    if (!this.#reachable) throw telegramError("unreachable", "telegram is unreachable");
+    if (requireAuth && !this.#authorized) {
+      throw telegramError("unauthenticated", "this session is no longer authorized");
+    }
   }
 }
 
@@ -287,9 +174,5 @@ export function scriptedDeps(
 }
 
 function waitError(seconds: number): TelegramConnectorError {
-  return new TelegramConnectorError(
-    "flood_wait",
-    `kizuki.telegram: telegram asked us to wait ${seconds}s`,
-    { retry_after: seconds },
-  );
+  return telegramError("flood_wait", `telegram asked us to wait ${seconds}s`, { retry_after: seconds });
 }

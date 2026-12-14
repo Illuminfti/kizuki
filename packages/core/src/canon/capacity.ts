@@ -20,10 +20,23 @@ export function requireCanonWriteCapacity(vaultPath: string, newLivePage: boolea
   // conservatively counted above must never permanently consume live slots.
   const report = listCanonPagesReport(vaultPath);
   const capacity = canonCapacity(report.pages, report.truncated, limits);
-  if (report.truncated || fatalCanonSkips(report.skipped).length > 0 ||
-      report.scanned_files + additionalFiles > limits.walk_files ||
-      report.scanned_bytes + Math.max(0, additionalBytes) > limits.walk_bytes) {
-    throw new CanonWriteError("canon_scan_incomplete", "canon inventory is incomplete or the write exceeds its resource budget; raise max_scan_files or max_scan_bytes under [canon] in .kizuki/serve.toml; run kizuki doctor");
+  const fatal = fatalCanonSkips(report.skipped);
+  const budgetExceeded =
+    report.truncated ||
+    report.scanned_files + additionalFiles > limits.walk_files ||
+    report.scanned_bytes + Math.max(0, additionalBytes) > limits.walk_bytes;
+  if (fatal.length > 0 && !budgetExceeded) {
+    const codes = [...new Set(fatal.map((entry) => entry.code))].sort().join(", ");
+    throw new CanonWriteError(
+      "canon_scan_incomplete",
+      `canon inventory has ${fatal.length} fatal scan failure(s) (${codes}); run kizuki doctor to inspect skipped files`,
+    );
+  }
+  if (budgetExceeded) {
+    throw new CanonWriteError(
+      "canon_scan_incomplete",
+      "canon inventory is incomplete or the write exceeds its resource budget; raise max_scan_files or max_scan_bytes under [canon] in .kizuki/serve.toml; run kizuki doctor",
+    );
   }
   if (!newLivePage || capacity.state !== "full") return;
   throw new CanonWriteError(

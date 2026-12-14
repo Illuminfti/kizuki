@@ -1,6 +1,5 @@
 import { sha256Hex } from "../util/hash";
 import {
-  SENSITIVITY_ORDER,
   isSensitivity,
 } from "../agents/types";
 import type { Sensitivity } from "../agents/types";
@@ -104,6 +103,7 @@ export interface RetrievalHit {
   readonly sensitivity: Sensitivity;
   readonly taint: "clean" | "quoted";
   readonly authority: RetrievalAuthority;
+  readonly lane_scores?: Readonly<Record<string, number>>;
 }
 
 export interface RetrievalResult {
@@ -111,6 +111,9 @@ export interface RetrievalResult {
   readonly degraded: string[];
   readonly timings_ms: Record<string, number>;
   readonly space: string | null;
+  readonly candidates_seen?: number;
+  readonly dropped?: number;
+  readonly tokens_used?: number;
 }
 
 export interface RetrievalMutationReport {
@@ -221,22 +224,29 @@ function invalid(field: string): never {
 function validStrings(
   value: unknown,
   opts: { nonEmpty?: boolean; max?: number } = {},
+  owned?: string[],
 ): value is string[] {
-  return (
-    Array.isArray(value) &&
-    value.length <= (opts.max ?? 1_000) &&
-    (opts.nonEmpty !== true || value.length > 0) &&
-    value.every(
-      (item) =>
-        typeof item === "string" &&
-        item.length > 0 &&
-        item.length <= 4_096,
-    )
-  );
+  if (!Array.isArray(value)) return false;
+  const length = value.length;
+  if (length > (opts.max ?? 1_000) || (opts.nonEmpty === true && !length)) return false;
+  if (owned && typeof Reflect.get(value, "toJSON") === "function") return false;
+  for (let i = 0; i < length; i++) {
+    // Array.every skips holes. Persisted JSON would replace them with null.
+    if (!Object.hasOwn(value, i)) return false;
+    const item: unknown = value[i];
+    if (typeof item !== "string" || item.length === 0 || item.length > 4_096) return false;
+    owned?.push(item);
+  }
+  return true;
 }
 
-export function validateRetrievalDoc(value: unknown): RetrievalDoc {
-  if (!isPlainObject(value)) invalid("document");
+/** One owned snapshot supplies the identity, memberships, capacity and wire
+ * image. Capture fields once in input order so old serialized rows compare
+ * exactly, including callers that supply additional JSON metadata. */
+export function validateRetrievalDoc(input: unknown): RetrievalDoc {
+  if (!isPlainObject(input)) invalid("document");
+  const value = { ...input };
+  if (typeof value["toJSON"] === "function") invalid("document");
   if (
     typeof value["kind"] !== "string" ||
     !(RETRIEVAL_DOC_KINDS as readonly string[]).includes(value["kind"])
@@ -257,11 +267,7 @@ export function validateRetrievalDoc(value: unknown): RetrievalDoc {
       invalid(`document.${field}`);
     }
   }
-  if (
-    value["sensitivity"] !== null &&
-    (typeof value["sensitivity"] !== "string" ||
-      !(value["sensitivity"] in SENSITIVITY_ORDER))
-  ) {
+  if (value["sensitivity"] !== null && !isSensitivity(value["sensitivity"])) {
     invalid("document.sensitivity");
   }
   if (value["taint"] !== "clean" && value["taint"] !== "quoted") {
@@ -275,10 +281,11 @@ export function validateRetrievalDoc(value: unknown): RetrievalDoc {
   ) {
     invalid("document.authority");
   }
-  if (!validStrings(value["subjects"], { max: 1_000 })) {
+  const subjects: string[] = [], provenance: string[] = [];
+  if (!validStrings(value["subjects"], { max: 1_000 }, subjects)) {
     invalid("document.subjects");
   }
-  if (!validStrings(value["provenance"], { max: 10_000 })) {
+  if (!validStrings(value["provenance"], { max: 10_000 }, provenance)) {
     invalid("document.provenance");
   }
   if (
@@ -289,6 +296,14 @@ export function validateRetrievalDoc(value: unknown): RetrievalDoc {
   }
   if (value["updated_at"] !== null && !isRfc3339(value["updated_at"])) {
     invalid("document.updated_at");
+  }
+  value["subjects"] = subjects;
+  value["provenance"] = provenance;
+  // The eleven contract fields now contain only owned arrays and scalars.
+  // Preserve the serialized meaning of extensions without keeping references.
+  if (Object.keys(value).length > 11) {
+    try { return JSON.parse(JSON.stringify(value)) as RetrievalDoc; }
+    catch { invalid("document"); }
   }
   return value as unknown as RetrievalDoc;
 }
@@ -422,8 +437,7 @@ export function validateRetrievalResult(
       typeof hit["snippet"] !== "string" ||
       typeof hit["kind"] !== "string" ||
       !(RETRIEVAL_DOC_KINDS as readonly string[]).includes(hit["kind"]) ||
-      typeof hit["sensitivity"] !== "string" ||
-      !(hit["sensitivity"] in SENSITIVITY_ORDER) ||
+      !isSensitivity(hit["sensitivity"]) ||
       (hit["taint"] !== "clean" && hit["taint"] !== "quoted") ||
       (hit["authority"] !== "owner_correction" &&
         hit["authority"] !== "owner_authored" &&
@@ -431,6 +445,27 @@ export function validateRetrievalResult(
         hit["authority"] !== "model_inference")
     ) {
       invalid(`result.hits[${index}]`);
+    }
+    let laneScores: Record<string, number> | undefined;
+    if (hit["lane_scores"] !== undefined) {
+      if (!isPlainObject(hit["lane_scores"])) {
+        invalid(`result.hits[${index}].lane_scores`);
+      }
+      const rawLane = hit["lane_scores"] as Record<string, unknown>;
+      const entries = Object.entries(rawLane);
+      if (
+        entries.length > 32 ||
+        entries.some(
+          ([k, v]) =>
+            k.length === 0 ||
+            k.length > 64 ||
+            typeof v !== "number" ||
+            !Number.isFinite(v),
+        )
+      ) {
+        invalid(`result.hits[${index}].lane_scores`);
+      }
+      laneScores = Object.fromEntries(entries) as Record<string, number>;
     }
     return {
       doc_id: hit["doc_id"],
@@ -440,13 +475,29 @@ export function validateRetrievalResult(
       sensitivity: hit["sensitivity"],
       taint: hit["taint"],
       authority: hit["authority"],
+      ...(laneScores === undefined ? {} : { lane_scores: laneScores }),
     } as RetrievalHit;
   });
+  const optionalCounters: {
+    candidates_seen?: number;
+    dropped?: number;
+    tokens_used?: number;
+  } = {};
+  for (const key of ["candidates_seen", "dropped", "tokens_used"] as const) {
+    const raw = value[key];
+    if (raw !== undefined) {
+      if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+        invalid(`result.${key}`);
+      }
+      optionalCounters[key] = raw;
+    }
+  }
   return {
     hits,
     degraded: [...(value["degraded"] as string[])],
     timings_ms: timings as Record<string, number>,
     space: value["space"] as string | null,
+    ...optionalCounters,
   };
 }
 

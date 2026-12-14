@@ -505,6 +505,7 @@ describe("kizuki.embedding.local-http space identity", () => {
 
   test("countTokens includes UTF-8 bytes and separators", () => {
     const port = fixture().open();
+    expect(port.countTokens).toBe(Buffer.byteLength);
     const samples = [
       "Grace runs partnerships at Acme.",
       "grace@acme.test 2026-09-02 12:00:00Z (v1.0.2)",

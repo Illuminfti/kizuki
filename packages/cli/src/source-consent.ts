@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { inspectSourceGrant } from "@kizuki/core";
+import { inspectSourceGrant } from "../../core/src/ledger/source-grants";
 import type { Database } from "bun:sqlite";
 import { UsageError } from "./args";
 import { INVOCATION } from "./runtime";

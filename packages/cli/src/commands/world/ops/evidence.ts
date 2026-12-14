@@ -1,6 +1,5 @@
-import { isWorldWireToken } from "@kizuki/core/world";
 import { clean } from "../../../output";
-import { CURRENT } from "./shared";
+import { isWorldWireToken, CURRENT } from "./shared";
 import type { WorldCliOp } from "./types";
 
 export const evidenceCli: WorldCliOp = {

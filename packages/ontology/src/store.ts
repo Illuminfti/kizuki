@@ -1,14 +1,19 @@
 import { constants, Database } from "bun:sqlite";
+import type { Statement } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  allowedOntologySensitivities,
+  assertValidSensitivity,
   dedupeStrings,
   isNamespacedSubjectId,
-  isOntologySensitivity,
   normalizeAttributes,
   normalizeOntologySensitivity,
   normalizeTermKey,
+  nowIso,
+  parseJsonArray,
+  parseJsonObject,
   termMatchesAllowedSubjects,
   withinOntologySensitivity,
 } from "./types";
@@ -53,15 +58,9 @@ CREATE TABLE IF NOT EXISTS ontology_terms (
   family_id TEXT,
   updated_at TEXT NOT NULL
 ) STRICT;
-
-CREATE INDEX IF NOT EXISTS idx_ontology_terms_domain
-  ON ontology_terms(domain);
-
-CREATE INDEX IF NOT EXISTS idx_ontology_terms_family
-  ON ontology_terms(family_id);
-
-CREATE INDEX IF NOT EXISTS idx_ontology_terms_cert_sens
-  ON ontology_terms(certification, sensitivity);
+CREATE INDEX IF NOT EXISTS idx_ontology_terms_domain ON ontology_terms(domain);
+CREATE INDEX IF NOT EXISTS idx_ontology_terms_family ON ontology_terms(family_id);
+CREATE INDEX IF NOT EXISTS idx_ontology_terms_cert_sens ON ontology_terms(certification, sensitivity);
 
 CREATE TABLE IF NOT EXISTS ontology_term_families (
   family_id TEXT PRIMARY KEY,
@@ -72,9 +71,7 @@ CREATE TABLE IF NOT EXISTS ontology_term_families (
   mirrored_edge_count INTEGER NOT NULL CHECK(mirrored_edge_count >= 0),
   updated_at TEXT NOT NULL
 ) STRICT;
-
-CREATE INDEX IF NOT EXISTS idx_ontology_term_families_domain
-  ON ontology_term_families(domain, prefix);
+CREATE INDEX IF NOT EXISTS idx_ontology_term_families_domain ON ontology_term_families(domain, prefix);
 
 CREATE TABLE IF NOT EXISTS ontology_relations (
   relation_id TEXT PRIMARY KEY,
@@ -88,15 +85,9 @@ CREATE TABLE IF NOT EXISTS ontology_relations (
   sensitivity TEXT NOT NULL CHECK(sensitivity IN ('public', 'personal', 'private')),
   updated_at TEXT NOT NULL
 ) STRICT;
-
-CREATE INDEX IF NOT EXISTS idx_ontology_relations_src
-  ON ontology_relations(source_term_id);
-
-CREATE INDEX IF NOT EXISTS idx_ontology_relations_dst
-  ON ontology_relations(target_term_id);
-
-CREATE INDEX IF NOT EXISTS idx_ontology_relations_pair
-  ON ontology_relations(source_term_id, target_term_id, is_default_join DESC);
+CREATE INDEX IF NOT EXISTS idx_ontology_relations_src ON ontology_relations(source_term_id);
+CREATE INDEX IF NOT EXISTS idx_ontology_relations_dst ON ontology_relations(target_term_id);
+CREATE INDEX IF NOT EXISTS idx_ontology_relations_pair ON ontology_relations(source_term_id, target_term_id, is_default_join DESC);
 
 CREATE TABLE IF NOT EXISTS ontology_metrics (
   metric_id TEXT PRIMARY KEY,
@@ -109,9 +100,7 @@ CREATE TABLE IF NOT EXISTS ontology_metrics (
   sensitivity TEXT NOT NULL CHECK(sensitivity IN ('public', 'personal', 'private')),
   updated_at TEXT NOT NULL
 ) STRICT;
-
-CREATE INDEX IF NOT EXISTS idx_ontology_metrics_term
-  ON ontology_metrics(term_id);
+CREATE INDEX IF NOT EXISTS idx_ontology_metrics_term ON ontology_metrics(term_id);
 
 CREATE TABLE IF NOT EXISTS ontology_certifications (
   receipt_id TEXT PRIMARY KEY,
@@ -123,9 +112,8 @@ CREATE TABLE IF NOT EXISTS ontology_certifications (
   after_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 ) STRICT;
-
-CREATE INDEX IF NOT EXISTS idx_ontology_certifications_target
-  ON ontology_certifications(target_kind, target_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ontology_certifications_target ON ontology_certifications(target_kind, target_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ontology_certifications_target_id ON ontology_certifications(target_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS ontology_meta (
   key TEXT PRIMARY KEY,
@@ -136,197 +124,138 @@ CREATE TABLE IF NOT EXISTS ontology_meta (
 function enforceFileMode0600(filePath: string): void {
   if (filePath === ":memory:" || filePath === "") return;
   for (const candidate of [filePath, `${filePath}-wal`, `${filePath}-shm`]) {
-    if (existsSync(candidate)) {
-      try {
-        chmodSync(candidate, 0o600);
-      } catch {
-        // Best-effort on filesystems that disallow chmod.
-      }
+    if (!existsSync(candidate)) continue;
+    try { chmodSync(candidate, 0o600); } catch { /* Best-effort on filesystems that disallow chmod. */ }
+  }
+}
+
+function upsertSql(table: string, pk: string, cols: readonly string[]): string {
+  const placeholders = cols.map(() => "?").join(", ");
+  const updates = cols.filter((c) => c !== pk).map((c) => `${c} = excluded.${c}`).join(", ");
+  return `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders}) ON CONFLICT(${pk}) DO UPDATE SET ${updates}`;
+}
+
+function buildWhere(
+  sensitivityCeiling: OntologySensitivity | undefined,
+  exacts: ReadonlyArray<readonly [string, string | undefined]>,
+  extraClauses: readonly string[] = [],
+): { whereSql: string; params: string[] } {
+  const clauses: string[] = [...extraClauses];
+  const params: string[] = [];
+  if (sensitivityCeiling !== undefined) {
+    const allowed = allowedOntologySensitivities(assertValidSensitivity(sensitivityCeiling));
+    clauses.push(`sensitivity IN (${allowed.map(() => "?").join(", ")})`);
+    params.push(...allowed);
+  }
+  for (const [col, val] of exacts) {
+    if (val !== undefined) {
+      clauses.push(`${col} = ?`);
+      params.push(val);
     }
   }
-}
-
-function nowIso(): string {
-  return new Date().toISOString();
-}
-
-function parseJsonArray<T>(raw: string): T[] {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function parseJsonObject<T extends Record<string, unknown>>(raw: string): T {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as T;
-    }
-    return {} as T;
-  } catch {
-    return {} as T;
-  }
+  return { whereSql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "", params };
 }
 
 interface TermRow {
-  term_id: string;
-  canonical_name: string;
-  normalized_key: string;
-  kind: string;
-  domain: string;
-  description: string;
-  synonyms_json: string;
-  subjects_json?: string | undefined;
-  attributes_json: string;
-  provenance_json: string;
-  sensitivity: string;
-  evidence_count: number;
-  certification: string;
-  certified_by: string | null;
-  certified_at: string | null;
-  family_id: string | null;
-  updated_at: string;
+  term_id: string; canonical_name: string; normalized_key: string; kind: string; domain: string;
+  description: string; synonyms_json: string; subjects_json?: string | undefined;
+  attributes_json: string; provenance_json: string; sensitivity: string; evidence_count: number;
+  certification: string; certified_by: string | null; certified_at: string | null;
+  family_id: string | null; updated_at: string;
 }
 
 interface FamilyRow {
-  family_id: string;
-  prefix: string;
-  domain: string;
-  members_json: string;
-  twin_count: number;
-  mirrored_edge_count: number;
-  updated_at: string;
+  family_id: string; prefix: string; domain: string; members_json: string;
+  twin_count: number; mirrored_edge_count: number; updated_at: string;
 }
 
 interface RelationRow {
-  relation_id: string;
-  source_term_id: string;
-  target_term_id: string;
-  relation_kind: string;
-  evidence_count: number;
-  confidence: number;
-  is_default_join: number;
-  support_refs_json: string;
-  sensitivity: string;
-  updated_at: string;
+  relation_id: string; source_term_id: string; target_term_id: string; relation_kind: string;
+  evidence_count: number; confidence: number; is_default_join: number;
+  support_refs_json: string; sensitivity: string; updated_at: string;
 }
 
 interface MetricRow {
-  metric_id: string;
-  name: string;
-  term_id: string | null;
-  description: string;
-  expression: string;
-  grain: string;
-  certification: string;
-  sensitivity: string;
-  updated_at: string;
+  metric_id: string; name: string; term_id: string | null; description: string;
+  expression: string; grain: string; certification: string; sensitivity: string; updated_at: string;
 }
 
 interface CertificationRow {
-  receipt_id: string;
-  target_kind: string;
-  target_id: string;
-  action: string;
-  actor: string;
-  before_json: string;
-  after_json: string;
-  created_at: string;
+  receipt_id: string; target_kind: string; target_id: string; action: string;
+  actor: string; before_json: string; after_json: string; created_at: string;
 }
 
-function rowToTerm(row: TermRow): OntologyTerm {
-  return {
-    termId: row.term_id,
-    canonicalName: row.canonical_name,
-    normalizedKey: row.normalized_key,
-    kind: row.kind,
-    domain: row.domain,
-    description: row.description,
-    synonyms: parseJsonArray<string>(row.synonyms_json),
-    subjects:
-      row.subjects_json !== undefined
-        ? parseJsonArray<string>(row.subjects_json)
-        : [],
-    attributes: normalizeAttributes(
-      parseJsonArray<string | OntologyAttribute>(row.attributes_json),
-    ),
-    provenance: parseJsonArray<string>(row.provenance_json),
-    sensitivity: normalizeOntologySensitivity(row.sensitivity, "private"),
-    evidenceCount: row.evidence_count,
-    certification: row.certification === "certified" ? "certified" : "draft",
-    certifiedBy: row.certified_by,
-    certifiedAt: row.certified_at,
-    familyId: row.family_id,
-    updatedAt: row.updated_at,
-  };
-}
+const rowToTerm = (r: TermRow): OntologyTerm => ({
+  termId: r.term_id,
+  canonicalName: r.canonical_name,
+  normalizedKey: r.normalized_key,
+  kind: r.kind,
+  domain: r.domain,
+  description: r.description,
+  synonyms: parseJsonArray<string>(r.synonyms_json),
+  subjects: r.subjects_json !== undefined ? parseJsonArray<string>(r.subjects_json) : [],
+  attributes: normalizeAttributes(parseJsonArray<string | OntologyAttribute>(r.attributes_json)),
+  provenance: parseJsonArray<string>(r.provenance_json),
+  sensitivity: normalizeOntologySensitivity(r.sensitivity, "private"),
+  evidenceCount: r.evidence_count,
+  certification: r.certification === "certified" ? "certified" : "draft",
+  certifiedBy: r.certified_by,
+  certifiedAt: r.certified_at,
+  familyId: r.family_id,
+  updatedAt: r.updated_at,
+});
 
-function rowToFamily(row: FamilyRow): OntologyTermFamily {
-  const rawMembers = parseJsonObject<Record<string, unknown>>(row.members_json);
+function rowToFamily(r: FamilyRow): OntologyTermFamily {
   const members: Record<string, string> = {};
-  for (const [k, v] of Object.entries(rawMembers)) {
+  for (const [k, v] of Object.entries(parseJsonObject<Record<string, unknown>>(r.members_json))) {
     if (typeof v === "string") members[k] = v;
   }
   return {
-    familyId: row.family_id,
-    prefix: row.prefix,
-    domain: row.domain,
+    familyId: r.family_id,
+    prefix: r.prefix,
+    domain: r.domain,
     members,
-    twinCount: row.twin_count,
-    mirroredEdgeCount: row.mirrored_edge_count,
-    updatedAt: row.updated_at,
+    twinCount: r.twin_count,
+    mirroredEdgeCount: r.mirrored_edge_count,
+    updatedAt: r.updated_at,
   };
 }
 
-function rowToRelation(row: RelationRow): OntologyRelation {
-  return {
-    relationId: row.relation_id,
-    sourceTermId: row.source_term_id,
-    targetTermId: row.target_term_id,
-    relationKind: row.relation_kind,
-    evidenceCount: row.evidence_count,
-    confidence: row.confidence,
-    isDefaultJoin: row.is_default_join === 1,
-    supportRefs: parseJsonArray<string>(row.support_refs_json),
-    sensitivity: normalizeOntologySensitivity(row.sensitivity, "private"),
-    updatedAt: row.updated_at,
-  };
-}
+const rowToRelation = (r: RelationRow): OntologyRelation => ({
+  relationId: r.relation_id,
+  sourceTermId: r.source_term_id,
+  targetTermId: r.target_term_id,
+  relationKind: r.relation_kind,
+  evidenceCount: r.evidence_count,
+  confidence: r.confidence,
+  isDefaultJoin: r.is_default_join === 1,
+  supportRefs: parseJsonArray<string>(r.support_refs_json),
+  sensitivity: normalizeOntologySensitivity(r.sensitivity, "private"),
+  updatedAt: r.updated_at,
+});
 
-function rowToMetric(row: MetricRow): OntologyMetric {
-  return {
-    metricId: row.metric_id,
-    name: row.name,
-    termId: row.term_id,
-    description: row.description,
-    expression: row.expression,
-    grain: row.grain,
-    certification: row.certification === "certified" ? "certified" : "draft",
-    sensitivity: normalizeOntologySensitivity(row.sensitivity, "private"),
-    updatedAt: row.updated_at,
-  };
-}
+const rowToMetric = (r: MetricRow): OntologyMetric => ({
+  metricId: r.metric_id,
+  name: r.name,
+  termId: r.term_id,
+  description: r.description,
+  expression: r.expression,
+  grain: r.grain,
+  certification: r.certification === "certified" ? "certified" : "draft",
+  sensitivity: normalizeOntologySensitivity(r.sensitivity, "private"),
+  updatedAt: r.updated_at,
+});
 
-function rowToCertification(row: CertificationRow): OntologyCertificationReceipt {
-  return {
-    receiptId: row.receipt_id,
-    targetKind: row.target_kind === "metric" ? "metric" : "term",
-    targetId: row.target_id,
-    action:
-      row.action === "undo"
-        ? "undo"
-        : row.action === "uncertify"
-          ? "uncertify"
-          : "certify",
-    actor: row.actor,
-    before: parseJsonObject<Record<string, unknown>>(row.before_json),
-    after: parseJsonObject<Record<string, unknown>>(row.after_json),
-    createdAt: row.created_at,
-  };
-}
+const rowToCertification = (r: CertificationRow): OntologyCertificationReceipt => ({
+  receiptId: r.receipt_id,
+  targetKind: r.target_kind === "metric" ? "metric" : "term",
+  targetId: r.target_id,
+  action: r.action === "undo" ? "undo" : r.action === "uncertify" ? "uncertify" : "certify",
+  actor: r.actor,
+  before: parseJsonObject<Record<string, unknown>>(r.before_json),
+  after: parseJsonObject<Record<string, unknown>>(r.after_json),
+  createdAt: r.created_at,
+});
 
 export interface OpenOntologyStoreOptions {
   readonly busyTimeoutMs?: number | undefined;
@@ -446,27 +375,33 @@ export interface UndoCertificationResult {
   readonly undoReceipt: OntologyCertificationReceipt;
 }
 
-function assertValidSensitivity(value: unknown, label: string): OntologySensitivity {
-  if (!isOntologySensitivity(value)) {
-    throw new Error(`Invalid ${label}: ${String(value)}`);
-  }
-  return value;
-}
-
 export class OntologyStore {
   public readonly dbPath: string;
   public readonly db: Database;
 
+  private readonly stmtGetMeta: Statement<{ value: string }, [string]>;
+  private readonly stmtSetMeta: Statement<unknown, [string, string]>;
+  private readonly stmtGetTermById: Statement<TermRow, [string]>;
+  private readonly stmtGetTermByKey: Statement<TermRow, [string]>;
+  private readonly stmtUpsertTerm: Statement<unknown, (string | number | null)[]>;
+  private readonly stmtDeleteTerm: Statement<unknown, [string]>;
+  private readonly stmtGetFamily: Statement<FamilyRow, [string]>;
+  private readonly stmtUpsertFamily: Statement<unknown, (string | number)[]>;
+  private readonly stmtGetRelation: Statement<RelationRow, [string]>;
+  private readonly stmtUpsertRelation: Statement<unknown, (string | number)[]>;
+  private readonly stmtDeleteRelation: Statement<unknown, [string]>;
+  private readonly stmtGetMetricById: Statement<MetricRow, [string]>;
+  private readonly stmtGetMetricByName: Statement<MetricRow, [string]>;
+  private readonly stmtUpsertMetric: Statement<unknown, (string | null)[]>;
+  private readonly stmtDeleteMetric: Statement<unknown, [string]>;
+  private readonly stmtGetCert: Statement<CertificationRow, [string]>;
+  private readonly stmtInsertCert: Statement<unknown, string[]>;
+
   constructor(dbPath: string, options: OpenOntologyStoreOptions = {}) {
     const busyTimeoutMs = options.busyTimeoutMs ?? 5_000;
-    if (
-      !Number.isSafeInteger(busyTimeoutMs) ||
-      busyTimeoutMs < 0 ||
-      busyTimeoutMs > 60_000
-    ) {
+    if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 60_000) {
       throw new RangeError("busyTimeoutMs must be an integer between 0 and 60000");
     }
-
     if (dbPath !== ":memory:" && dbPath !== "") {
       mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
     }
@@ -476,28 +411,15 @@ export class OntologyStore {
       if (process.platform === "darwin" && dbPath !== ":memory:" && dbPath !== "") {
         db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
       }
-      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
-      db.exec("PRAGMA journal_mode = WAL");
-      db.exec("PRAGMA foreign_keys = ON");
-      db.exec("PRAGMA synchronous = NORMAL");
-      db.exec("PRAGMA temp_store = MEMORY");
+      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;`);
       db.exec(ONTOLOGY_SCHEMA_SQL);
-      const termColumns = new Set(
-        db
-          .query<{ name: string }, []>(
-            "SELECT name FROM pragma_table_info('ontology_terms')",
-          )
-          .all()
-          .map((col) => col.name),
+      const termCols = new Set(
+        db.query<{ name: string }, []>("SELECT name FROM pragma_table_info('ontology_terms')").all().map((c) => c.name),
       );
-      if (!termColumns.has("subjects_json")) {
-        db.exec(
-          "ALTER TABLE ontology_terms ADD COLUMN subjects_json TEXT NOT NULL DEFAULT '[]'",
-        );
+      if (!termCols.has("subjects_json")) {
+        db.exec("ALTER TABLE ontology_terms ADD COLUMN subjects_json TEXT NOT NULL DEFAULT '[]'");
       }
-      db.query(
-        "INSERT OR IGNORE INTO ontology_meta (key, value) VALUES ('schema_version', ?)",
-      ).run(ONTOLOGY_SCHEMA_VERSION);
+      db.query("INSERT OR IGNORE INTO ontology_meta (key, value) VALUES ('schema_version', ?)").run(ONTOLOGY_SCHEMA_VERSION);
       enforceFileMode0600(dbPath);
     } catch (error) {
       db.close();
@@ -506,604 +428,352 @@ export class OntologyStore {
 
     this.dbPath = dbPath;
     this.db = db;
+    this.stmtGetMeta = db.query("SELECT value FROM ontology_meta WHERE key = ?");
+    this.stmtSetMeta = db.query(upsertSql("ontology_meta", "key", ["key", "value"]));
+    this.stmtGetTermById = db.query("SELECT * FROM ontology_terms WHERE term_id = ?");
+    this.stmtGetTermByKey = db.query("SELECT * FROM ontology_terms WHERE normalized_key = ?");
+    this.stmtUpsertTerm = db.query(upsertSql("ontology_terms", "term_id", [
+      "term_id", "canonical_name", "normalized_key", "kind", "domain", "description",
+      "synonyms_json", "subjects_json", "attributes_json", "provenance_json", "sensitivity",
+      "evidence_count", "certification", "certified_by", "certified_at", "family_id", "updated_at",
+    ]));
+    this.stmtDeleteTerm = db.query("DELETE FROM ontology_terms WHERE term_id = ?");
+    this.stmtGetFamily = db.query("SELECT * FROM ontology_term_families WHERE family_id = ?");
+    this.stmtUpsertFamily = db.query(upsertSql("ontology_term_families", "family_id", [
+      "family_id", "prefix", "domain", "members_json", "twin_count", "mirrored_edge_count", "updated_at",
+    ]));
+    this.stmtGetRelation = db.query("SELECT * FROM ontology_relations WHERE relation_id = ?");
+    this.stmtUpsertRelation = db.query(upsertSql("ontology_relations", "relation_id", [
+      "relation_id", "source_term_id", "target_term_id", "relation_kind",
+      "evidence_count", "confidence", "is_default_join", "support_refs_json", "sensitivity", "updated_at",
+    ]));
+    this.stmtDeleteRelation = db.query("DELETE FROM ontology_relations WHERE relation_id = ?");
+    this.stmtGetMetricById = db.query("SELECT * FROM ontology_metrics WHERE metric_id = ?");
+    this.stmtGetMetricByName = db.query("SELECT * FROM ontology_metrics WHERE name = ?");
+    this.stmtUpsertMetric = db.query(upsertSql("ontology_metrics", "metric_id", [
+      "metric_id", "name", "term_id", "description", "expression", "grain", "certification", "sensitivity", "updated_at",
+    ]));
+    this.stmtDeleteMetric = db.query("DELETE FROM ontology_metrics WHERE metric_id = ?");
+    this.stmtGetCert = db.query("SELECT * FROM ontology_certifications WHERE receipt_id = ?");
+    this.stmtInsertCert = db.query(
+      "INSERT INTO ontology_certifications (receipt_id, target_kind, target_id, action, actor, before_json, after_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
   }
 
   public static openInMemory(): OntologyStore {
     return new OntologyStore(":memory:");
   }
 
-  public close(): void {
-    this.db.close();
-  }
-
-  public transaction<T>(fn: () => T): T {
-    const tx = this.db.transaction(fn);
-    return tx();
-  }
-
-  public getMeta(key: string): string | null {
-    const row = this.db
-      .query<{ value: string }, [string]>(
-        "SELECT value FROM ontology_meta WHERE key = ?",
-      )
-      .get(key);
-    return row?.value ?? null;
-  }
-
-  public setMeta(key: string, value: string): void {
-    this.db
-      .query(
-        "INSERT INTO ontology_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-      )
-      .run(key, value);
-  }
+  public close(): void { this.db.close(); }
+  public transaction<T>(fn: () => T): T { return this.db.transaction(fn)(); }
+  public getMeta(key: string): string | null { return this.stmtGetMeta.get(key)?.value ?? null; }
+  public setMeta(key: string, value: string): void { this.stmtSetMeta.run(key, value); }
 
   public upsertTerm(input: UpsertTermInput): OntologyTerm {
     const canonicalName = input.canonicalName.trim();
-    if (canonicalName.length === 0) {
-      throw new Error("canonicalName must not be empty");
-    }
+    if (canonicalName.length === 0) throw new Error("canonicalName must not be empty");
     let normalizedKey =
-      input.normalizedKey !== undefined && input.normalizedKey.trim().length > 0
-        ? normalizeTermKey(input.normalizedKey)
-        : normalizeTermKey(canonicalName);
-    if (normalizedKey.length === 0) {
-      throw new Error(`Unable to derive normalizedKey from "${canonicalName}"`);
-    }
+      input.normalizedKey?.trim() ? normalizeTermKey(input.normalizedKey) : normalizeTermKey(canonicalName);
+    if (normalizedKey.length === 0) throw new Error(`Unable to derive normalizedKey from "${canonicalName}"`);
 
-    const existingById =
-      input.termId !== undefined
-        ? this.db
-            .query<TermRow, [string]>(
-              "SELECT * FROM ontology_terms WHERE term_id = ?",
-            )
-            .get(input.termId)
-        : null;
-    let existingByKey = this.db
-      .query<TermRow, [string]>(
-        "SELECT * FROM ontology_terms WHERE normalized_key = ?",
-      )
-      .get(normalizedKey);
-    const termId =
-      input.termId ?? existingByKey?.term_id ?? `term:${normalizedKey}`;
-    if (
-      input.termId !== undefined &&
-      input.normalizedKey === undefined &&
-      existingByKey !== null &&
-      existingByKey.term_id !== termId
-    ) {
-      const baseCandidate =
-        existingById?.normalized_key ?? normalizeTermKey(termId);
+    const existingById = input.termId !== undefined ? this.stmtGetTermById.get(input.termId) : null;
+    let existingByKey = this.stmtGetTermByKey.get(normalizedKey);
+    const termId = input.termId ?? existingByKey?.term_id ?? `term:${normalizedKey}`;
+    if (input.termId !== undefined && input.normalizedKey === undefined && existingByKey !== null && existingByKey.term_id !== termId) {
+      const baseCandidate = existingById?.normalized_key ?? normalizeTermKey(termId);
       if (baseCandidate.length > 0 && baseCandidate !== normalizedKey) {
         normalizedKey = baseCandidate;
-        existingByKey = this.db
-          .query<TermRow, [string]>(
-            "SELECT * FROM ontology_terms WHERE normalized_key = ?",
-          )
-          .get(normalizedKey);
+        existingByKey = this.stmtGetTermByKey.get(normalizedKey);
       }
-      let suffix = 2;
-      while (existingByKey !== null && existingByKey.term_id !== termId) {
+      for (let suffix = 2; existingByKey !== null && existingByKey.term_id !== termId; suffix += 1) {
         normalizedKey = `${baseCandidate || normalizeTermKey(canonicalName)}_${suffix}`;
-        suffix += 1;
-        existingByKey = this.db
-          .query<TermRow, [string]>(
-            "SELECT * FROM ontology_terms WHERE normalized_key = ?",
-          )
-          .get(normalizedKey);
+        existingByKey = this.stmtGetTermByKey.get(normalizedKey);
       }
     }
 
-    const sensitivity =
-      input.sensitivity !== undefined
-        ? assertValidSensitivity(input.sensitivity, "term sensitivity")
-        : "private";
-    const certification: OntologyCertification = input.certification ?? "draft";
-    const evidenceCount = Math.max(0, Math.floor(input.evidenceCount ?? 0));
-    const updatedAt = input.updatedAt ?? nowIso();
-    const synonyms = dedupeStrings(input.synonyms);
-    const subjects =
-      input.subjects !== undefined
-        ? dedupeStrings(input.subjects)
-        : input.termId !== undefined && isNamespacedSubjectId(input.termId)
-          ? [input.termId.trim()]
-          : [];
-    const attributes = normalizeAttributes(input.attributes);
-    const provenance = dedupeStrings(input.provenance);
-    const kind = (input.kind ?? "concept").trim() || "concept";
-    const domain = (input.domain ?? "general").trim() || "general";
-    const description = (input.description ?? "").trim();
-    const certifiedBy = input.certifiedBy ?? null;
-    const certifiedAt = input.certifiedAt ?? null;
-    const familyId = input.familyId ?? null;
+    const term: OntologyTerm = {
+      termId,
+      canonicalName,
+      normalizedKey,
+      kind: (input.kind ?? "concept").trim() || "concept",
+      domain: (input.domain ?? "general").trim() || "general",
+      description: (input.description ?? "").trim(),
+      synonyms: dedupeStrings(input.synonyms),
+      subjects:
+        input.subjects !== undefined
+          ? dedupeStrings(input.subjects)
+          : input.termId !== undefined && isNamespacedSubjectId(input.termId)
+            ? [input.termId.trim()]
+            : [],
+      attributes: normalizeAttributes(input.attributes),
+      provenance: dedupeStrings(input.provenance),
+      sensitivity: input.sensitivity !== undefined ? assertValidSensitivity(input.sensitivity, "term sensitivity") : "private",
+      evidenceCount: Math.max(0, Math.floor(input.evidenceCount ?? 0)),
+      certification: input.certification ?? "draft",
+      certifiedBy: input.certifiedBy ?? null,
+      certifiedAt: input.certifiedAt ?? null,
+      familyId: input.familyId ?? null,
+      updatedAt: input.updatedAt ?? nowIso(),
+    };
 
-    this.db
-      .query(
-        `INSERT INTO ontology_terms (
-          term_id, canonical_name, normalized_key, kind, domain, description,
-          synonyms_json, subjects_json, attributes_json, provenance_json, sensitivity,
-          evidence_count, certification, certified_by, certified_at, family_id, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(term_id) DO UPDATE SET
-          canonical_name = excluded.canonical_name,
-          normalized_key = excluded.normalized_key,
-          kind = excluded.kind,
-          domain = excluded.domain,
-          description = excluded.description,
-          synonyms_json = excluded.synonyms_json,
-          subjects_json = excluded.subjects_json,
-          attributes_json = excluded.attributes_json,
-          provenance_json = excluded.provenance_json,
-          sensitivity = excluded.sensitivity,
-          evidence_count = excluded.evidence_count,
-          certification = excluded.certification,
-          certified_by = excluded.certified_by,
-          certified_at = excluded.certified_at,
-          family_id = excluded.family_id,
-          updated_at = excluded.updated_at`,
-      )
-      .run(
-        termId,
-        canonicalName,
-        normalizedKey,
-        kind,
-        domain,
-        description,
-        JSON.stringify(synonyms),
-        JSON.stringify(subjects),
-        JSON.stringify(attributes),
-        JSON.stringify(provenance),
-        sensitivity,
-        evidenceCount,
-        certification,
-        certifiedBy,
-        certifiedAt,
-        familyId,
-        updatedAt,
-      );
-
-    const saved = this.getTerm(termId);
-    if (saved === null) {
-      throw new Error(`Failed to persist ontology term ${termId}`);
-    }
-    return saved;
-  }
-
-  public getTerm(
-    termId: string,
-    scope?: OntologyScopeOptions,
-  ): OntologyTerm | null {
-    const row = this.db
-      .query<TermRow, [string]>(
-        "SELECT * FROM ontology_terms WHERE term_id = ?",
-      )
-      .get(termId);
-    if (row === null) return null;
-    const term = rowToTerm(row);
-    if (!this.termVisibleUnderScope(term, scope)) return null;
+    this.stmtUpsertTerm.run(
+      term.termId, term.canonicalName, term.normalizedKey, term.kind, term.domain, term.description,
+      JSON.stringify(term.synonyms), JSON.stringify(term.subjects), JSON.stringify(term.attributes),
+      JSON.stringify(term.provenance), term.sensitivity, term.evidenceCount, term.certification,
+      term.certifiedBy, term.certifiedAt, term.familyId, term.updatedAt,
+    );
     return term;
   }
 
-  public getTermByKey(
-    key: string,
-    scope?: OntologyScopeOptions,
-  ): OntologyTerm | null {
+  private visibleTerm(row: TermRow | null, scope?: OntologyScopeOptions): OntologyTerm | null {
+    if (row === null) return null;
+    const term = rowToTerm(row);
+    return this.termVisibleUnderScope(term, scope) ? term : null;
+  }
+
+  public getTerm(termId: string, scope?: OntologyScopeOptions): OntologyTerm | null {
+    return this.visibleTerm(this.stmtGetTermById.get(termId), scope);
+  }
+
+  public getTermByKey(key: string, scope?: OntologyScopeOptions): OntologyTerm | null {
     const normalizedKey = normalizeTermKey(key);
-    if (normalizedKey.length === 0) return null;
-    const row = this.db
-      .query<TermRow, [string]>(
-        "SELECT * FROM ontology_terms WHERE normalized_key = ?",
-      )
-      .get(normalizedKey);
-    if (row === null) return null;
-    const term = rowToTerm(row);
-    if (!this.termVisibleUnderScope(term, scope)) return null;
-    return term;
+    return normalizedKey.length === 0 ? null : this.visibleTerm(this.stmtGetTermByKey.get(normalizedKey), scope);
   }
 
   public listTerms(filter: ListTermsFilter = {}): OntologyTerm[] {
-    if (filter.sensitivityCeiling !== undefined) {
-      assertValidSensitivity(filter.sensitivityCeiling, "sensitivityCeiling");
-    }
-    const clauses: string[] = [];
-    const params: string[] = [];
-    if (filter.domain !== undefined) {
-      clauses.push("domain = ?");
-      params.push(filter.domain);
-    }
-    if (filter.kind !== undefined) {
-      clauses.push("kind = ?");
-      params.push(filter.kind);
-    }
-    if (filter.certification !== undefined) {
-      clauses.push("certification = ?");
-      params.push(filter.certification);
-    }
-    if (filter.familyId !== undefined) {
-      clauses.push("family_id = ?");
-      params.push(filter.familyId);
-    }
-    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = this.db
+    const { whereSql, params } = buildWhere(filter.sensitivityCeiling, [
+      ["domain", filter.domain],
+      ["kind", filter.kind],
+      ["certification", filter.certification],
+      ["family_id", filter.familyId],
+    ]);
+    return this.db
       .query<TermRow, string[]>(
         `SELECT * FROM ontology_terms ${whereSql}
-         ORDER BY CASE certification WHEN 'certified' THEN 0 ELSE 1 END,
-                  evidence_count DESC,
-                  normalized_key ASC`,
+         ORDER BY CASE certification WHEN 'certified' THEN 0 ELSE 1 END, evidence_count DESC, normalized_key ASC`,
       )
-      .all(...params);
-    return rows
+      .all(...params)
       .map(rowToTerm)
       .filter((term) => this.termVisibleUnderScope(term, filter));
   }
 
   public deleteTerm(termId: string): boolean {
-    const result = this.db
-      .query("DELETE FROM ontology_terms WHERE term_id = ?")
-      .run(termId);
-    return result.changes > 0;
+    return this.stmtDeleteTerm.run(termId).changes > 0;
   }
 
   public upsertTermFamily(input: UpsertTermFamilyInput): OntologyTermFamily {
-    const updatedAt = input.updatedAt ?? nowIso();
-    const sortedMembers: Record<string, string> = {};
+    const members: Record<string, string> = {};
     for (const key of Object.keys(input.members).sort()) {
-      const value = input.members[key];
-      if (value !== undefined) sortedMembers[key] = value;
+      const val = input.members[key];
+      if (val !== undefined) members[key] = val;
     }
-    this.db
-      .query(
-        `INSERT INTO ontology_term_families (
-          family_id, prefix, domain, members_json, twin_count, mirrored_edge_count, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(family_id) DO UPDATE SET
-          prefix = excluded.prefix,
-          domain = excluded.domain,
-          members_json = excluded.members_json,
-          twin_count = excluded.twin_count,
-          mirrored_edge_count = excluded.mirrored_edge_count,
-          updated_at = excluded.updated_at`,
-      )
-      .run(
-        input.familyId,
-        input.prefix,
-        input.domain,
-        JSON.stringify(sortedMembers),
-        Math.max(0, Math.floor(input.twinCount)),
-        Math.max(0, Math.floor(input.mirroredEdgeCount)),
-        updatedAt,
-      );
-    const saved = this.getTermFamily(input.familyId);
-    if (saved === null) {
-      throw new Error(`Failed to persist term family ${input.familyId}`);
-    }
-    return saved;
+    const family: OntologyTermFamily = {
+      familyId: input.familyId,
+      prefix: input.prefix,
+      domain: input.domain,
+      members,
+      twinCount: Math.max(0, Math.floor(input.twinCount)),
+      mirroredEdgeCount: Math.max(0, Math.floor(input.mirroredEdgeCount)),
+      updatedAt: input.updatedAt ?? nowIso(),
+    };
+    this.stmtUpsertFamily.run(
+      family.familyId, family.prefix, family.domain, JSON.stringify(family.members),
+      family.twinCount, family.mirroredEdgeCount, family.updatedAt,
+    );
+    return family;
   }
 
   public getTermFamily(familyId: string): OntologyTermFamily | null {
-    const row = this.db
-      .query<FamilyRow, [string]>(
-        "SELECT * FROM ontology_term_families WHERE family_id = ?",
-      )
-      .get(familyId);
+    const row = this.stmtGetFamily.get(familyId);
     return row === null ? null : rowToFamily(row);
   }
 
   public listTermFamilies(domain?: string): OntologyTermFamily[] {
-    const rows =
-      domain !== undefined
-        ? this.db
-            .query<FamilyRow, [string]>(
-              "SELECT * FROM ontology_term_families WHERE domain = ? ORDER BY domain ASC, prefix ASC",
-            )
-            .all(domain)
-        : this.db
-            .query<FamilyRow, []>(
-              "SELECT * FROM ontology_term_families ORDER BY domain ASC, prefix ASC",
-            )
-            .all();
-    return rows.map(rowToFamily);
+    const { whereSql, params } = buildWhere(undefined, [["domain", domain]]);
+    return this.db
+      .query<FamilyRow, string[]>(`SELECT * FROM ontology_term_families ${whereSql} ORDER BY domain ASC, prefix ASC`)
+      .all(...params)
+      .map(rowToFamily);
   }
 
   public clearTermFamilies(): void {
     this.transaction(() => {
-      this.db.exec("UPDATE ontology_terms SET family_id = NULL");
-      this.db.exec("DELETE FROM ontology_term_families");
+      this.db.exec("UPDATE ontology_terms SET family_id = NULL; DELETE FROM ontology_term_families;");
     });
   }
 
   public upsertRelation(input: UpsertRelationInput): OntologyRelation {
     const relationKind = input.relationKind.trim();
-    if (relationKind.length === 0) {
-      throw new Error("relationKind must not be empty");
-    }
-    const relationId =
-      input.relationId ??
-      `rel:${normalizeTermKey(input.sourceTermId)}:${normalizeTermKey(relationKind)}:${normalizeTermKey(input.targetTermId)}`;
-    const sensitivity =
-      input.sensitivity !== undefined
-        ? assertValidSensitivity(input.sensitivity, "relation sensitivity")
-        : "private";
-    const evidenceCount = Math.max(0, Math.floor(input.evidenceCount ?? 1));
-    const confidence = Math.max(0, Math.min(1, input.confidence ?? 0.5));
-    const isDefaultJoin = input.isDefaultJoin === true ? 1 : 0;
-    const supportRefs = dedupeStrings(input.supportRefs);
-    const updatedAt = input.updatedAt ?? nowIso();
-
-    this.db
-      .query(
-        `INSERT INTO ontology_relations (
-          relation_id, source_term_id, target_term_id, relation_kind,
-          evidence_count, confidence, is_default_join, support_refs_json,
-          sensitivity, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(relation_id) DO UPDATE SET
-          source_term_id = excluded.source_term_id,
-          target_term_id = excluded.target_term_id,
-          relation_kind = excluded.relation_kind,
-          evidence_count = excluded.evidence_count,
-          confidence = excluded.confidence,
-          is_default_join = excluded.is_default_join,
-          support_refs_json = excluded.support_refs_json,
-          sensitivity = excluded.sensitivity,
-          updated_at = excluded.updated_at`,
-      )
-      .run(
-        relationId,
-        input.sourceTermId,
-        input.targetTermId,
-        relationKind,
-        evidenceCount,
-        confidence,
-        isDefaultJoin,
-        JSON.stringify(supportRefs),
-        sensitivity,
-        updatedAt,
-      );
-
-    const saved = this.getRelation(relationId);
-    if (saved === null) {
-      throw new Error(`Failed to persist ontology relation ${relationId}`);
-    }
-    return saved;
+    if (relationKind.length === 0) throw new Error("relationKind must not be empty");
+    const rel: OntologyRelation = {
+      relationId:
+        input.relationId ??
+        `rel:${normalizeTermKey(input.sourceTermId)}:${normalizeTermKey(relationKind)}:${normalizeTermKey(input.targetTermId)}`,
+      sourceTermId: input.sourceTermId,
+      targetTermId: input.targetTermId,
+      relationKind,
+      evidenceCount: Math.max(0, Math.floor(input.evidenceCount ?? 1)),
+      confidence: Math.max(0, Math.min(1, input.confidence ?? 0.5)),
+      isDefaultJoin: input.isDefaultJoin === true,
+      supportRefs: dedupeStrings(input.supportRefs),
+      sensitivity: input.sensitivity !== undefined ? assertValidSensitivity(input.sensitivity, "relation sensitivity") : "private",
+      updatedAt: input.updatedAt ?? nowIso(),
+    };
+    this.stmtUpsertRelation.run(
+      rel.relationId, rel.sourceTermId, rel.targetTermId, rel.relationKind,
+      rel.evidenceCount, rel.confidence, rel.isDefaultJoin ? 1 : 0, JSON.stringify(rel.supportRefs),
+      rel.sensitivity, rel.updatedAt,
+    );
+    return rel;
   }
 
-  public getRelation(
-    relationId: string,
-    scope?: OntologyScopeOptions,
-  ): OntologyRelation | null {
-    const row = this.db
-      .query<RelationRow, [string]>(
-        "SELECT * FROM ontology_relations WHERE relation_id = ?",
-      )
-      .get(relationId);
+  public getRelation(relationId: string, scope?: OntologyScopeOptions): OntologyRelation | null {
+    const row = this.stmtGetRelation.get(relationId);
     if (row === null) return null;
     const rel = rowToRelation(row);
-    if (
-      scope?.sensitivityCeiling !== undefined &&
-      !withinOntologySensitivity(rel.sensitivity, scope.sensitivityCeiling)
-    ) {
+    if (scope?.sensitivityCeiling !== undefined && !withinOntologySensitivity(rel.sensitivity, scope.sensitivityCeiling)) {
       return null;
     }
     return rel;
   }
 
-  public listRelations(filter: ListRelationsFilter = {}): OntologyRelation[] {
-    if (filter.sensitivityCeiling !== undefined) {
-      assertValidSensitivity(filter.sensitivityCeiling, "sensitivityCeiling");
-    }
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (filter.sourceTermId !== undefined) {
-      clauses.push("source_term_id = ?");
-      params.push(filter.sourceTermId);
-    }
-    if (filter.targetTermId !== undefined) {
-      clauses.push("target_term_id = ?");
-      params.push(filter.targetTermId);
-    }
-    if (filter.relationKind !== undefined) {
-      clauses.push("relation_kind = ?");
-      params.push(filter.relationKind);
-    }
-    if (filter.defaultJoinsOnly === true) {
-      clauses.push("is_default_join = 1");
-    }
-    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = this.db
-      .query<RelationRow, (string | number)[]>(
+  private queryRelationsWithVisibleTerms(
+    filter: ListRelationsFilter,
+    visibleTermIds: ReadonlySet<string> | null,
+  ): OntologyRelation[] {
+    const { whereSql, params } = buildWhere(
+      filter.sensitivityCeiling,
+      [
+        ["source_term_id", filter.sourceTermId],
+        ["target_term_id", filter.targetTermId],
+        ["relation_kind", filter.relationKind],
+      ],
+      filter.defaultJoinsOnly === true ? ["is_default_join = 1"] : [],
+    );
+    return this.db
+      .query<RelationRow, string[]>(
         `SELECT * FROM ontology_relations ${whereSql}
          ORDER BY is_default_join DESC, evidence_count DESC, confidence DESC, relation_id ASC`,
       )
-      .all(...params);
-    const ceiling = filter.sensitivityCeiling;
-    let visibleTermIds: Set<string> | null = null;
-    if (ceiling !== undefined || filter.allowedSubjects !== undefined) {
-      visibleTermIds = new Set(
-        this.listTerms({
-          sensitivityCeiling: ceiling,
-          allowedSubjects: filter.allowedSubjects,
-        }).map((t) => t.termId),
-      );
-    }
-
-    return rows.map(rowToRelation).filter((rel) => {
-      if (ceiling !== undefined && !withinOntologySensitivity(rel.sensitivity, ceiling)) {
-        return false;
-      }
-      if (visibleTermIds !== null) {
-        if (!visibleTermIds.has(rel.sourceTermId) || !visibleTermIds.has(rel.targetTermId)) {
+      .all(...params)
+      .map(rowToRelation)
+      .filter((rel) => {
+        if (filter.sensitivityCeiling !== undefined && !withinOntologySensitivity(rel.sensitivity, filter.sensitivityCeiling)) {
           return false;
         }
-      }
-      return true;
-    });
+        return visibleTermIds === null || (visibleTermIds.has(rel.sourceTermId) && visibleTermIds.has(rel.targetTermId));
+      });
+  }
+
+  public listRelations(filter: ListRelationsFilter = {}): OntologyRelation[] {
+    const needsTermCheck = filter.sensitivityCeiling !== undefined || filter.allowedSubjects !== undefined;
+    const visibleTermIds = needsTermCheck
+      ? new Set(this.listTerms({ sensitivityCeiling: filter.sensitivityCeiling, allowedSubjects: filter.allowedSubjects }).map((t) => t.termId))
+      : null;
+    return this.queryRelationsWithVisibleTerms(filter, visibleTermIds);
   }
 
   public deleteRelation(relationId: string): boolean {
-    const result = this.db
-      .query("DELETE FROM ontology_relations WHERE relation_id = ?")
-      .run(relationId);
-    return result.changes > 0;
+    return this.stmtDeleteRelation.run(relationId).changes > 0;
   }
 
   public upsertMetric(input: UpsertMetricInput): OntologyMetric {
     const name = input.name.trim();
-    if (name.length === 0) {
-      throw new Error("metric name must not be empty");
-    }
-    const existingByName = this.db
-      .query<MetricRow, [string]>(
-        "SELECT * FROM ontology_metrics WHERE name = ?",
-      )
-      .get(name);
-    const metricId =
-      input.metricId ?? existingByName?.metric_id ?? `metric:${normalizeTermKey(name)}`;
-    const sensitivity =
-      input.sensitivity !== undefined
-        ? assertValidSensitivity(input.sensitivity, "metric sensitivity")
-        : "private";
-    const certification: OntologyCertification = input.certification ?? "draft";
-    const grain = (input.grain ?? "vault").trim() || "vault";
-    const updatedAt = input.updatedAt ?? nowIso();
-
-    this.db
-      .query(
-        `INSERT INTO ontology_metrics (
-          metric_id, name, term_id, description, expression, grain,
-          certification, sensitivity, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(metric_id) DO UPDATE SET
-          name = excluded.name,
-          term_id = excluded.term_id,
-          description = excluded.description,
-          expression = excluded.expression,
-          grain = excluded.grain,
-          certification = excluded.certification,
-          sensitivity = excluded.sensitivity,
-          updated_at = excluded.updated_at`,
-      )
-      .run(
-        metricId,
-        name,
-        input.termId ?? null,
-        input.description.trim(),
-        input.expression.trim(),
-        grain,
-        certification,
-        sensitivity,
-        updatedAt,
-      );
-
-    const saved = this.getMetric(metricId);
-    if (saved === null) {
-      throw new Error(`Failed to persist ontology metric ${metricId}`);
-    }
-    return saved;
+    if (name.length === 0) throw new Error("metric name must not be empty");
+    const metric: OntologyMetric = {
+      metricId: input.metricId ?? this.stmtGetMetricByName.get(name)?.metric_id ?? `metric:${normalizeTermKey(name)}`,
+      name,
+      termId: input.termId ?? null,
+      description: input.description.trim(),
+      expression: input.expression.trim(),
+      grain: (input.grain ?? "vault").trim() || "vault",
+      certification: input.certification ?? "draft",
+      sensitivity: input.sensitivity !== undefined ? assertValidSensitivity(input.sensitivity, "metric sensitivity") : "private",
+      updatedAt: input.updatedAt ?? nowIso(),
+    };
+    this.stmtUpsertMetric.run(
+      metric.metricId, metric.name, metric.termId, metric.description, metric.expression,
+      metric.grain, metric.certification, metric.sensitivity, metric.updatedAt,
+    );
+    return metric;
   }
 
-  public getMetric(
-    metricId: string,
-    scope?: OntologyScopeOptions,
-  ): OntologyMetric | null {
-    const row = this.db
-      .query<MetricRow, [string]>(
-        "SELECT * FROM ontology_metrics WHERE metric_id = ?",
-      )
-      .get(metricId);
+  private visibleMetric(row: MetricRow | null, scope?: OntologyScopeOptions): OntologyMetric | null {
     if (row === null) return null;
     const metric = rowToMetric(row);
-    if (
-      scope?.sensitivityCeiling !== undefined &&
-      !withinOntologySensitivity(metric.sensitivity, scope.sensitivityCeiling)
-    ) {
+    if (scope?.sensitivityCeiling !== undefined && !withinOntologySensitivity(metric.sensitivity, scope.sensitivityCeiling)) {
       return null;
     }
     return metric;
   }
 
-  public getMetricByName(
-    name: string,
-    scope?: OntologyScopeOptions,
-  ): OntologyMetric | null {
-    const row = this.db
-      .query<MetricRow, [string]>(
-        "SELECT * FROM ontology_metrics WHERE name = ?",
-      )
-      .get(name.trim());
-    if (row === null) return null;
-    const metric = rowToMetric(row);
-    if (
-      scope?.sensitivityCeiling !== undefined &&
-      !withinOntologySensitivity(metric.sensitivity, scope.sensitivityCeiling)
-    ) {
-      return null;
-    }
-    return metric;
+  public getMetric(metricId: string, scope?: OntologyScopeOptions): OntologyMetric | null {
+    return this.visibleMetric(this.stmtGetMetricById.get(metricId), scope);
   }
 
-  public listMetrics(filter: ListMetricsFilter = {}): OntologyMetric[] {
-    if (filter.sensitivityCeiling !== undefined) {
-      assertValidSensitivity(filter.sensitivityCeiling, "sensitivityCeiling");
-    }
-    const clauses: string[] = [];
-    const params: string[] = [];
-    if (filter.termId !== undefined) {
-      clauses.push("term_id = ?");
-      params.push(filter.termId);
-    }
-    if (filter.certification !== undefined) {
-      clauses.push("certification = ?");
-      params.push(filter.certification);
-    }
-    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = this.db
+  public getMetricByName(name: string, scope?: OntologyScopeOptions): OntologyMetric | null {
+    return this.visibleMetric(this.stmtGetMetricByName.get(name.trim()), scope);
+  }
+
+  private queryMetricsWithVisibleTerms(
+    filter: ListMetricsFilter,
+    visibleTermIds: ReadonlySet<string> | null,
+  ): OntologyMetric[] {
+    const { whereSql, params } = buildWhere(filter.sensitivityCeiling, [
+      ["term_id", filter.termId],
+      ["certification", filter.certification],
+    ]);
+    const allowedSubjects = filter.allowedSubjects;
+    return this.db
       .query<MetricRow, string[]>(
         `SELECT * FROM ontology_metrics ${whereSql}
          ORDER BY CASE certification WHEN 'certified' THEN 0 ELSE 1 END, name ASC`,
       )
-      .all(...params);
-
-    const ceiling = filter.sensitivityCeiling;
-    const allowedSubjects = filter.allowedSubjects;
-    let visibleTermIds: Set<string> | null = null;
-    if (allowedSubjects !== undefined && allowedSubjects !== null) {
-      visibleTermIds = new Set(
-        this.listTerms({
-          sensitivityCeiling: ceiling,
-          allowedSubjects,
-        }).map((t) => t.termId),
-      );
-    }
-
-    return rows.map(rowToMetric).filter((metric) => {
-      if (ceiling !== undefined && !withinOntologySensitivity(metric.sensitivity, ceiling)) {
-        return false;
-      }
-      if (visibleTermIds !== null) {
-        if (metric.termId !== null) {
-          return visibleTermIds.has(metric.termId);
+      .all(...params)
+      .map(rowToMetric)
+      .filter((metric) => {
+        if (filter.sensitivityCeiling !== undefined && !withinOntologySensitivity(metric.sensitivity, filter.sensitivityCeiling)) {
+          return false;
         }
-        // Global metrics without a bound term are visible only if at least one
-        // subject was allowed (empty allowedSubjects is fail-closed).
-        return allowedSubjects !== null && allowedSubjects !== undefined && allowedSubjects.length > 0;
-      }
-      return true;
-    });
+        if (visibleTermIds !== null) {
+          if (metric.termId !== null) return visibleTermIds.has(metric.termId);
+          return allowedSubjects !== null && allowedSubjects !== undefined && allowedSubjects.length > 0;
+        }
+        return true;
+      });
+  }
+
+  public listMetrics(filter: ListMetricsFilter = {}): OntologyMetric[] {
+    const visibleTermIds =
+      filter.allowedSubjects !== undefined && filter.allowedSubjects !== null
+        ? new Set(this.listTerms({ sensitivityCeiling: filter.sensitivityCeiling, allowedSubjects: filter.allowedSubjects }).map((t) => t.termId))
+        : null;
+    return this.queryMetricsWithVisibleTerms(filter, visibleTermIds);
+  }
+
+  public listScopedSnapshot(scope: OntologyScopeOptions = {}): {
+    terms: OntologyTerm[];
+    relations: OntologyRelation[];
+    metrics: OntologyMetric[];
+  } {
+    const terms = this.listTerms(scope);
+    const visibleTermIds = new Set(terms.map((t) => t.termId));
+    const needsRelTermCheck = scope.sensitivityCeiling !== undefined || scope.allowedSubjects !== undefined;
+    const needsMetricTermCheck = scope.allowedSubjects !== undefined && scope.allowedSubjects !== null;
+    return {
+      terms,
+      relations: this.queryRelationsWithVisibleTerms(scope, needsRelTermCheck ? visibleTermIds : null),
+      metrics: this.queryMetricsWithVisibleTerms(scope, needsMetricTermCheck ? visibleTermIds : null),
+    };
   }
 
   public deleteMetric(metricId: string): boolean {
-    const result = this.db
-      .query("DELETE FROM ontology_metrics WHERE metric_id = ?")
-      .run(metricId);
-    return result.changes > 0;
+    return this.stmtDeleteMetric.run(metricId).changes > 0;
   }
 
   public certifyTerm(input: CertifyTermInput): CertifyTermResult {
     const actor = input.actor.trim();
-    if (actor.length === 0) {
-      throw new Error("actor must not be empty");
-    }
+    if (actor.length === 0) throw new Error("actor must not be empty");
     const at = input.at ?? nowIso();
     return this.transaction(() => {
       const before =
@@ -1113,63 +783,24 @@ export class OntologyStore {
             ? this.getTermByKey(input.normalizedKey)
             : null;
       if (before === null) {
-        throw new Error(
-          `Term not found for certification: ${input.termId ?? input.normalizedKey ?? "(missing id)"}`,
-        );
+        throw new Error(`Term not found for certification: ${input.termId ?? input.normalizedKey ?? "(missing id)"}`);
       }
-
       const nextCert: OntologyCertification = input.certification ?? "certified";
-      const action: OntologyCertificationAction =
-        nextCert === "certified" ? "certify" : "uncertify";
-      const nextCanonical =
-        input.canonicalName !== undefined && input.canonicalName.trim().length > 0
-          ? input.canonicalName.trim()
-          : before.canonicalName;
-      const nextDescription =
-        input.description !== undefined
-          ? input.description.trim()
-          : before.description;
-      const nextSynonyms =
-        input.synonyms !== undefined
-          ? dedupeStrings(input.synonyms)
-          : before.synonyms;
-      const nextDomain =
-        input.domain !== undefined && input.domain.trim().length > 0
-          ? input.domain.trim()
-          : before.domain;
-      const nextKind =
-        input.kind !== undefined && input.kind.trim().length > 0
-          ? input.kind.trim()
-          : before.kind;
-
       const updated = this.upsertTerm({
-        termId: before.termId,
-        canonicalName: nextCanonical,
-        normalizedKey: before.normalizedKey,
-        kind: nextKind,
-        domain: nextDomain,
-        description: nextDescription,
-        synonyms: nextSynonyms,
-        subjects: before.subjects,
-        attributes: before.attributes,
-        provenance: before.provenance,
-        sensitivity: before.sensitivity,
-        evidenceCount: before.evidenceCount,
+        ...before,
+        canonicalName: input.canonicalName?.trim() || before.canonicalName,
+        kind: input.kind?.trim() || before.kind,
+        domain: input.domain?.trim() || before.domain,
+        description: input.description !== undefined ? input.description.trim() : before.description,
+        synonyms: input.synonyms !== undefined ? dedupeStrings(input.synonyms) : before.synonyms,
         certification: nextCert,
         certifiedBy: nextCert === "certified" ? actor : null,
         certifiedAt: nextCert === "certified" ? at : null,
-        familyId: before.familyId,
         updatedAt: at,
       });
-
       const receipt = this.insertCertificationReceipt(
-        "term",
-        before.termId,
-        action,
-        actor,
-        before as unknown as Record<string, unknown>,
-        updated as unknown as Record<string, unknown>,
-        at,
+        "term", before.termId, nextCert === "certified" ? "certify" : "uncertify", actor,
+        before as unknown as Record<string, unknown>, updated as unknown as Record<string, unknown>, at,
       );
       return { term: updated, receipt };
     });
@@ -1177,9 +808,7 @@ export class OntologyStore {
 
   public certifyMetric(input: CertifyMetricInput): CertifyMetricResult {
     const actor = input.actor.trim();
-    if (actor.length === 0) {
-      throw new Error("actor must not be empty");
-    }
+    if (actor.length === 0) throw new Error("actor must not be empty");
     const at = input.at ?? nowIso();
     return this.transaction(() => {
       const before =
@@ -1189,158 +818,67 @@ export class OntologyStore {
             ? this.getMetricByName(input.name)
             : null;
       if (before === null) {
-        throw new Error(
-          `Metric not found for certification: ${input.metricId ?? input.name ?? "(missing id)"}`,
-        );
+        throw new Error(`Metric not found for certification: ${input.metricId ?? input.name ?? "(missing id)"}`);
       }
-
       const nextCert: OntologyCertification = input.certification ?? "certified";
-      const action: OntologyCertificationAction =
-        nextCert === "certified" ? "certify" : "uncertify";
-
       const updated = this.upsertMetric({
-        metricId: before.metricId,
-        name: before.name,
-        termId: before.termId,
-        description:
-          input.description !== undefined
-            ? input.description.trim()
-            : before.description,
-        expression:
-          input.expression !== undefined
-            ? input.expression.trim()
-            : before.expression,
-        grain:
-          input.grain !== undefined && input.grain.trim().length > 0
-            ? input.grain.trim()
-            : before.grain,
+        ...before,
+        description: input.description !== undefined ? input.description.trim() : before.description,
+        expression: input.expression !== undefined ? input.expression.trim() : before.expression,
+        grain: input.grain?.trim() || before.grain,
         certification: nextCert,
-        sensitivity: before.sensitivity,
         updatedAt: at,
       });
-
       const receipt = this.insertCertificationReceipt(
-        "metric",
-        before.metricId,
-        action,
-        actor,
-        before as unknown as Record<string, unknown>,
-        updated as unknown as Record<string, unknown>,
-        at,
+        "metric", before.metricId, nextCert === "certified" ? "certify" : "uncertify", actor,
+        before as unknown as Record<string, unknown>, updated as unknown as Record<string, unknown>, at,
       );
       return { metric: updated, receipt };
     });
   }
 
-  public undoCertification(
-    receiptId: string,
-    actor = "owner",
-  ): UndoCertificationResult {
+  public undoCertification(receiptId: string, actor = "owner"): UndoCertificationResult {
     const at = nowIso();
     return this.transaction(() => {
-      const row = this.db
-        .query<CertificationRow, [string]>(
-          "SELECT * FROM ontology_certifications WHERE receipt_id = ?",
-        )
-        .get(receiptId);
-      if (row === null) {
-        throw new Error(`Certification receipt not found: ${receiptId}`);
-      }
+      const row = this.stmtGetCert.get(receiptId);
+      if (row === null) throw new Error(`Certification receipt not found: ${receiptId}`);
       const receipt = rowToCertification(row);
-
-      if (receipt.targetKind === "term") {
-        const current = this.getTerm(receipt.targetId);
-        const snap = receipt.before as unknown as OntologyTerm;
-        const restored = this.upsertTerm({
-          termId: snap.termId,
-          canonicalName: snap.canonicalName,
-          normalizedKey: snap.normalizedKey,
-          kind: snap.kind,
-          domain: snap.domain,
-          description: snap.description,
-          synonyms: snap.synonyms,
-          subjects: Array.isArray(snap.subjects) ? snap.subjects : [],
-          attributes: snap.attributes,
-          provenance: snap.provenance,
-          sensitivity: snap.sensitivity,
-          evidenceCount: snap.evidenceCount,
-          certification: snap.certification,
-          certifiedBy: snap.certifiedBy,
-          certifiedAt: snap.certifiedAt,
-          familyId: snap.familyId,
-          updatedAt: at,
-        });
-        const undoReceipt = this.insertCertificationReceipt(
-          "term",
-          restored.termId,
-          "undo",
-          actor,
-          (current ?? {}) as Record<string, unknown>,
-          restored as unknown as Record<string, unknown>,
-          at,
-        );
-        return { targetKind: "term", restored, undoReceipt };
-      }
-
-      const current = this.getMetric(receipt.targetId);
-      const snap = receipt.before as unknown as OntologyMetric;
-      const restored = this.upsertMetric({
-        metricId: snap.metricId,
-        name: snap.name,
-        termId: snap.termId,
-        description: snap.description,
-        expression: snap.expression,
-        grain: snap.grain,
-        certification: snap.certification,
-        sensitivity: snap.sensitivity,
-        updatedAt: at,
-      });
+      const isTerm = receipt.targetKind === "term";
+      const current = isTerm ? this.getTerm(receipt.targetId) : this.getMetric(receipt.targetId);
+      const restored = isTerm
+        ? this.upsertTerm({
+            ...(receipt.before as unknown as OntologyTerm),
+            subjects: Array.isArray((receipt.before as { subjects?: unknown }).subjects)
+              ? ((receipt.before as { subjects: string[] }).subjects)
+              : [],
+            updatedAt: at,
+          })
+        : this.upsertMetric({ ...(receipt.before as unknown as OntologyMetric), updatedAt: at });
+      const targetId = isTerm ? (restored as OntologyTerm).termId : (restored as OntologyMetric).metricId;
       const undoReceipt = this.insertCertificationReceipt(
-        "metric",
-        restored.metricId,
-        "undo",
-        actor,
-        (current ?? {}) as Record<string, unknown>,
-        restored as unknown as Record<string, unknown>,
-        at,
+        receipt.targetKind, targetId, "undo", actor,
+        (current ?? {}) as Record<string, unknown>, restored as unknown as Record<string, unknown>, at,
       );
-      return { targetKind: "metric", restored, undoReceipt };
+      return { targetKind: receipt.targetKind, restored, undoReceipt };
     });
   }
 
   public listCertifications(targetId?: string): OntologyCertificationReceipt[] {
-    const rows =
-      targetId !== undefined
-        ? this.db
-            .query<CertificationRow, [string]>(
-              "SELECT * FROM ontology_certifications WHERE target_id = ? ORDER BY created_at DESC, receipt_id DESC",
-            )
-            .all(targetId)
-        : this.db
-            .query<CertificationRow, []>(
-              "SELECT * FROM ontology_certifications ORDER BY created_at DESC, receipt_id DESC",
-            )
-            .all();
-    return rows.map(rowToCertification);
+    const { whereSql, params } = buildWhere(undefined, [["target_id", targetId]]);
+    return this.db
+      .query<CertificationRow, string[]>(
+        `SELECT * FROM ontology_certifications ${whereSql} ORDER BY created_at DESC, receipt_id DESC`,
+      )
+      .all(...params)
+      .map(rowToCertification);
   }
 
   public getStatus(scope?: OntologyScopeOptions): OntologyStatus {
-    const terms = this.listTerms(scope);
-    const relations = this.listRelations(scope);
-    const metrics = this.listMetrics(scope);
-    const families = this.listTermFamilies();
-    const certRow = this.db
-      .query<{ count: number }, []>(
-        "SELECT COUNT(*) AS count FROM ontology_certifications",
-      )
-      .get();
-
-    const certifiedTermCount = terms.filter(
-      (t) => t.certification === "certified",
-    ).length;
-    const certifiedMetricCount = metrics.filter(
-      (m) => m.certification === "certified",
-    ).length;
+    const { terms, relations, metrics } = this.listScopedSnapshot(scope);
+    const countTable = (table: string): number =>
+      this.db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM ${table}`).get()?.count ?? 0;
+    const certifiedTermCount = terms.filter((t) => t.certification === "certified").length;
+    const certifiedMetricCount = metrics.filter((m) => m.certification === "certified").length;
     const defaultJoinCount = relations.filter((r) => r.isDefaultJoin).length;
 
     return {
@@ -1348,30 +886,22 @@ export class OntologyStore {
       termCount: terms.length,
       certifiedTermCount,
       draftTermCount: terms.length - certifiedTermCount,
-      familyCount: families.length,
+      familyCount: countTable("ontology_term_families"),
       relationCount: relations.length,
       defaultJoinCount,
       metricCount: metrics.length,
       certifiedMetricCount,
-      certificationReceiptCount: certRow?.count ?? 0,
+      certificationReceiptCount: countTable("ontology_certifications"),
       lastCompiledAt: this.getMeta("last_compiled_at"),
       schemaVersion: this.getMeta("schema_version") ?? ONTOLOGY_SCHEMA_VERSION,
     };
   }
 
-  private termVisibleUnderScope(
-    term: OntologyTerm,
-    scope?: OntologyScopeOptions,
-  ): boolean {
-    if (scope?.sensitivityCeiling !== undefined) {
-      if (!withinOntologySensitivity(term.sensitivity, scope.sensitivityCeiling)) {
-        return false;
-      }
-    }
-    if (!termMatchesAllowedSubjects(term, scope?.allowedSubjects)) {
+  private termVisibleUnderScope(term: OntologyTerm, scope?: OntologyScopeOptions): boolean {
+    if (scope?.sensitivityCeiling !== undefined && !withinOntologySensitivity(term.sensitivity, scope.sensitivityCeiling)) {
       return false;
     }
-    return true;
+    return termMatchesAllowedSubjects(term, scope?.allowedSubjects);
   }
 
   private insertCertificationReceipt(
@@ -1384,38 +914,14 @@ export class OntologyStore {
     createdAt: string,
   ): OntologyCertificationReceipt {
     const receiptId = `cert_${randomUUID()}`;
-    this.db
-      .query(
-        `INSERT INTO ontology_certifications (
-          receipt_id, target_kind, target_id, action, actor, before_json, after_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        receiptId,
-        targetKind,
-        targetId,
-        action,
-        actor,
-        JSON.stringify(before),
-        JSON.stringify(after),
-        createdAt,
-      );
-    return {
-      receiptId,
-      targetKind,
-      targetId,
-      action,
-      actor,
-      before,
-      after,
-      createdAt,
-    };
+    this.stmtInsertCert.run(
+      receiptId, targetKind, targetId, action, actor,
+      JSON.stringify(before), JSON.stringify(after), createdAt,
+    );
+    return { receiptId, targetKind, targetId, action, actor, before, after, createdAt };
   }
 }
 
-export function openOntologyStore(
-  dbPath: string,
-  options?: OpenOntologyStoreOptions,
-): OntologyStore {
+export function openOntologyStore(dbPath: string, options?: OpenOntologyStoreOptions): OntologyStore {
   return new OntologyStore(dbPath, options);
 }

@@ -1,6 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { expect } from "bun:test";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createBudgetTracker, initVault, parseFrontmatter, registerConnection, runToCompletion, runWritePass, setSourceGrant } from "@kizuki/core";
 import type { ProducerPort } from "@kizuki/core";
@@ -8,11 +7,9 @@ import { openLedger } from "@kizuki/core/testing";
 import { markdownCommittedIdentities, wikiCommittedIdentities } from "../../cli/src/connections";
 import { recordHistory } from "../../cli/src/mirror-history";
 import { createLegacyWikiConnector, createMarkdownFolderConnector, LEGACY_WIKI_CONNECTOR_ID, MARKDOWN_FOLDER_CONNECTOR_ID } from "../src";
+import { rootTest } from "./temp-root";
 
-const roots: string[] = [];
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
+const mirrorTest = rootTest("kizuki-mirror-canon-");
 const SOURCE = "01JJ0000000000000000000001";
 const producer: ProducerPort = {
   descriptor: {
@@ -24,9 +21,7 @@ const producer: ProducerPort = {
   produce: async () => ({ status: "ok", claims: [], usage: { calls: 1, input_tokens: 1, output_tokens: 1 } }),
 };
 
-function fixture(kind: "wiki" | "folder", count = 1) {
-  const root = mkdtempSync(join(tmpdir(), "kizuki-mirror-canon-"));
-  roots.push(root);
+function fixture(root: string, kind: "wiki" | "folder", count = 1) {
   const vault = join(root, "vault");
   const source = join(root, "source");
   initVault(vault);
@@ -84,8 +79,8 @@ function fixture(kind: "wiki" | "folder", count = 1) {
 }
 
 for (const kind of ["wiki", "folder"] as const) {
-test(`${kind} A to B to A replaces canon with A and the next sync emits no events`, async () => {
-  const h = fixture(kind);
+mirrorTest(`${kind} A to B to A replaces canon with A and the next sync emits no events`, async (makeRoot) => {
+  const h = fixture(await makeRoot(), kind);
   try {
     expect((await h.sync()).errors).toEqual([]);
     expect((await h.write()).errors).toEqual([]);
@@ -103,8 +98,8 @@ test(`${kind} A to B to A replaces canon with A and the next sync emits no event
   } finally { h.db.close(); }
 });
 
-test(`a ${kind} restore leaves the same canon page active and the next sync emits no events`, async () => {
-  const h = fixture(kind);
+mirrorTest(`a ${kind} restore leaves the same canon page active and the next sync emits no events`, async (makeRoot) => {
+  const h = fixture(await makeRoot(), kind);
   try {
     await h.sync();
     await h.write();
@@ -124,8 +119,8 @@ test(`a ${kind} restore leaves the same canon page active and the next sync emit
   } finally { h.db.close(); }
 });
 
-test(`ten ${kind} renames emit ten events and preserve ten active page identities without twins`, async () => {
-  const h = fixture(kind, 10);
+mirrorTest(`ten ${kind} renames emit ten events and preserve ten active page identities without twins`, async (makeRoot) => {
+  const h = fixture(await makeRoot(), kind, 10);
   try {
     await h.sync();
     await h.write();

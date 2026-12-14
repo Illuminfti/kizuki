@@ -463,21 +463,31 @@ describe("engram use log and trace", () => {
     }
   });
 
-  test("the lexical query consumes FTS rank order, so per-row link counts run only for returned rows", () => {
+  test("lexical ranking limits the keys before fetching traces or counting links", () => {
     const db = openMemtRegistryDb(":memory:");
     const bank = new ExperienceBank({ db });
     try {
-      engram(bank, { condition: "plan probe" });
-      bank.searchExperiences({ query: "plan probe", sensitivityCeiling: "work", domain: "ops", scopeKey: "plan probe" });
+      db.transaction(() => {
+        for (let i = 0; i < 100; ++i) {
+          engram(bank, { condition: "plan probe sample" + i, scope_key: "site", recommendation: "save" });
+        }
+      })();
+      bank.searchExperiences({ query: "plan probe", sensitivityCeiling: "work", domain: "ops", scopeKey: "site", limit: 100 });
       const cached = (bank as unknown as { ftsStmtCache: Map<string, { toString(): string }> }).ftsStmtCache;
-      expect(cached.size).toBeGreaterThan(0);
+      expect([...cached.values()].map(stmt => db.query(stmt.toString()).all().length)).toEqual([80, 48]);
       for (const stmt of cached.values()) {
         const plan = db
           .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${stmt.toString()}`)
           .all()
           .map((r) => r.detail);
-        expect(plan.some((d) => d.includes("CORRELATED SCALAR SUBQUERY"))).toBe(true);
-        expect(plan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
+        // Sorting is allowed for keys and scores only. The bounded materialized
+        // result must drive every graph lookup, with no second metadata sort.
+        const materialized = plan.indexOf("MATERIALIZE picked");
+        const hydrate = plan.indexOf("SCAN picked");
+        expect(materialized).toBeGreaterThanOrEqual(0);
+        expect(hydrate).toBeGreaterThan(materialized);
+        expect(plan.findIndex(d => d.includes("CORRELATED SCALAR SUBQUERY"))).toBeGreaterThan(hydrate);
+        expect(plan.slice(hydrate).some(d => d.includes("TEMP B-TREE"))).toBe(false);
       }
     } finally {
       bank.close();

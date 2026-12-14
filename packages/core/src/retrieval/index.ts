@@ -39,4 +39,76 @@ export type {
   SystemOneRerankSensitivity,
 } from "./systemone-rerank";
 
+export {
+  DEFAULT_RRF_K,
+  compareDocIdAsc,
+  convexMinMaxFusion,
+  reciprocalRankFusion,
+  weightedRrfFusion,
+} from "./fusion";
+export type { FusedHit, LaneHit, WeightedLane } from "./fusion";
+export {
+  DEFAULT_PPR_DAMPING,
+  DEFAULT_PPR_EPS,
+  DEFAULT_PPR_MAX_ITER,
+  PPR_MAX_NODES,
+  buildSparseTransition,
+  decayBfsExpand,
+  exceedsPprSizeGate,
+  personalizedPageRank,
+  runPprScoresArray,
+  runPprWithMatrix,
+} from "./ppr";
+export type {
+  PprConfig,
+  PprEdge,
+  PprRunResult,
+  SparseTransition,
+} from "./ppr";
+export {
+  ChunkBudgetError,
+  ChunkEmbeddingCache,
+  chunkContentHash,
+  chunkDocumentDeterministic,
+  chunkTextHash,
+  decodeFloat32Blob,
+  detectChunkMode,
+  encodeFloat32Blob,
+} from "./chunker";
+export type {
+  ChunkMode,
+  ChunkOptions,
+  DeterministicChunk,
+  ResolvedChunkMode,
+} from "./chunker";
+export {
+  INT8_PREFILTER_THRESHOLD,
+  KIND_BIT,
+  NormalizedVectorSlab,
+  l2NormalizeInto,
+} from "./vector-index";
+export type {
+  VectorSearchFilter,
+  VectorSearchHit,
+  VectorSearchResult,
+  VectorSlabEntry,
+} from "./vector-index";
+export {
+  NATIVE_RETRIEVAL_STORE_REL,
+  NativeRetrievalDb,
+  TRIGRAM_SIMILARITY_THRESHOLD,
+  canonicalJson,
+  extractTrigrams,
+  trigramSimilarity,
+} from "./native-store";
+export type {
+  NativeCandidateRow,
+  NativeChunkingParams,
+  NativeCorpusSize,
+  NativeHealthCounts,
+  NativePendingRow,
+  NativeStoredEdge,
+  SqlQueryRows,
+} from "./native-store";
+
 registerFts5RetrievalPort();

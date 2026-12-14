@@ -914,3 +914,13 @@ test("a digest mismatch refuses and the parser is not registered", () => {
   const source = readFileSync(new URL("../src/import-algal-receipt.ts", import.meta.url), "utf8");
   expect(source).not.toMatch(/\breadFile|\bfetch\s*\(|node:fs|node:http|child_process/);
 });
+
+test("a source status field cannot substitute for parser validation", () => {
+  for (const status of ["confirmed", "normalized", "partial", "refused", null]) {
+    const source = JSON.stringify({ status, code: "external", reason: "external" });
+    const parsed = parseAlgalRunReceipt(source, consent);
+    expect(parsed.status).toBe("refused");
+    expect(parsed.code).toBe("unsupported_field");
+    expect(JSON.stringify(parsed)).not.toContain("external");
+  }
+});

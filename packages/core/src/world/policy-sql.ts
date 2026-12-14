@@ -1,4 +1,4 @@
-import { selectedClaimSql, selectedEventSql } from "../query/selection";
+import { eventSubjectSql, selectedClaimSql, selectedEventSql } from "../query/selection";
 import { SENSITIVITY_ORDER, denyClassesOf } from "../agents";
 import { LIVE_PREDICATE } from "../ledger/ledger";
 import { sourceServingSql } from "../ledger/source-grants";
@@ -7,7 +7,7 @@ import type { ServeContext } from "../serving/types";
 import type { WorldValidQuery } from "../serving/world-view";
 
 /** The grant's own limits on `events` rows: liveness, ceiling, source grant, types, subjects and time window. */
-export function authorizedEventSql(ctx: ServeContext): {
+export function authorizedEventSql(ctx: ServeContext, bulk = false): {
   clauses: string[];
   bindings: (string | number)[];
 } {
@@ -19,6 +19,7 @@ export function authorizedEventSql(ctx: ServeContext): {
     ctx.db,
     {
       owner: ctx.principal.kind === "owner",
+      bulk,
       purpose: ctx.sourcePurpose ?? "recall",
       deny_classes: denyClassesOf(grant),
     },
@@ -33,9 +34,7 @@ export function authorizedEventSql(ctx: ServeContext): {
     bindings.push(JSON.stringify(grant.types));
   }
   if (grant.subjects !== null) {
-    event.push(
-      "EXISTS(SELECT 1 FROM json_each(events.subjects) es WHERE json_extract(es.value,'$.subject_id') IN (SELECT value FROM json_each(?)))",
-    );
+    event.push(eventSubjectSql("json"));
     bindings.push(JSON.stringify(grant.subjects));
   }
   if (grant.since !== null) {
@@ -55,9 +54,10 @@ export function authorizedEventSql(ctx: ServeContext): {
 export function authorizedSupportSql(
   ctx: ServeContext,
   alias = "s",
+  bulk = false,
 ): { sql: string; bindings: (string | number)[] } {
   const grant = ctx.principal.grant;
-  const { clauses: event, bindings } = authorizedEventSql(ctx);
+  const { clauses: event, bindings } = authorizedEventSql(ctx, bulk);
   event.push(`(( ${alias}.support_origin='source' AND EXISTS(SELECT 1 FROM source_event_bindings b WHERE b.event_id=events.event_id AND (b.source_key=${alias}.source_key OR
       (json_extract(${alias}.admission,'$.schema')='kizuki.world-admission/v2' AND EXISTS(
         SELECT 1 FROM json_each(json_extract(${alias}.admission,'$.grounding')) g

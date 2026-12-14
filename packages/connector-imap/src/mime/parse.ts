@@ -1,8 +1,9 @@
+import { UTF8_ENCODER } from "../text";
 import { decodeCharset } from "./charset";
 import { headerValue, parseHeaders } from "./headers";
 import type { HeaderField, ParsedHeaders } from "./headers";
-import { decodeTransfer } from "./transfer";
 import { decodeEncodedWords } from "./rfc2047";
+import { decodeTransfer } from "./transfer";
 
 export const MAX_MIME_DEPTH = 10;
 export const MAX_MIME_PARTS = 200;
@@ -19,14 +20,11 @@ export interface ContentDisposition {
 }
 
 export interface MimePart {
-  /** MIME section path: `""` for the message itself, then `"1"`, `"1.2"`. */
   path: string;
   headers: HeaderField[];
   contentType: ContentType;
   disposition: ContentDisposition | null;
-  /** Transfer-decoded bytes; empty for a multipart container. */
   body: Uint8Array;
-  /** Set when the declared transfer encoding did not decode cleanly. */
   transferFallback?: string;
   children: MimePart[];
 }
@@ -38,99 +36,51 @@ export interface ParsedMessage {
 }
 
 function splitParams(value: string): { head: string; params: Record<string, string> } {
-  const raw: Record<string, string> = {};
-  let head = "";
+  const pieces: string[] = [];
   let current = "";
   let quoted = false;
-  const pieces: string[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index] ?? "";
-    // A quoted-pair belongs to the value; its escaped quote cannot end it.
-    // Keep both bytes until unquoting below, including escaped backslashes.
-    if (quoted && character === "\\" && index + 1 < value.length) {
-      current += character + value[index + 1];
-      index += 1;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i] ?? "";
+    if (quoted && ch === "\\" && i + 1 < value.length) {
+      current += ch + value[++i];
       continue;
     }
-    if (character === '"') {
-      quoted = !quoted;
-      current += character;
-      continue;
-    }
-    if (character === ";" && !quoted) {
+    if (ch === '"') quoted = !quoted;
+    if (ch === ";" && !quoted) {
       pieces.push(current);
       current = "";
-      continue;
+    } else {
+      current += ch;
     }
-    current += character;
   }
   pieces.push(current);
-  head = (pieces.shift() ?? "").trim();
 
+  const head = (pieces.shift() ?? "").trim();
+  const params: Record<string, string> = {};
   for (const piece of pieces) {
-    const separator = piece.indexOf("=");
-    if (separator === -1) continue;
-    const name = piece.slice(0, separator).trim().toLowerCase();
-    let text = piece.slice(separator + 1).trim();
+    const sep = piece.indexOf("=");
+    if (sep === -1) continue;
+    const name = piece.slice(0, sep).trim().toLowerCase();
+    let text = piece.slice(sep + 1).trim();
     if (text.startsWith('"')) {
       text = text.slice(1, text.endsWith('"') ? -1 : undefined).replace(/\\(.)/g, "$1");
     }
-    if (name.length > 0) raw[name] = text;
+    if (name.length > 0) params[name] = text;
   }
-  return { head, params: raw };
+  return { head, params };
 }
 
-/** Reassembles RFC 2231 `name*0*=…` continuations and percent-decodes them. */
-export function normalizeParams(raw: Record<string, string>): Record<string, string> {
-  const continuations = new Map<string, { index: number; value: string; extended: boolean }[]>();
-  const params: Record<string, string> = {};
-  for (const [key, value] of Object.entries(raw)) {
-    const match = /^([^*]+)\*(\d+)(\*)?$/.exec(key);
-    if (match !== null) {
-      const base = match[1] ?? "";
-      const list = continuations.get(base) ?? [];
-      list.push({
-        index: Number(match[2] ?? "0"),
-        value,
-        extended: match[3] === "*",
-      });
-      continuations.set(base, list);
-      continue;
-    }
-    if (key.endsWith("*")) {
-      params[key.slice(0, -1)] = decodeExtended(value);
-      continue;
-    }
-    params[key] = value;
-  }
-  for (const [base, pieces] of continuations) {
-    params[base] = decodeContinued(pieces);
-  }
-  return params;
-}
-
-function decodeExtended(value: string): string {
-  return decodeContinued([{ index: 0, value, extended: true }]);
-}
-
-/**
- * RFC 2231: one continued value, one charset from the first encoded
- * segment, octets reassembled before decoding. Unencoded pieces are
- * literal, including a percent sign.
- */
-function decodeContinued(
-  pieces: { index: number; value: string; extended: boolean }[],
-): string {
+/** RFC 2231: reassembles continued segments before decoding with the first encoded charset. */
+function decodeContinued(pieces: { index: number; value: string; extended: boolean }[]): string {
   pieces.sort((a, b) => a.index - b.index);
-  if (!pieces.some((piece) => piece.extended)) {
-    return pieces.map((piece) => piece.value).join("");
-  }
+  if (!pieces.some((p) => p.extended)) return pieces.map((p) => p.value).join("");
+
   let charset = "";
   let seenExtended = false;
   const bytes: number[] = [];
   for (const piece of pieces) {
     if (!piece.extended) {
-      appendRawBytes(bytes, piece.value);
+      for (let i = 0; i < piece.value.length; i += 1) bytes.push(piece.value.charCodeAt(i) & 0xff);
       continue;
     }
     let payload = piece.value;
@@ -142,32 +92,40 @@ function decodeContinued(
       }
       seenExtended = true;
     }
-    appendPercentDecoded(bytes, payload);
+    for (let i = 0; i < payload.length; i += 1) {
+      if (payload[i] === "%" && i + 2 < payload.length) {
+        const pair = payload.slice(i + 1, i + 3);
+        if (/^[0-9a-f]{2}$/i.test(pair)) {
+          bytes.push(Number.parseInt(pair, 16));
+          i += 2;
+          continue;
+        }
+      }
+      bytes.push(payload.charCodeAt(i) & 0xff);
+    }
   }
   return decodeCharset(Uint8Array.from(bytes), charset).text;
 }
 
-function appendRawBytes(bytes: number[], text: string): void {
-  for (let index = 0; index < text.length; index += 1) {
-    bytes.push((text[index] ?? "").charCodeAt(0) & 0xff);
-  }
-}
-
-function appendPercentDecoded(bytes: number[], payload: string): void {
-  for (let index = 0; index < payload.length; index += 1) {
-    const character = payload[index] ?? "";
-    if (character === "%" && index + 2 < payload.length) {
-      const pair = payload.slice(index + 1, index + 3);
-      // parseInt accepts partial pairs, signs and whitespace; malformed escapes
-      // must stay literal rather than silently changing attachment metadata.
-      if (/^[0-9a-f]{2}$/i.test(pair)) {
-        bytes.push(Number.parseInt(pair, 16));
-        index += 2;
-        continue;
-      }
+/** Reassembles RFC 2231 `name*0*=...` continuations and percent-decodes extended params. */
+export function normalizeParams(raw: Record<string, string>): Record<string, string> {
+  const continuations = new Map<string, { index: number; value: string; extended: boolean }[]>();
+  const params: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const match = /^([^*]+)\*(\d+)(\*)?$/.exec(key);
+    if (match !== null) {
+      const base = match[1] ?? "";
+      const list = continuations.get(base) ?? [];
+      list.push({ index: Number(match[2] ?? "0"), value, extended: match[3] === "*" });
+      continuations.set(base, list);
+    } else if (key.endsWith("*")) {
+      params[key.slice(0, -1)] = decodeContinued([{ index: 0, value, extended: true }]);
+    } else {
+      params[key] = value;
     }
-    bytes.push(character.charCodeAt(0) & 0xff);
   }
+  for (const [base, pieces] of continuations) params[base] = decodeContinued(pieces);
+  return params;
 }
 
 export function parseContentType(value: string | undefined): ContentType {
@@ -176,66 +134,39 @@ export function parseContentType(value: string | undefined): ContentType {
   }
   const { head, params } = splitParams(value);
   const slash = head.indexOf("/");
-  if (slash <= 0) {
-    return { type: "text", subtype: "plain", params: normalizeParams(params) };
-  }
+  const normalized = normalizeParams(params);
+  if (slash <= 0) return { type: "text", subtype: "plain", params: normalized };
   return {
     type: head.slice(0, slash).trim().toLowerCase(),
     subtype: head.slice(slash + 1).trim().toLowerCase(),
-    params: normalizeParams(params),
+    params: normalized,
   };
 }
 
-export function parseDisposition(
-  value: string | undefined,
-): ContentDisposition | null {
+export function parseDisposition(value: string | undefined): ContentDisposition | null {
   if (value === undefined || value.trim().length === 0) return null;
   const { head, params } = splitParams(value);
   return { type: head.toLowerCase(), params: normalizeParams(params) };
 }
 
-function indexOfSequence(
-  haystack: Uint8Array,
-  needle: Uint8Array,
-  from: number,
-): number {
-  outer: for (let index = from; index + needle.length <= haystack.length; index += 1) {
-    for (let offset = 0; offset < needle.length; offset += 1) {
-      if (haystack[index + offset] !== needle[offset]) continue outer;
-    }
-    return index;
-  }
-  return -1;
-}
-
-function atLineStart(bytes: Uint8Array, index: number): boolean {
-  return index === 0 || bytes[index - 1] === 0x0a;
-}
-
-/**
- * RFC 2046: a delimiter line ends after the boundary, apart from the closing
- * `--` and transport padding. Without this check a nested boundary that merely
- * extends the outer one (`b` and `b1`) splits the message in the wrong places,
- * and every attachment ref below it names the wrong MIME section.
- */
+/** RFC 2046 delimiter end check prevents prefix-extending inner boundaries from splitting early. */
 function endsDelimiter(bytes: Uint8Array, index: number): boolean {
-  let cursor = index;
-  if (bytes[cursor] === 0x2d && bytes[cursor + 1] === 0x2d) cursor += 2;
-  while (bytes[cursor] === 0x20 || bytes[cursor] === 0x09) cursor += 1;
-  return (
-    cursor >= bytes.length || bytes[cursor] === 0x0d || bytes[cursor] === 0x0a
-  );
+  let i = index;
+  if (bytes[i] === 0x2d && bytes[i + 1] === 0x2d) i += 2;
+  while (bytes[i] === 0x20 || bytes[i] === 0x09) i += 1;
+  return i >= bytes.length || bytes[i] === 0x0d || bytes[i] === 0x0a;
 }
 
 function splitMultipart(body: Uint8Array, boundary: string): Uint8Array[] {
-  const marker = new TextEncoder().encode(`--${boundary}`);
+  const view = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  const marker = UTF8_ENCODER.encode(`--${boundary}`);
   const segments: Uint8Array[] = [];
   let contentStart = -1;
   let cursor = 0;
   while (cursor < body.length) {
-    const found = indexOfSequence(body, marker, cursor);
+    const found = view.indexOf(marker, cursor);
     if (found === -1) break;
-    if (!atLineStart(body, found) || !endsDelimiter(body, found + marker.length)) {
+    if ((found !== 0 && body[found - 1] !== 0x0a) || !endsDelimiter(body, found + marker.length)) {
       cursor = found + 1;
       continue;
     }
@@ -255,21 +186,15 @@ function splitMultipart(body: Uint8Array, boundary: string): Uint8Array[] {
   return segments;
 }
 
-interface WalkBudget {
-  parts: number;
-}
-
 function buildPart(
   bytes: Uint8Array,
   path: string,
   depth: number,
-  budget: WalkBudget,
+  budget: { parts: number },
   parsed: ParsedHeaders = parseHeaders(bytes),
 ): MimePart {
   const contentType = parseContentType(headerValue(parsed.fields, "content-type"));
-  const disposition = parseDisposition(
-    headerValue(parsed.fields, "content-disposition"),
-  );
+  const disposition = parseDisposition(headerValue(parsed.fields, "content-disposition"));
   const rawBody = bytes.slice(parsed.bodyOffset);
   const part: MimePart = {
     path,
@@ -281,14 +206,8 @@ function buildPart(
   };
 
   const boundary = contentType.params["boundary"];
-  if (
-    contentType.type === "multipart" &&
-    boundary !== undefined &&
-    boundary.length > 0 &&
-    depth < MAX_MIME_DEPTH
-  ) {
-    const segments = splitMultipart(rawBody, boundary);
-    segments.forEach((segment, index) => {
+  if (contentType.type === "multipart" && boundary && depth < MAX_MIME_DEPTH) {
+    splitMultipart(rawBody, boundary).forEach((segment, index) => {
       if (budget.parts >= MAX_MIME_PARTS) return;
       budget.parts += 1;
       const childPath = path.length === 0 ? `${index + 1}` : `${path}.${index + 1}`;
@@ -297,12 +216,8 @@ function buildPart(
     return part;
   }
 
-  // `message/rfc822` is captured as an attachment ref, never recursed into:
-  // the enclosed message is not a record the owner's mailbox indexed.
-  const decoded = decodeTransfer(
-    headerValue(parsed.fields, "content-transfer-encoding"),
-    rawBody,
-  );
+  // `message/rfc822` stays a leaf attachment rather than recursing into enclosed mail.
+  const decoded = decodeTransfer(headerValue(parsed.fields, "content-transfer-encoding"), rawBody);
   part.body = decoded.bytes;
   if (decoded.fallback !== undefined) part.transferFallback = decoded.fallback;
   return part;
@@ -310,19 +225,14 @@ function buildPart(
 
 export function parseMessage(bytes: Uint8Array): ParsedMessage {
   const parsed = parseHeaders(bytes);
-  const root = buildPart(bytes, "", 0, { parts: 0 }, parsed);
   return {
-    root,
+    root: buildPart(bytes, "", 0, { parts: 0 }, parsed),
     headers: parsed.fields,
     headersTruncated: parsed.truncated,
   };
 }
 
-/** Decodes a leaf's bytes with its declared charset, recording any fallback. */
-export function partText(
-  part: MimePart,
-  fallbacks: string[],
-): string {
+export function partText(part: MimePart, fallbacks: string[]): string {
   const decoded = decodeCharset(part.body, part.contentType.params["charset"] ?? "utf-8");
   if (decoded.fallback !== undefined && !fallbacks.includes(decoded.fallback)) {
     fallbacks.push(decoded.fallback);

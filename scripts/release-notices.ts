@@ -192,7 +192,6 @@ export function createPackageDistribution(root: string, revision: string, metafi
     const unresolved: Reason[] = [];
     if (texts.length === 0 || partial) unresolved.push("license_text_missing");
     if (declared === null || /GPL/i.test(declared)) unresolved.push("corresponding_source_unassessed");
-    if (manifest.name.startsWith("@electric-sql/pglite")) unresolved.push("embedded_component_inventory_incomplete", "embedded_license_texts_incomplete");
     addTexts({ kind: "npm", name: manifest.name, version_or_revision: manifest.version, declared_license: declared, source,
       binaries: [...entry.binaries].sort(), input_identity_sha256: distributionHash(JSON.stringify([...entry.inputs].sort())), notice_texts: [], unresolved: unresolved.sort() }, texts);
   }

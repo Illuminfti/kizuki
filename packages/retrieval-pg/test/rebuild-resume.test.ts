@@ -16,7 +16,7 @@ async function stage(f: ReturnType<typeof temporaryPortContext>) {
 }
 async function counts(f: ReturnType<typeof temporaryPortContext>) {
   const store = await SqlStore.open(f.ctx.data_dir);
-  try { return (await store.db.query<{docs: number; vectors: number}>("SELECT (SELECT count(*)::int FROM rebuild_docs) AS docs,(SELECT count(*)::int FROM rebuild_vectors) AS vectors")).rows[0]!; }
+  try { return (await store.db.query<{docs: number; vectors: number}>("SELECT (SELECT count(*) FROM rebuild_docs) AS docs, (SELECT count(*) FROM rebuild_vectors) AS vectors")).rows[0]!; }
   finally { await store.close(); }
 }
 test("interrupted work resumes after reopen and activates only a complete generation", async () => {
@@ -99,3 +99,96 @@ test("final authority rejection rolls activation back and cancellation resumes o
     expect(embedding.calls - before).toBe(8);
   } finally { await port.close(); f.cleanup(); }
 });
+
+for (const worker of [false, true]) {
+  test(`fresh activation rolls every vector batch back together (worker=${worker})`, async () => {
+    const f = temporaryPortContext();
+    const item = { ...docs[0]!, text: Array(1_031).fill("Grace").join(" ") };
+    let ready: Promise<void> | undefined;
+    const settings = { chunk_tokens: 1, chunk_overlap: 0,
+      ...(worker ? { backgroundStartup: (p: Promise<void>) => { ready = p; } } : {}) };
+    try {
+      const first = await openEmbeddedRetrievalPort(f.ctx, { embedding: new FixtureEmbeddingPort(), ...settings });
+      try {
+        await ready;
+        const { store } = first as unknown as { store: SqlStore };
+        // Abort only after at least one vector was copied and before the
+        // last one is active. The private checkpoint must remain complete.
+        await store.db.exec(`CREATE TEMP TRIGGER interrupt_activation AFTER DELETE ON main.rebuild_vectors
+          WHEN EXISTS (SELECT 1 FROM retrieval_chunks WHERE embedding IS NULL)
+           AND EXISTS (SELECT 1 FROM retrieval_chunks WHERE embedding IS NOT NULL)
+          BEGIN SELECT RAISE(ABORT, 'synthetic activation interruption'); END`);
+        const rejection = await first.rebuildFromDocuments([item]).catch((error: unknown) => error);
+        expect(rejection).toMatchObject({ code: "unavailable" });
+        expect((await first.search(SYNTHETIC_QUERY)).hits).toHaveLength(0);
+        expect((await first.verifyProvenanceAbsent(["resume-0"])).found).toEqual(["resume-0"]);
+      } finally { await first.close(); }
+      expect(await counts(f)).toEqual({ docs: 1, vectors: 1_031 });
+
+      const embedding = new FixtureEmbeddingPort();
+      const retry = await openEmbeddedRetrievalPort(f.ctx, { embedding, ...settings });
+      try {
+        await ready;
+        const { store } = retry as unknown as { store: SqlStore };
+        await store.db.exec(`CREATE TEMP TRIGGER skip_one BEFORE UPDATE OF embedding ON main.retrieval_chunks
+          WHEN NEW.chunk_index = 501 BEGIN SELECT RAISE(IGNORE); END`);
+        const incomplete = await retry.rebuildFromDocuments([item]).catch((error: unknown) => error);
+        expect(incomplete).toMatchObject({ code: "unavailable", retryable: true, message: "rebuild staging is incomplete" });
+        await store.db.exec("DROP TRIGGER skip_one");
+        let checks = 0;
+        const revoked = await retry.rebuildFromDocuments([item], { assertCurrent() {
+          if (++checks === 2) throw new PortError("unavailable", "synthetic authority changed", true);
+        } }).catch((error: unknown) => error);
+        expect(revoked).toMatchObject({ code: "unavailable", retryable: true });
+        expect((await retry.search(SYNTHETIC_QUERY)).hits).toHaveLength(0);
+        await retry.rebuildFromDocuments([item]);
+        expect(embedding.calls).toBe(0);
+        expect((await retry.search({ ...SYNTHETIC_QUERY, mode: "vector" })).hits).toHaveLength(1);
+        await retry.removeByProvenance(["resume-0"]);
+        expect((await retry.verifyProvenanceAbsent(["resume-0"])).found).toEqual([]);
+        expect((await retry.verifyAbsent(["page:resume-0"])).found).toEqual([]);
+      } finally { await retry.close(); }
+      expect(await counts(f)).toEqual({ docs: 0, vectors: 0 });
+    } finally { f.cleanup(); }
+  });
+}
+
+for (const change of ["prompt", "extension", "renamed", "nested", "order"] as const) {
+  test(`rebuild checks the complete embedding recipe after a provider call (${change})`, async () => {
+    const f = temporaryPortContext();
+    const nested = { revision: 1 };
+    const settings = { ...FIXTURE_SPACE, extension: change === "nested" ? nested : "initial" };
+    const embedding = new FixtureEmbeddingPort(settings);
+    const generate = embedding.embedDocs.bind(embedding);
+    embedding.embedDocs = async chunks => {
+      const vectors = await generate(chunks);
+      switch (change) {
+        case "prompt": settings.prompt_doc = "changed prompt"; break;
+        case "extension": settings.extension = "revised"; break;
+        case "renamed":
+          Reflect.deleteProperty(settings, "extension");
+          Object.assign(settings, { renamed: "initial" });
+          break;
+        case "nested": nested.revision++; break;
+        case "order":
+          Reflect.deleteProperty(settings, "id");
+          settings.id = FIXTURE_SPACE.id;
+          break;
+      }
+      return vectors;
+    };
+    const writer = await openEmbeddedRetrievalPort(f.ctx, { embedding });
+    try {
+      const result = await writer.rebuildFromDocuments([docs[0]!]).catch((error: unknown) => error);
+      if (change === "order") {
+        expect(result).toBeUndefined();
+        expect((await writer.search(SYNTHETIC_QUERY)).hits).toHaveLength(1);
+      } else {
+        expect(result).toMatchObject({ code: "space_mismatch" });
+        expect((await writer.search(SYNTHETIC_QUERY)).hits).toHaveLength(0);
+        const { store } = writer as unknown as { store: SqlStore };
+        expect((await store.db.query("SELECT count(*) AS n FROM rebuild_vectors")).rows[0]).toEqual({ n: 0 });
+      }
+    } finally { await writer.close(); f.cleanup(); }
+  });
+}

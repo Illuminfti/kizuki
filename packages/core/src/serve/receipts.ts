@@ -539,6 +539,10 @@ function withScheduleTransition(db: Database, vaultPath: string, receipt: RunRec
   if (row === null) return receipt;
   const scheduled = receipt.execution?.trigger === "scheduled";
   const previous = row.next_run_at;
+  // If an in-pass recovery receipt already advanced `schedules.next_run_at`
+  // away from this scheduled run's `due_at`, omit the transition instead of
+  // appending a self-contradictory receipt that poisons journal recovery.
+  if (scheduled && previous !== null && previous !== receipt.execution!.due_at) return receipt;
   const briefHour = slotHour(vaultPath, receipt.rail);
   const next = nextScheduleSlot(scheduled ? receipt.execution!.due_at! : receipt.finished_at, row.period_s, briefHour);
   return { ...receipt, schedule_transition: { previous_due_at: previous, next_run_at: next, period_s: row.period_s, brief_hour: briefHour } };

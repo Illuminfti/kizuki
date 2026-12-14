@@ -3,7 +3,7 @@ import { CanonAuthorityResolver } from "../canon/authority";
 import { readLiveEvent } from "../ledger/ledger";
 import { inspectSourceGrant, sourceEventsAllowed, type SourceGrant } from "../ledger/source-grants";
 import type { CanonPage } from "../vault/pages";
-import { assessLivePageEvidence, type LivePageEvidence } from "../vault/provenance";
+import { assessLivePageEvidence, hasAnyCanonRecoveryPending, type LivePageEvidence } from "../vault/provenance";
 import { eligible, pageDecision, pageScope, type CanonIndex } from "./canon";
 
 type Decision = ReturnType<typeof pageDecision>;
@@ -64,9 +64,29 @@ export class CanonAccessPhase {
   private grantChars = 0;
   private resolver: CanonAuthorityResolver | undefined;
   private resolverPaths = new Set<string>();
+  private batchDepth = 0;
+  private batchRevision = 0;
+  private batchSkipRecovery = false;
 
   constructor(private readonly index: CanonIndex, private readonly grant: Grant) {
     this.db = index.sourceContext.db;
+  }
+
+  /**
+   * Amortize database-version and recovery checks across one synchronous
+   * read-only walk over `index.pages`. Nested calls stay safe and restore state.
+   */
+  runBatch<T>(fn: () => T): T {
+    if (this.batchDepth === 0) {
+      this.batchRevision = this.current();
+      this.batchSkipRecovery = !hasAnyCanonRecoveryPending(this.db);
+    }
+    this.batchDepth += 1;
+    try {
+      return fn();
+    } finally {
+      this.batchDepth -= 1;
+    }
   }
 
   appliesTo(index: CanonIndex, grant: Grant): boolean {
@@ -96,6 +116,7 @@ export class CanonAccessPhase {
   }
 
   private current(): number {
+    if (this.batchDepth > 0) return this.batchRevision;
     this.currentDatabase();
     const ctx = this.index.sourceContext;
     const inputs = ctx.db.inTransaction ? null : inputKey([ctx.principal, this.grant, ctx.sourcePurpose ?? "recall", ctx.selection ?? null]);
@@ -139,6 +160,13 @@ export class CanonAccessPhase {
   }
 
   private liveExternalEvent = (id: string): boolean => {
+    if (this.batchDepth > 0) {
+      const known = this.events.get(id);
+      if (known !== undefined) return known;
+      const valid = readLiveEvent(this.db, id)?.origin === "external";
+      if (id.length <= 256 && this.events.size < MAX_EVENTS) this.events.set(id, valid);
+      return valid;
+    }
     const before = this.currentDatabase();
     const known = this.events.get(id);
     if (known !== undefined) return known;
@@ -149,6 +177,17 @@ export class CanonAccessPhase {
 
   /** Reuse the full validated inspection, never a policy-only shortcut. */
   grantOf = (sourceKey: string): SourceGrant | null => {
+    if (this.batchDepth > 0) {
+      if (this.grants.has(sourceKey)) return this.grants.get(sourceKey)!;
+      const grant = inspectSourceGrant(this.db, sourceKey);
+      const input = inputKey(grant);
+      if (sourceKey.length <= 256 && input !== null
+        && input.length <= 1024 * 1024 && this.grants.size < MAX_SOURCE_GRANTS
+        && this.grantChars + input.length <= MAX_SOURCE_GRANT_CHARS) {
+        this.grants.set(sourceKey, grant); this.grantChars += input.length;
+      }
+      return grant;
+    }
     const before = this.currentDatabase();
     if (this.grants.has(sourceKey)) return structuredClone(this.grants.get(sourceKey)!);
     const grant = inspectSourceGrant(this.db, sourceKey);
@@ -163,19 +202,19 @@ export class CanonAccessPhase {
 
   evidence(page: CanonPage): LivePageEvidence {
     const before = this.current(), entry = this.entry(page);
-    if (entry?.evidence !== undefined) return structuredClone(entry.evidence);
+    if (entry?.evidence !== undefined) return this.batchDepth > 0 ? entry.evidence : structuredClone(entry.evidence);
     const ctx = this.index.sourceContext;
     const evidence = assessLivePageEvidence(this.db, page, this.authority(page),
-      { ...ctx, principal: { ...ctx.principal, grant: this.grant } }, false, this.liveExternalEvent);
-    if (this.current() === before && entry !== undefined) entry.evidence = structuredClone(evidence);
+      { ...ctx, principal: { ...ctx.principal, grant: this.grant } }, false, this.liveExternalEvent, this.batchDepth > 0 && this.batchSkipRecovery);
+    if (this.current() === before && entry !== undefined) entry.evidence = this.batchDepth > 0 ? evidence : structuredClone(evidence);
     return evidence;
   }
 
   decision(page: CanonPage): Decision {
     const before = this.current(), entry = this.entry(page);
-    if (entry?.decision !== undefined) return structuredClone(entry.decision);
+    if (entry?.decision !== undefined) return this.batchDepth > 0 ? entry.decision : structuredClone(entry.decision);
     const decision = pageDecision(this.index, this.grant, page, { evidence: candidate => this.evidence(candidate), grantOf: this.grantOf });
-    if (this.current() === before && entry !== undefined) entry.decision = structuredClone(decision);
+    if (this.current() === before && entry !== undefined) entry.decision = this.batchDepth > 0 ? decision : structuredClone(decision);
     return decision;
   }
 
@@ -184,7 +223,7 @@ export class CanonAccessPhase {
     if (entry?.derivable !== undefined) return entry.derivable;
     // Derivation retains its distinct owner/purpose context, including typed
     // world-basis checks; a reader's recall permission is not derivation consent.
-    const evidence = assessLivePageEvidence(this.db, page, this.authority(page), undefined, false, this.liveExternalEvent);
+    const evidence = assessLivePageEvidence(this.db, page, this.authority(page), undefined, false, this.liveExternalEvent, this.batchDepth > 0 && this.batchSkipRecovery);
     const derivable = evidence.admitted && sourceEventsAllowed(this.db, evidence.sourceIds, { owner: true, purpose: "derive", grantOf: this.grantOf });
     if (this.current() === before && entry !== undefined) entry.derivable = derivable;
     return derivable;

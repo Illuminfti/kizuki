@@ -16,7 +16,6 @@ const ROOTS = [
   "packages/connector-imap/src",
   "packages/connector-screenpipe/src",
   "packages/connector-telegram/src",
-  "packages/connector-whoop/src",
   "packages/connector-x/src",
   "packages/llm/src",
 ];

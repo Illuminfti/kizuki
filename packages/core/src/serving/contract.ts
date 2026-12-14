@@ -1,5 +1,5 @@
 import type { Tool } from "../agents";
-import { ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA, ServeError } from "./types";
+import { ENVELOPE_SCHEMA, ENVELOPE_V2_SCHEMA, unsupportedContract } from "./types";
 import type { ServeContext, ResponseContract } from "./types";
 import { refuseCall } from "./gate";
 
@@ -8,13 +8,7 @@ export const RESPONSE_CONTRACT_KEY = "response_contract";
 
 export type { ResponseContract } from "./types";
 
-/** Same words for every cause, so a refusal reveals nothing about vault state. */
-export function unsupportedContract(): ServeError {
-  return new ServeError(
-    "unsupported_contract",
-    "requested contract unavailable",
-  );
-}
+export { unsupportedContract } from "./types";
 
 /**
  * The contract a call is served under, or null when it cannot be served. A

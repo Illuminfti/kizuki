@@ -16,7 +16,7 @@ import {
 } from "../vault/pages";
 import type { CanonPage, SkippedPage } from "../vault/pages";
 import { isDeterministicBrief, projectablePageEvidence, type WalkEvidence } from "../vault/provenance";
-import { initSearch } from "./schema";
+import { hasSearchDocumentIds, initSearch } from "./schema";
 
 export type DocScope = "canon" | "ledger";
 
@@ -201,7 +201,9 @@ function insertDoc(db: Database, doc: SearchDocument): void {
 
 export function deleteDoc(db: Database, scope: DocScope, docId: string): void {
   const id = namespaced(scope, docId);
-  deleteFtsRow(db, documentRowId(db, id));
+  const rowid = documentRowId(db, id);
+  if (rowid === null) return;
+  deleteFtsRow(db, rowid);
   db.query<never, [string]>("DELETE FROM search_documents WHERE doc_id = ?").run(
     id,
   );
@@ -235,11 +237,16 @@ export function replacePage(db: Database, page: CanonPage, assessed?: WalkEviden
 function replaceEvent(db: Database, event: CaptureEvent): void {
   deleteDoc(db, "ledger", event.event_id);
   if (event.deleted) {
+    // Resolve rowids through search_documents first so FTS5 deletes by rowid
+    // in O(k) instead of scanning every row of search_docs by doc_id.
     db.query<never, [string, string]>(
       `DELETE FROM search_docs
-       WHERE scope = 'ledger' AND doc_id IN (
-         SELECT 'event:' || event_id FROM events
-         WHERE connector_id = ? AND source_record_id = ?
+       WHERE rowid IN (
+         SELECT d.rowid FROM search_documents d
+         WHERE d.scope = 'ledger' AND d.doc_id IN (
+           SELECT 'event:' || event_id FROM events
+           WHERE connector_id = ? AND source_record_id = ?
+         )
        )`,
     ).run(event.connector_id, event.source_record_id);
     db.query<never, [string, string]>(
@@ -360,9 +367,19 @@ export function removeSearchForPurge(
     ).all(documents, events);
     for (const row of rows) removed.add(row.doc_id);
   }
-  for (const table of ["search_documents", "search_docs"] as const) {
-    if (!tableExists(db, table)) continue;
-    const remove = db.query<never, [string]>(`DELETE FROM ${table} WHERE doc_id = ?`);
+  const hasDocs = tableExists(db, "search_documents");
+  const hasFts = tableExists(db, "search_docs");
+  if (hasFts) {
+    const deleteByRowid = db.query<never, [number]>("DELETE FROM search_docs WHERE rowid = ?");
+    const deleteByDocId = db.query<never, [string]>("DELETE FROM search_docs WHERE doc_id = ?");
+    for (const id of removed) {
+      const rowid = hasDocs ? documentRowId(db, id) : null;
+      if (rowid !== null) deleteByRowid.run(rowid);
+      else deleteByDocId.run(id);
+    }
+  }
+  if (hasDocs) {
+    const remove = db.query<never, [string]>("DELETE FROM search_documents WHERE doc_id = ?");
     for (const id of removed) remove.run(id);
   }
   return [...removed];
@@ -395,6 +412,16 @@ function stampSearch(
   };
 }
 
+// A full repair has just regenerated every companion row. Compare every
+// field without TEXT affinity (+), including NULLs and non-text FTS values.
+// Unique rowids plus equal counts rule out both missing and extra rows.
+const EXACT_FTS_CONTENT = `SELECT 1 WHERE
+  (SELECT count(*) FROM main.search_docs_content) = (SELECT count(*) FROM search_documents)
+  AND NOT EXISTS (
+    SELECT 1 FROM search_docs f LEFT JOIN search_documents d ON d.rowid=f.rowid
+    WHERE d.rowid IS NULL OR ${DOCUMENT_COLUMNS.split(/,\s*/).map(name => `+f.${name} IS NOT +d.${name}`).join(" OR ")}
+  )`;
+
 function projectSearchDocsInternal(
   db: Database,
   pages: readonly CanonPage[],
@@ -420,11 +447,20 @@ function projectSearchDocsInternal(
     insert.run(...documentBindings(pageDocument(page, admitted.revision.authority)));
     pageCount += 1;
   }
-  db.exec("DELETE FROM search_docs");
-  db.exec(
-    `INSERT INTO search_docs (rowid, ${DOCUMENT_COLUMNS})
-     SELECT rowid, ${DOCUMENT_COLUMNS} FROM search_documents`,
-  );
+  const fullFtsRepair = !clearExistingCanon && hasSearchDocumentIds(db);
+  const reuseContent = fullFtsRepair && db.query(EXACT_FTS_CONTENT).get() !== null;
+  if (fullFtsRepair) {
+    // DELETE can only see stored rows. Reset postings and sizes first,
+    // including any orphans left behind by missing or damaged content.
+    db.exec("INSERT INTO search_docs(search_docs) VALUES ('rebuild')");
+  }
+  if (!reuseContent) {
+    db.exec("DELETE FROM search_docs");
+    db.exec(
+      `INSERT INTO search_docs (rowid, ${DOCUMENT_COLUMNS})
+       SELECT rowid, ${DOCUMENT_COLUMNS} FROM search_documents`,
+    );
+  }
   // A schema-only recovery has no canon snapshot. Preserve ledger search and
   // require a canon rebuild instead of trusting the old companion payload.
   if (clearExistingCanon && pages.length === 0) withheld = Math.max(withheld, prior);

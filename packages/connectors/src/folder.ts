@@ -14,21 +14,21 @@ import {
   statRegularFile,
 } from "./read";
 import type { BoundedFile } from "./read";
-import { MAX_EXPORT_BYTES, safeFilename } from "./util";
+import { MAX_EXPORT_BYTES, errorMessage, misconfiguredError, safeFilename } from "./util";
 
-/**
- * A directory an importer listed, remembered by identity rather than by name.
- * Anything with write access to a directory above an export can point its name
- * at another directory between the listing and the read; the inode the name
- * stood for cannot become a different one.
- */
 export interface ExportFolder {
   path: string;
   dev: number;
   ino: number;
 }
 
-/** The folder a path names right now, or `null` if it names anything else. */
+const DESCRIPTOR_DIRECTORY = "/proc/self/fd";
+let descriptorPaths: Promise<boolean> | undefined;
+
+function descriptorPathsAvailable(): Promise<boolean> {
+  return (descriptorPaths ??= stat(DESCRIPTOR_DIRECTORY).then(() => true, () => false));
+}
+
 export async function exportFolder(path: string): Promise<ExportFolder | null> {
   try {
     const info = await lstat(path);
@@ -38,119 +38,71 @@ export async function exportFolder(path: string): Promise<ExportFolder | null> {
   }
 }
 
-/**
- * An open directory has a path of its own on this platform, so a child can be
- * resolved from the descriptor for the folder that was listed instead of from
- * a name a parent could have been repointed under. Probed once. Where it is
- * missing, the identity check below is all there is: the window narrows to the
- * moment between the check and the open rather than closing.
- */
-const DESCRIPTOR_DIRECTORY = "/proc/self/fd";
-
-let descriptorPaths: Promise<boolean> | undefined;
-
-function descriptorPathsAvailable(): Promise<boolean> {
-  descriptorPaths ??= stat(DESCRIPTOR_DIRECTORY).then(
-    () => true,
-    () => false,
-  );
-  return descriptorPaths;
-}
-
-/**
- * Opens the folder that was listed, or refuses. A symlink is not a directory
- * to `O_NOFOLLOW`, and a directory that is no longer the one whose identity
- * was recorded is not the export.
- */
 async function openFolder(folder: ExportFolder): Promise<FileHandle> {
-  const handle = await open(
-    folder.path,
-    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-  );
+  const handle = await open(folder.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   const info = await handle.stat().catch(async (error: unknown) => {
     await handle.close();
     throw error;
   });
-  if (
-    !info.isDirectory() ||
-    info.dev !== folder.dev ||
-    info.ino !== folder.ino
-  ) {
+  if (!info.isDirectory() || info.dev !== folder.dev || info.ino !== folder.ino) {
     await handle.close();
     throw new Error("the export folder was replaced while it was read");
   }
   return handle;
 }
 
-/** Where a child of the open folder is read from, anchored where it can be. */
-async function childPath(
-  folder: ExportFolder,
-  handle: FileHandle,
-  name: string,
-): Promise<string> {
-  return (await descriptorPathsAvailable())
-    ? `${DESCRIPTOR_DIRECTORY}/${handle.fd}/${name}`
-    : join(folder.path, name);
+async function childPath(folder: ExportFolder, handle: FileHandle, name: string): Promise<string> {
+  return (await descriptorPathsAvailable()) ? `${DESCRIPTOR_DIRECTORY}/${handle.fd}/${name}` : join(folder.path, name);
 }
 
-/** The entries of the folder that was listed, taken from the folder itself. */
+async function withOptionalFolder<T>(
+  folder: ExportFolder,
+  name: string,
+  fn: (at: string) => Promise<T | null>,
+): Promise<T | null> {
+  if (safeFilename(name) === null) return null;
+  let handle: FileHandle;
+  try {
+    handle = await openFolder(folder);
+  } catch {
+    return null;
+  }
+  try {
+    return await fn(await childPath(folder, handle, name));
+  } catch {
+    return null;
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function folderEntries(folder: ExportFolder): Promise<Dirent[]> {
   const handle = await openFolder(folder);
   try {
-    const at = (await descriptorPathsAvailable())
-      ? `${DESCRIPTOR_DIRECTORY}/${handle.fd}`
-      : folder.path;
+    const at = (await descriptorPathsAvailable()) ? `${DESCRIPTOR_DIRECTORY}/${handle.fd}` : folder.path;
     return await readdir(at, { withFileTypes: true });
   } finally {
     await handle.close();
   }
 }
 
-/** A directory inside the folder that was listed, with its own identity. */
-export async function folderSubdirectory(
-  folder: ExportFolder,
-  name: string,
-): Promise<ExportFolder | null> {
-  if (safeFilename(name) === null) return null;
-  let handle: FileHandle;
+export async function readExportEntries(folder: ExportFolder, connectorId: string): Promise<Dirent[]> {
   try {
-    handle = await openFolder(folder);
-  } catch {
-    return null;
-  }
-  try {
-    const info = await lstat(await childPath(folder, handle, name));
-    return info.isDirectory()
-      ? { path: join(folder.path, name), dev: info.dev, ino: info.ino }
-      : null;
-  } catch {
-    return null;
-  } finally {
-    await handle.close();
+    return await folderEntries(folder);
+  } catch (error) {
+    throw misconfiguredError(connectorId, `cannot read ${folder.path}: ${errorMessage(error)}`);
   }
 }
 
-/**
- * Size of a file inside the folder that was listed. Anything else — missing,
- * a symlink, a directory, or a folder that is no longer itself — is simply
- * absent, so a broken export costs a reference rather than the import.
- */
-export async function statFolderFile(
-  folder: ExportFolder,
-  name: string,
-): Promise<{ byte_size: number } | null> {
-  if (safeFilename(name) === null) return null;
-  let handle: FileHandle;
-  try {
-    handle = await openFolder(folder);
-  } catch {
-    return null;
-  }
-  try {
-    return await statRegularFile(await childPath(folder, handle, name));
-  } finally {
-    await handle.close();
-  }
+export async function folderSubdirectory(folder: ExportFolder, name: string): Promise<ExportFolder | null> {
+  return withOptionalFolder(folder, name, async (at) => {
+    const info = await lstat(at);
+    return info.isDirectory() ? { path: join(folder.path, name), dev: info.dev, ino: info.ino } : null;
+  });
+}
+
+export async function statFolderFile(folder: ExportFolder, name: string): Promise<{ byte_size: number } | null> {
+  return withOptionalFolder(folder, name, statRegularFile);
 }
 
 async function openFolderFile(
@@ -164,24 +116,15 @@ async function openFolderFile(
   try {
     directory = await openFolder(folder);
   } catch (error) {
-    throw new KizukiError(
-      "misconfigured",
-      `${connectorId}: cannot read ${label}: ${readReason(error)}`,
-      { cause: error },
-    );
+    throw new KizukiError("misconfigured", `${connectorId}: cannot read ${label}: ${readReason(error)}`, { cause: error });
   }
   try {
-    return await openFile(
-      await childPath(folder, directory, name),
-      connectorId,
-      label,
-    );
+    return await openFile(await childPath(folder, directory, name), connectorId, label);
   } finally {
     await directory.close();
   }
 }
 
-/** Reads a file of the folder that was listed, under the same bounds. */
 export async function readFolderFile(
   folder: ExportFolder,
   name: string,
@@ -189,29 +132,18 @@ export async function readFolderFile(
   maxBytes = MAX_EXPORT_BYTES,
   label = name,
 ): Promise<BoundedFile> {
-  return boundedFile(
-    await openFolderFile(folder, name, connectorId, label),
-    connectorId,
-    maxBytes,
-    label,
-  );
+  return boundedFile(await openFolderFile(folder, name, connectorId, label), connectorId, maxBytes, label);
 }
 
-/** The first line of a file of the folder that was listed. */
 export async function readFolderFirstLine(
   folder: ExportFolder,
   name: string,
   connectorId: string,
   label = name,
 ): Promise<string> {
-  return firstLineOf(
-    await openFolderFile(folder, name, connectorId, label),
-    connectorId,
-    label,
-  );
+  return firstLineOf(await openFolderFile(folder, name, connectorId, label), connectorId, label);
 }
 
-/** The opening bytes of a file of the folder that was listed. */
 export async function readFolderHead(
   folder: ExportFolder,
   name: string,
@@ -219,10 +151,5 @@ export async function readFolderHead(
   windowBytes: number,
   label = name,
 ): Promise<Buffer> {
-  return headOf(
-    await openFolderFile(folder, name, connectorId, label),
-    connectorId,
-    label,
-    windowBytes,
-  );
+  return headOf(await openFolderFile(folder, name, connectorId, label), connectorId, label, windowBytes);
 }

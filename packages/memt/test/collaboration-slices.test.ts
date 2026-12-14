@@ -1529,4 +1529,53 @@ describe("Person x Task Collaboration Slices (B1-B7)", () => {
       db.close();
     }
   });
+
+  test("compileSlice incremental byte packing matches exact JSON token budget and scans authorization once", () => {
+    const db = openMemtRegistryDb(":memory:");
+    try {
+      const store = new CollaborationSliceStore({ db });
+      for (let i = 0; i < 40; i += 1) {
+        store.recordFacet({
+          person_id: "person:ada",
+          partition_key: "work",
+          area: "communication",
+          kind: i % 3 === 0 ? "rule" : i % 3 === 1 ? "example_positive" : "criterion",
+          condition: `When handling release checklist item ${i}`,
+          guidance: `Keep release note ${i} crisp with exact verification numbers and zero fluff`,
+          scope: ["release_notes"],
+          evidence_refs: [`event:rel_${i}`],
+          sensitivity: "public",
+          authority_level: i < 10 ? "owner_instruction" : "observed_preference",
+        });
+      }
+
+      let authCalls = 0;
+      const slice = store.compileSlice({
+        person_id: "person:ada",
+        partition_key: "work",
+        task: "Draft release checklist notes",
+        task_kind: "release_notes",
+        budgetTokens: 900,
+        sensitivityCeiling: "public",
+        isEvidenceAuthorized: () => {
+          authCalls += 1;
+          return true;
+        },
+      });
+
+      // Single pass over the 40 records (no duplicate DB scan for progress counting).
+      expect(authCalls).toBe(40);
+      expect(slice.estimated_tokens).toBeLessThanOrEqual(900);
+      expect(slice.truncated).toBe(true);
+
+      // Verify exact byte-budget accounting matches JSON serialization.
+      const serializedTokens = Math.max(
+        1,
+        Math.ceil(Buffer.byteLength(JSON.stringify(slice), "utf8") / 4),
+      );
+      expect(slice.estimated_tokens).toBe(serializedTokens);
+    } finally {
+      db.close();
+    }
+  });
 });

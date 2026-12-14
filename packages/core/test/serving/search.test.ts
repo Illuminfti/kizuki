@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { setGrant } from "../../src/agents";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { OWNER, setGrant } from "../../src/agents";
 import { MAX_RETRIEVAL_LIMIT } from "../../src/contracts/retrieval";
 import { rebuildDerived } from "../../src/derived";
 import { stampDerived } from "../../src/derived-meta";
@@ -7,12 +9,21 @@ import { registerConnection } from "../../src/ledger/connections";
 import { accept } from "../../src/ledger/ledger";
 import { revokeSourceGrant, setSourceGrant } from "../../src/ledger/source-grants";
 import { search, searchAuditCandidates } from "../../src/search/query";
+import {
+  createPageReadAccess,
+  loadCanon,
+  ownerDbStamp,
+  pageDecision,
+  trimServingCaches,
+} from "../../src/serving/canon";
+import { visibleCanonStamp, visibleIndexDegraded } from "../../src/serving/index-health";
 import { serveGetPage } from "../../src/serving/page";
 import { serveSearch } from "../../src/serving/search";
 import type { SearchData } from "../../src/serving/search";
 import { ServeError } from "../../src/serving/types";
 import type { Envelope } from "../../src/serving/types";
 import { ulid } from "../../src/util/ulid";
+import { serializePage } from "../../src/vault/frontmatter";
 import { validEvent } from "../fixtures";
 import { recordedPage } from "../helpers/recorded-page";
 import { serveFixture, storeEvent } from "./helpers";
@@ -816,6 +827,298 @@ describe("serveSearch bounds captured text to an excerpt", () => {
       rebuildDerived(live.db, live.vaultPath);
       const distinctRes = await serveSearch(live.owner(), { query: "nodupprobe", scope: "ledger", limit: 5 });
       expect(eventIds(distinctRes)).toEqual([distinct1, distinct2].sort());
+    } finally {
+      live.dispose();
+    }
+  });
+});
+
+describe("owner serving fast-path caches preserve freshness and exact decisions", () => {
+  test("ownerDbStamp(db, true) invalidates immediately on uncommitted writes inside a transaction and never caches rolled-back state", async () => {
+    const live = await serveFixture();
+    try {
+      const owner = live.owner();
+      const before = ownerDbStamp(live.db, true);
+      expect(before).not.toBeNull();
+      // Warm caches outside tx first.
+      const warmIdx = loadCanon(owner, { read_only: true });
+      const kettlePath = warmIdx.byId.get("fact:kettle")!.relPath;
+      expect(warmIdx.holds.has(kettlePath)).toBe(false);
+
+      live.db.exec("BEGIN DEFERRED");
+      try {
+        expect(ownerDbStamp(live.db, false)).toBeNull();
+        expect(ownerDbStamp(live.db, true)).toBe(before);
+
+        live.db.exec("SAVEPOINT sp_hold");
+        live.db.query("INSERT INTO canon_holds(page_path, proposal_id, reason, held_at) VALUES (?, ?, ?, ?)").run(
+          kettlePath,
+          "prop-tx-hold",
+          "test_tx_hold",
+          "2026-03-02T12:00:00Z",
+        );
+        const afterUncommitted = ownerDbStamp(live.db, true);
+        expect(afterUncommitted).not.toBeNull();
+        expect(afterUncommitted).not.toBe(before);
+
+        // Uncommitted hold is visible immediately inside the transaction.
+        const heldIdx = loadCanon(owner, { read_only: true });
+        expect(heldIdx.holds.has(kettlePath)).toBe(true);
+        const heldPage = heldIdx.byPath.get(kettlePath)!;
+        expect(pageDecision(heldIdx, OWNER.grant, heldPage, createPageReadAccess(heldIdx, OWNER.grant)).allow).toBe(false);
+
+        // Savepoint rollback must not serve the rolled-back uncommitted hold from any cache.
+        live.db.exec("ROLLBACK TO sp_hold");
+        live.db.exec("RELEASE sp_hold");
+        const restoredIdx = loadCanon(owner, { read_only: true });
+        expect(restoredIdx.holds.has(kettlePath)).toBe(false);
+        const restoredPage = restoredIdx.byPath.get(kettlePath)!;
+        expect(pageDecision(restoredIdx, OWNER.grant, restoredPage, createPageReadAccess(restoredIdx, OWNER.grant)).allow).toBe(true);
+      } finally {
+        live.db.exec("ROLLBACK");
+      }
+    } finally {
+      live.dispose();
+    }
+  });
+
+  test("warm cached loadCanon reflects file edits on disk and DB hold or receipt writes cleanly", async () => {
+    const live = await serveFixture();
+    try {
+      trimServingCaches();
+      const owner = live.owner();
+      const source = live.events["public"] as string;
+      const relPath = "facts/freshness-probe.md";
+      await recordedPage(
+        live.db,
+        live.vaultPath,
+        relPath,
+        {
+          sources: [source],
+          id: "fact:freshness-probe",
+          title: "Freshness initial",
+          type: "fact",
+          status: "active",
+          sensitivity: "public",
+          taint: "clean",
+          subjects: ["person:ada"],
+        },
+        "Initial body wording",
+      );
+
+      // Warm both read-only and mutable loadCanon paths.
+      const ro1 = loadCanon(owner, { read_only: true });
+      const ro2 = loadCanon(owner, { read_only: true });
+      expect(ro1.byPath.get(relPath)?.body.trim()).toBe("Initial body wording");
+      expect(ro2.byPath.get(relPath)?.body.trim()).toBe("Initial body wording");
+
+      // Mutating a default loadCanon copy must never poison read-only cached views.
+      const mutable = loadCanon(owner);
+      mutable.byPath.get(relPath)!.data["title"] = "mutated-by-caller";
+      expect(loadCanon(owner, { read_only: true }).byPath.get(relPath)?.data["title"]).toBe("Freshness initial");
+      expect(loadCanon(owner).byPath.get(relPath)?.data["title"]).toBe("Freshness initial");
+
+      // Update through receipted writer -> DB receipt + file update immediately visible.
+      await recordedPage(
+        live.db,
+        live.vaultPath,
+        relPath,
+        {
+          sources: [source],
+          id: "fact:freshness-probe",
+          title: "Freshness rerecorded",
+          type: "fact",
+          status: "active",
+          sensitivity: "public",
+          taint: "clean",
+          subjects: ["person:ada"],
+        },
+        "Rerecorded body wording",
+      );
+      const afterReceipt = loadCanon(owner, { read_only: true });
+      expect(afterReceipt.byPath.get(relPath)?.body.trim()).toBe("Rerecorded body wording");
+      expect(pageDecision(afterReceipt, OWNER.grant, afterReceipt.byPath.get(relPath)!).allow).toBe(true);
+
+      // Edit file directly on disk (unrecorded edit -> new body seen, receipt hash mismatch rejects decision).
+      writeFileSync(
+        join(live.vaultPath, relPath),
+        serializePage({
+          data: {
+            sources: [source],
+            id: "fact:freshness-probe",
+            title: "Freshness edited on disk",
+            type: "fact",
+            status: "active",
+            sensitivity: "public",
+            taint: "clean",
+            subjects: ["person:ada"],
+          },
+          body: "Edited on disk wording\n",
+        }),
+        "utf8",
+      );
+      const afterDiskEdit = loadCanon(owner, { read_only: true });
+      expect(afterDiskEdit.byPath.get(relPath)?.body.trim()).toBe("Edited on disk wording");
+      expect(afterDiskEdit.byPath.get(relPath)?.data["title"]).toBe("Freshness edited on disk");
+      expect(pageDecision(afterDiskEdit, OWNER.grant, afterDiskEdit.byPath.get(relPath)!).allow).toBe(false);
+
+      // Insert a DB hold -> immediately visible on next warm loadCanon (both no-tx and in read tx).
+      live.db.query("INSERT INTO canon_holds(page_path, proposal_id, reason, held_at) VALUES (?, ?, ?, ?)").run(
+        relPath,
+        "prop-fresh-hold",
+        "test_fresh_hold",
+        "2026-03-02T12:05:00Z",
+      );
+      expect(loadCanon(owner, { read_only: true }).holds.has(relPath)).toBe(true);
+      live.db.exec("BEGIN DEFERRED");
+      try {
+        expect(loadCanon(owner, { read_only: true }).holds.has(relPath)).toBe(true);
+      } finally {
+        live.db.exec("ROLLBACK");
+      }
+    } finally {
+      live.dispose();
+    }
+  });
+
+  test("lazy owner CanonAuthorityResolver matches full resolver on admitted, denied, and unrecorded pages", async () => {
+    const live = await serveFixture();
+    try {
+      const source = live.events["public"] as string;
+      const admittedPath = "facts/lazy-admitted.md";
+      const unrecordedPath = "facts/lazy-unrecorded.md";
+      const deniedPath = "facts/lazy-denied.md";
+
+      await recordedPage(
+        live.db,
+        live.vaultPath,
+        admittedPath,
+        {
+          sources: [source],
+          id: "fact:lazy-admitted",
+          title: "Lazy Admitted",
+          type: "fact",
+          status: "active",
+          sensitivity: "public",
+          taint: "clean",
+          subjects: ["person:ada"],
+        },
+        "Admitted body",
+      );
+      writeFileSync(
+        join(live.vaultPath, unrecordedPath),
+        serializePage({
+          data: {
+            sources: [source],
+            id: "fact:lazy-unrecorded",
+            title: "Lazy Unrecorded",
+            type: "fact",
+            status: "active",
+            sensitivity: "public",
+            taint: "clean",
+            subjects: ["person:ada"],
+          },
+          body: "Unrecorded body\n",
+        }),
+        "utf8",
+      );
+      await recordedPage(
+        live.db,
+        live.vaultPath,
+        deniedPath,
+        {
+          sources: [source],
+          id: "fact:lazy-denied",
+          title: "Lazy Denied",
+          type: "fact",
+          status: "active",
+          sensitivity: "public",
+          taint: "clean",
+          subjects: ["person:ada"],
+        },
+        "Denied body",
+      );
+      live.db.query("INSERT INTO canon_holds(page_path, proposal_id, reason, held_at) VALUES (?, ?, ?, ?)").run(
+        deniedPath,
+        "prop-lazy-deny",
+        "test_lazy_deny",
+        "2026-03-02T12:10:00Z",
+      );
+
+      const owner = live.owner();
+      const index = loadCanon(owner);
+      const lazyAccess = createPageReadAccess(index, OWNER.grant);
+      const prefetchedAccess = createPageReadAccess(index, OWNER.grant);
+      prefetchedAccess.prefetchPaths?.([admittedPath, unrecordedPath, deniedPath]);
+
+      for (const path of [admittedPath, unrecordedPath, deniedPath]) {
+        const page = index.byPath.get(path)!;
+        expect(page).toBeDefined();
+        const direct = pageDecision(index, OWNER.grant, page);
+        const lazy = pageDecision(index, OWNER.grant, page, lazyAccess);
+        const batched = pageDecision(index, OWNER.grant, page, prefetchedAccess);
+        expect(lazy).toEqual(direct);
+        expect(batched).toEqual(direct);
+      }
+      expect(pageDecision(index, OWNER.grant, index.byPath.get(admittedPath)!, lazyAccess).allow).toBe(true);
+      expect(pageDecision(index, OWNER.grant, index.byPath.get(unrecordedPath)!, lazyAccess)).toEqual({
+        allow: false,
+        reason: "held",
+      });
+      expect(pageDecision(index, OWNER.grant, index.byPath.get(deniedPath)!, lazyAccess)).toEqual({
+        allow: false,
+        reason: "held",
+      });
+    } finally {
+      live.dispose();
+    }
+  });
+
+  test("visibleIndexDegraded detects missing or corrupted FTS rows via search_docs_content and stays cache-safe in transactions", async () => {
+    const live = await serveFixture();
+    try {
+      const owner = live.owner();
+      const source = live.events["public"] as string;
+      const probePath = "facts/fts-health-probe.md";
+      await recordedPage(
+        live.db,
+        live.vaultPath,
+        probePath,
+        {
+          sources: [source],
+          id: "fact:fts-health-probe",
+          title: "FTS Health Probe",
+          type: "fact",
+          status: "active",
+          sensitivity: "public",
+          taint: "clean",
+          subjects: ["person:ada"],
+        },
+        "Healthy indexed body",
+      );
+      rebuildDerived(live.db, live.vaultPath);
+
+      const idx = loadCanon(owner, { read_only: true });
+      const probePage = idx.byPath.get(probePath)!;
+      expect(visibleIndexDegraded(idx, OWNER.grant, "search", [probePage])).toBe(false);
+
+      // Delete the single FTS row while keeping search_documents intact: must report degraded.
+      live.db.query("DELETE FROM search_docs WHERE doc_id = ?").run("page:fact:fts-health-probe");
+      expect(visibleIndexDegraded(idx, OWNER.grant, "search", [probePage])).toBe(true);
+
+      // Re-index via rebuildDerived: clean again, including inside a read transaction.
+      rebuildDerived(live.db, live.vaultPath);
+      const freshIdx = loadCanon(owner, { read_only: true });
+      const stamp = visibleCanonStamp(owner, OWNER.grant, freshIdx, true);
+      expect(stamp).not.toBeNull();
+      live.db.exec("BEGIN DEFERRED");
+      try {
+        const txStamp = visibleCanonStamp(owner, OWNER.grant, freshIdx, true);
+        expect(txStamp).toBe(stamp);
+        expect(visibleIndexDegraded(freshIdx, OWNER.grant, "search", [freshIdx.byPath.get(probePath)!])).toBe(false);
+      } finally {
+        live.db.exec("ROLLBACK");
+      }
     } finally {
       live.dispose();
     }

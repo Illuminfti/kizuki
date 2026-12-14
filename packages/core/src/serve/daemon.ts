@@ -1,3 +1,4 @@
+import { setImmediate as yieldToHost } from "node:timers/promises";
 import type { Database } from "bun:sqlite";
 import { recoverCanonWrites } from "../canon/recovery";
 import { CanonRecoveryError, inspectCanonRecovery } from "../canon/write-intent";
@@ -228,6 +229,7 @@ export async function runServeDaemon(
         if (!isRailId(rail)) continue;
         const receipt = await runRailUntilStopped(rail, { instance_id: instanceId, pid: process.pid, boot_id: process.boot_id, trigger: "once", due_at: null });
         if (getRunReceipt(db, receipt.run_id) !== null) receipts += 1;
+        await yieldToHost();
       }
       return { receipts, http };
     }
@@ -273,11 +275,13 @@ export async function runServeDaemon(
             writable();
             catchUpSchedule(db, vaultPath, rail, receipt.finished_at);
             if (!stopRequested() && needsIndexCatchUp(db, receipt, process.now())) {
+              await yieldToHost();
               const sweep = await runRailUntilStopped(INDEX_CATCH_UP_RAIL, { instance_id: instanceId, pid: process.pid, boot_id: process.boot_id, trigger: "once", due_at: null }, false, true);
               if (getRunReceipt(db, sweep.run_id) !== null) receipts += 1;
               if (sweep.stopped === LEDGER_LEASE_HELD_STOP) await skipped();
             }
           }
+          await yieldToHost();
           continue;
         }
         if (!free) { await skipped(); continue; }

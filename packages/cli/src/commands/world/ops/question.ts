@@ -1,8 +1,8 @@
-import { isWorldWireToken, type QuestionCard, type Frontier } from "@kizuki/core/world";
+import type { QuestionCard, Frontier } from "@kizuki/core/world";
 import { clean } from "../../../output";
 import { discoverCli } from "./discover";
 import { relationLines } from "./relation-render";
-import { KNOWN_BOUNDS, KNOWN_OPTIONS, coverageLine, temporalInput } from "./shared";
+import { isWorldWireToken, KNOWN_BOUNDS, KNOWN_OPTIONS, coverageLine, temporalInput } from "./shared";
 import type { WorldCliOp } from "./types";
 
 export const questionCli: WorldCliOp<QuestionCard> = {

@@ -1,7 +1,8 @@
-import { isPlainObject, isRfc3339, validateEventInput, type CaptureEventInput } from "@kizuki/core";
-import { encodeSourceRecordId, sha256Hex } from "./source-id";
+import { isPlainObject, type CaptureEventInput } from "@kizuki/core";
+import { finalizeReceiptEvent, parseReceiptJsonObject, refused, verifyReferencedBytes } from "./receipt-envelope";
+import { encodeSourceRecordId } from "./source-id";
+import { isNonNegSafeInt } from "./util";
 
-/** Pinned hraness/algal receipt admission. Not a dependency and not a replay. */
 export const ALGAL_RUN_RECEIPT_PIN = Object.freeze({
   repository: "hraness/algal",
   commit: "5c976f0cb688fb0e28bc045c2410164867e83b35",
@@ -9,7 +10,6 @@ export const ALGAL_RUN_RECEIPT_PIN = Object.freeze({
   contract: "algal.run.v1",
 });
 
-/** Draft identity only. Not registered, not a command, and not ingress. */
 export const ALGAL_RECEIPT_CONNECTOR_ID = "kizuki.import-algal-receipt";
 export const ALGAL_RECEIPT_CONSENT = "owner-selected-local-file";
 export const MAX_ALGAL_RECEIPT_BYTES = 64 * 1024;
@@ -43,21 +43,10 @@ const EFFECT_KEYS = [
 ];
 
 export type AlgalReceiptCode =
-  | "ok"
-  | "referenced_bytes_unavailable"
-  | "consent_required"
-  | "invalid_observation"
-  | "byte_limit"
-  | "bound_exceeded"
-  | "invalid_json"
-  | "not_object"
-  | "unsupported_contract"
-  | "unsupported_field"
-  | "invalid_digest"
-  | "invalid_record"
-  | "unavailable"
-  | "digest_mismatch"
-  | "unexpected_reference";
+  | "ok" | "referenced_bytes_unavailable" | "consent_required" | "invalid_observation"
+  | "byte_limit" | "bound_exceeded" | "invalid_json" | "not_object" | "unsupported_contract"
+  | "unsupported_field" | "invalid_digest" | "invalid_record" | "unavailable"
+  | "digest_mismatch" | "unexpected_reference";
 
 export type AlgalReceiptParse =
   | {
@@ -70,20 +59,14 @@ export type AlgalReceiptParse =
 
 type Refusal = Extract<AlgalReceiptParse, { status: "refused" }>;
 
-function refused(code: Refusal["code"], reason: string): Refusal {
-  return { status: "refused", code, reason };
-}
-
-function allowed(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  return Object.keys(value).every((key) => keys.includes(key));
-}
-
-function digest(value: unknown): string | Refusal {
-  if (typeof value !== "string" || !DIGEST.test(value)) {
-    return refused("invalid_digest", "content address must be sha256 and 64 lowercase hex digits");
-  }
-  return value;
-}
+const allowed = (value: Record<string, unknown>, keys: readonly string[]): boolean =>
+  Object.keys(value).every((k) => keys.includes(k));
+const text = (value: unknown, max: number): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= max;
+const digest = (value: unknown): string | Refusal =>
+  typeof value === "string" && DIGEST.test(value)
+    ? value
+    : refused("invalid_digest", "content address must be sha256 and 64 lowercase hex digits");
 
 function bounded(value: unknown, depth = 0, state = { nodes: 0 }): Refusal | undefined {
   state.nodes += 1;
@@ -110,83 +93,19 @@ function bounded(value: unknown, depth = 0, state = { nodes: 0 }): Refusal | und
   return undefined;
 }
 
-function integer(value: unknown): boolean {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function text(value: unknown, max: number): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= max;
-}
-
-function effectUsage(value: unknown): Refusal | undefined {
-  if (!isPlainObject(value) || !allowed(value, ["model", "tokensIn", "tokensOut"])) {
-    return refused("invalid_record", "effect usage is not the pinned shape");
-  }
-  if (value["model"] !== undefined && !text(value["model"], 128)) {
-    return refused("invalid_record", "effect usage model is not a bounded label");
-  }
-  if (
-    (value["tokensIn"] !== undefined && !integer(value["tokensIn"]))
-    || (value["tokensOut"] !== undefined && !integer(value["tokensOut"]))
-  ) {
-    return refused("invalid_record", "effect usage counts must be non-negative safe integers");
-  }
-  return undefined;
-}
-
-function effectFlags(effect: Record<string, unknown>): Refusal | undefined {
-  if (effect["cached"] !== undefined && effect["cached"] !== true) {
-    return refused("invalid_record", "effect cached flag is not the pinned value");
-  }
-  if (effect["retryable"] !== undefined && effect["retryable"] !== false) {
-    return refused("invalid_record", "effect retryable flag is not the pinned value");
-  }
-  if (effect["wake"] === undefined) return undefined;
-  const error = effect["error"];
-  if (!isPlainObject(error) || error["code"] !== "EFFECT_SUSPENDED") {
-    return refused("invalid_record", "wake requires a suspended effect");
-  }
-  const wake = effect["wake"];
-  if (!Array.isArray(wake) || wake.length < 1 || wake.length > 16) {
-    return refused("invalid_record", "wake must contain 1 to 16 handles");
-  }
-  const seen = new Set<string>();
-  for (const handle of wake) {
-    if (typeof handle !== "string" || !WAKE_HANDLE.test(handle) || seen.has(handle)) {
-      return refused("invalid_record", "wake handle is not a unique pinned capability label");
-    }
-    seen.add(handle);
-  }
-  return undefined;
-}
-
-function cellSlot(cell: Record<string, unknown>): Refusal | undefined {
-  if (cell["slot"] === undefined) return undefined;
-  const slot = cell["slot"];
-  if (!isPlainObject(slot) || !allowed(slot, ["name", "mode"])) {
-    return refused("invalid_record", "cell slot is not the pinned shape");
-  }
-  if (!text(slot["name"], 128) || (slot["mode"] !== "read" && slot["mode"] !== "write")) {
-    return refused("invalid_record", "cell slot name or mode is not pinned");
-  }
-  return undefined;
-}
-
-function cellCounts(cell: Record<string, unknown>): Refusal | undefined {
-  if (cell["rounds"] !== undefined && !integer(cell["rounds"])) {
-    return refused("invalid_record", "cell rounds is not a non-negative safe integer");
-  }
-  if (cell["items"] !== undefined && !integer(cell["items"])) {
-    return refused("invalid_record", "cell items is not a non-negative safe integer");
-  }
-  return undefined;
-}
-
-function failure(value: unknown, withPath: boolean): Refusal | undefined {
-  if (!isPlainObject(value) || !allowed(value, withPath ? ["code", "message", "path"] : ["code", "message"])) {
+function validateFailure(value: unknown, mode: "root" | "cell" | "effect"): Refusal | undefined {
+  const keys = mode === "root" ? ["code", "message", "path"] : ["code", "message"];
+  if (!isPlainObject(value) || !allowed(value, keys)) {
     return refused("invalid_record", "failure record is not the pinned shape");
   }
-  if (typeof value["code"] !== "string" || !FAILURE_CODES.has(value["code"]) || !text(value["message"], 65_536)) {
+  const msg = value["message"];
+  const validCode = typeof value["code"] === "string" && FAILURE_CODES.has(value["code"]);
+  if (mode === "effect") {
+    return !validCode || typeof msg !== "string" || msg.length > 2048
+      ? refused("invalid_record", "effect error message is not pinned text")
+      : undefined;
+  }
+  if (!validCode || !text(msg, 65_536)) {
     return refused("invalid_record", "failure code or message is not pinned");
   }
   if (value["path"] !== undefined && !text(value["path"], 4096)) {
@@ -195,24 +114,125 @@ function failure(value: unknown, withPath: boolean): Refusal | undefined {
   return undefined;
 }
 
-function effectError(value: unknown): Refusal | undefined {
-  if (!isPlainObject(value) || !allowed(value, ["code", "message"])) {
-    return refused("invalid_record", "failure record is not the pinned shape");
+function validateEffect(effect: unknown, refs: string[]): Refusal | undefined {
+  if (!isPlainObject(effect) || !allowed(effect, EFFECT_KEYS)) {
+    return refused("unsupported_field", "effect has a field outside the pinned profile");
   }
-  const message = value["message"];
-  if (typeof value["code"] !== "string" || !FAILURE_CODES.has(value["code"]) || typeof message !== "string" || message.length > 2048) {
-    return refused("invalid_record", "effect error message is not pinned text");
+  const req = digest(effect["requestDigest"]);
+  if (typeof req !== "string") return req;
+  refs.push(req);
+  if ((effect["output"] === undefined) === (effect["error"] === undefined)) {
+    return refused("invalid_record", "effect needs exactly one output or error");
+  }
+  if (effect["error"] !== undefined) {
+    const stop = validateFailure(effect["error"], "effect");
+    if (stop) return stop;
+  }
+  if (!text(effect["executor"], 256)) {
+    return refused("invalid_record", "effect executor is not a bounded label");
+  }
+  const usage = effect["usage"];
+  if (usage !== undefined) {
+    if (!isPlainObject(usage) || !allowed(usage, ["model", "tokensIn", "tokensOut"])) {
+      return refused("invalid_record", "effect usage is not the pinned shape");
+    }
+    if (usage["model"] !== undefined && !text(usage["model"], 128)) {
+      return refused("invalid_record", "effect usage model is not a bounded label");
+    }
+    if (
+      (usage["tokensIn"] !== undefined && !isNonNegSafeInt(usage["tokensIn"])) ||
+      (usage["tokensOut"] !== undefined && !isNonNegSafeInt(usage["tokensOut"]))
+    ) {
+      return refused("invalid_record", "effect usage counts must be non-negative safe integers");
+    }
+  }
+  if (effect["cached"] !== undefined && effect["cached"] !== true) {
+    return refused("invalid_record", "effect cached flag is not the pinned value");
+  }
+  if (effect["retryable"] !== undefined && effect["retryable"] !== false) {
+    return refused("invalid_record", "effect retryable flag is not the pinned value");
+  }
+  if (effect["wake"] !== undefined) {
+    if (!isPlainObject(effect["error"]) || effect["error"]["code"] !== "EFFECT_SUSPENDED") {
+      return refused("invalid_record", "wake requires a suspended effect");
+    }
+    const wake = effect["wake"];
+    if (!Array.isArray(wake) || wake.length < 1 || wake.length > 16) {
+      return refused("invalid_record", "wake must contain 1 to 16 handles");
+    }
+    const seen = new Set<string>();
+    for (const handle of wake) {
+      if (typeof handle !== "string" || !WAKE_HANDLE.test(handle) || seen.has(handle)) {
+        return refused("invalid_record", "wake handle is not a unique pinned capability label");
+      }
+      seen.add(handle);
+    }
+  }
+  if (effect["configurationDigest"] !== undefined) {
+    const ref = digest(effect["configurationDigest"]);
+    if (typeof ref !== "string") return ref;
+    refs.push(ref);
+  }
+  return undefined;
+}
+
+function validateCell(cell: unknown, refs: string[]): Refusal | undefined {
+  if (!isPlainObject(cell) || !allowed(cell, CELL_KEYS)) {
+    return refused("unsupported_field", "cell has a field outside the pinned profile");
+  }
+  if (typeof cell["status"] !== "string" || !CELL_STATUS.has(cell["status"]) || !isNonNegSafeInt(cell["work"])) {
+    return refused("invalid_record", "cell status or work is not pinned");
+  }
+  if (cell["effectDigest"] !== undefined) {
+    const ref = digest(cell["effectDigest"]);
+    if (typeof ref !== "string") return ref;
+    refs.push(ref);
+  }
+  if (cell["failure"] !== undefined) {
+    const stop = validateFailure(cell["failure"], "cell");
+    if (stop) return stop;
+  }
+  if (cell["slot"] !== undefined) {
+    const slot = cell["slot"];
+    if (!isPlainObject(slot) || !allowed(slot, ["name", "mode"])) {
+      return refused("invalid_record", "cell slot is not the pinned shape");
+    }
+    if (!text(slot["name"], 128) || (slot["mode"] !== "read" && slot["mode"] !== "write")) {
+      return refused("invalid_record", "cell slot name or mode is not pinned");
+    }
+  }
+  if (cell["rounds"] !== undefined && !isNonNegSafeInt(cell["rounds"])) {
+    return refused("invalid_record", "cell rounds is not a non-negative safe integer");
+  }
+  if (cell["items"] !== undefined && !isNonNegSafeInt(cell["items"])) {
+    return refused("invalid_record", "cell items is not a non-negative safe integer");
+  }
+  if (cell["outputs"] !== undefined && !isPlainObject(cell["outputs"])) {
+    return refused("invalid_record", "cell outputs is not a plain object");
+  }
+  if (cell["toolCalls"] !== undefined && !Array.isArray(cell["toolCalls"])) {
+    return refused("invalid_record", "cell toolCalls is not an array");
+  }
+  if (cell["via"] !== undefined && !text(cell["via"], 128)) {
+    return refused("invalid_record", "cell via is not a bounded label");
   }
   return undefined;
 }
 
 function validateReceipt(raw: Record<string, unknown>): { refs: string[] } | Refusal {
-  if (!allowed(raw, ROOT_KEYS)) return refused("unsupported_field", "receipt has a field outside the pinned profile");
+  if (!allowed(raw, ROOT_KEYS)) {
+    return refused("unsupported_field", "receipt has a field outside the pinned profile");
+  }
   if (raw["contract"] !== ALGAL_RUN_RECEIPT_PIN.contract) {
     return refused("unsupported_contract", "only algal.run.v1 is accepted");
   }
   const runtime = raw["runtime"];
-  if (!isPlainObject(runtime) || !allowed(runtime, ["name", "version"]) || runtime["name"] !== "algal" || !text(runtime["version"], 128)) {
+  if (
+    !isPlainObject(runtime) ||
+    !allowed(runtime, ["name", "version"]) ||
+    runtime["name"] !== "algal" ||
+    !text(runtime["version"], 128)
+  ) {
     return refused("invalid_record", "runtime is not the pinned algal runtime");
   }
   if (raw["digest"] === undefined || raw["manifestDigest"] === undefined || raw["manifestKey"] === undefined) {
@@ -222,10 +242,14 @@ function validateReceipt(raw: Record<string, unknown>): { refs: string[] } | Ref
   if (typeof own !== "string") return own;
   const manifest = digest(raw["manifestDigest"]);
   if (typeof manifest !== "string") return manifest;
-  if (!text(raw["manifestKey"], 256)) return refused("invalid_record", "manifest key is not a bounded label");
-  if (!isPlainObject(raw["args"])) return refused("invalid_record", "args must be an object");
-  for (const input of Object.values(raw["args"])) {
-    if (!isPlainObject(input)) return refused("invalid_record", "each args value must be an object");
+  if (!text(raw["manifestKey"], 256)) {
+    return refused("invalid_record", "manifest key is not a bounded label");
+  }
+  if (!isPlainObject(raw["args"])) {
+    return refused("invalid_record", "args must be an object");
+  }
+  if (Object.values(raw["args"]).some((v) => !isPlainObject(v))) {
+    return refused("invalid_record", "each args value must be an object");
   }
   if (typeof raw["outcome"] !== "string" || !OUTCOMES.has(raw["outcome"])) {
     return refused("invalid_record", "outcome is not a pinned run outcome");
@@ -234,77 +258,32 @@ function validateReceipt(raw: Record<string, unknown>): { refs: string[] } | Ref
   if (!isPlainObject(work) || !allowed(work, ["steps", "agentCalls", "units"])) {
     return refused("invalid_record", "work is not the pinned shape");
   }
-  if (!integer(work["steps"]) || !integer(work["agentCalls"]) || !integer(work["units"])) {
+  if (!isNonNegSafeInt(work["steps"]) || !isNonNegSafeInt(work["agentCalls"]) || !isNonNegSafeInt(work["units"])) {
     return refused("invalid_record", "work counts must be non-negative safe integers");
   }
   if (raw["failure"] !== undefined) {
-    const stop = failure(raw["failure"], true);
+    const stop = validateFailure(raw["failure"], "root");
     if (stop) return stop;
   }
   const refs = [manifest];
   const cells = raw["cells"];
   if (!isPlainObject(cells)) return refused("unavailable", "cells are missing");
   for (const cell of Object.values(cells)) {
-    if (!isPlainObject(cell) || !allowed(cell, CELL_KEYS)) return refused("unsupported_field", "cell has a field outside the pinned profile");
-    if (typeof cell["status"] !== "string" || !CELL_STATUS.has(cell["status"]) || !integer(cell["work"])) {
-      return refused("invalid_record", "cell status or work is not pinned");
-    }
-    if (cell["effectDigest"] !== undefined) {
-      const ref = digest(cell["effectDigest"]);
-      if (typeof ref !== "string") return ref;
-      refs.push(ref);
-    }
-    if (cell["failure"] !== undefined) {
-      const stop = failure(cell["failure"], false);
-      if (stop) return stop;
-    }
-    const slot = cellSlot(cell);
-    if (slot) return slot;
-    const counts = cellCounts(cell);
-    if (counts) return counts;
-    if (cell["outputs"] !== undefined && !isPlainObject(cell["outputs"])) {
-      return refused("invalid_record", "cell outputs is not a plain object");
-    }
-    if (cell["toolCalls"] !== undefined && !Array.isArray(cell["toolCalls"])) {
-      return refused("invalid_record", "cell toolCalls is not an array");
-    }
-    if (cell["via"] !== undefined && !text(cell["via"], 128)) {
-      return refused("invalid_record", "cell via is not a bounded label");
-    }
+    const stop = validateCell(cell, refs);
+    if (stop) return stop;
   }
   if (!Array.isArray(raw["effects"]) || !Array.isArray(raw["events"])) {
     return refused("unavailable", "effects or events are missing");
   }
   for (const effect of raw["effects"]) {
-    if (!isPlainObject(effect) || !allowed(effect, EFFECT_KEYS)) return refused("unsupported_field", "effect has a field outside the pinned profile");
-    const request = digest(effect["requestDigest"]);
-    if (typeof request !== "string") return request;
-    refs.push(request);
-    if ((effect["output"] === undefined) === (effect["error"] === undefined)) {
-      return refused("invalid_record", "effect needs exactly one output or error");
-    }
-    if (effect["error"] !== undefined) {
-      const stop = effectError(effect["error"]);
-      if (stop) return stop;
-    }
-    if (!text(effect["executor"], 256)) return refused("invalid_record", "effect executor is not a bounded label");
-    if (effect["usage"] !== undefined) {
-      const stop = effectUsage(effect["usage"]);
-      if (stop) return stop;
-    }
-    const flags = effectFlags(effect);
-    if (flags) return flags;
-    if (effect["configurationDigest"] !== undefined) {
-      const ref = digest(effect["configurationDigest"]);
-      if (typeof ref !== "string") return ref;
-      refs.push(ref);
-    }
+    const stop = validateEffect(effect, refs);
+    if (stop) return stop;
   }
   for (const event of raw["events"]) {
     if (!isPlainObject(event) || !allowed(event, ["seq", "kind", "path", "digest", "outcome"])) {
       return refused("unsupported_field", "event has a field outside the pinned profile");
     }
-    if (!integer(event["seq"]) || typeof event["kind"] !== "string" || !EVENT_KINDS.has(event["kind"])) {
+    if (!isNonNegSafeInt(event["seq"]) || typeof event["kind"] !== "string" || !EVENT_KINDS.has(event["kind"])) {
       return refused("invalid_record", "event sequence or kind is not pinned");
     }
     if (event["digest"] !== undefined) {
@@ -322,120 +301,80 @@ function validateReceipt(raw: Record<string, unknown>): { refs: string[] } | Ref
   return { refs: [...new Set(refs)] };
 }
 
-/**
- * Parse one owner-selected algal.run.v1 receipt. The caller passes bytes.
- * This function does not open paths, retrieve URLs, or run imported code.
- */
 export function parseAlgalRunReceipt(
   source: string,
   input: { observedAt: string; consent?: string; referencedBytes?: Readonly<Record<string, string>> },
 ): AlgalReceiptParse {
-  if (input.consent !== ALGAL_RECEIPT_CONSENT) {
-    return refused("consent_required", "explicit owner-selected local file consent is required");
-  }
-  if (!isRfc3339(input.observedAt)) return refused("invalid_observation", "observedAt must be RFC3339");
-  if (Buffer.byteLength(source, "utf8") > MAX_ALGAL_RECEIPT_BYTES) {
-    return refused("byte_limit", "receipt exceeds the adapter byte limit");
-  }
-  let raw: unknown;
-  try { raw = JSON.parse(source); } catch { return refused("invalid_json", "receipt is not one JSON value"); }
-  if (!isPlainObject(raw)) return refused("not_object", "receipt must be one JSON object");
-  const stop = bounded(raw);
-  if (stop) return stop;
+  const decoded = parseReceiptJsonObject(source, input, {
+    consent: ALGAL_RECEIPT_CONSENT,
+    maxBytes: MAX_ALGAL_RECEIPT_BYTES,
+    noun: "receipt",
+  });
+  if (decoded.status === "refused") return decoded;
+  const { raw } = decoded;
+  const boundErr = bounded(raw);
+  if (boundErr) return boundErr;
   const checked = validateReceipt(raw);
   if ("status" in checked) return checked;
+  const verified = verifyReferencedBytes(input.referencedBytes, checked.refs, {
+    digestRe: DIGEST,
+    prefix: "sha256:",
+    noun: "receipt",
+  });
+  if ("status" in verified) return verified as Refusal;
 
-  const supplied = input.referencedBytes;
-  if (supplied !== undefined && !isPlainObject(supplied)) {
-    return refused("invalid_record", "referenced bytes must be a record of digest to text");
-  }
-  const have = new Set<string>();
-  if (supplied !== undefined) {
-    for (const [key, bytes] of Object.entries(supplied)) {
-      if (!DIGEST.test(key) || !checked.refs.includes(key)) {
-        return refused("unexpected_reference", "referenced bytes name a digest this receipt does not use");
-      }
-      if (typeof bytes !== "string") return refused("invalid_record", "referenced bytes must be text");
-      if (`sha256:${sha256Hex(bytes)}` !== key) return refused("digest_mismatch", "supplied bytes do not match the content address");
-      have.add(key);
-    }
-  }
-  const missingDigests = checked.refs.filter((ref) => !have.has(ref));
-  const partial = missingDigests.length > 0;
-  const manifest = raw["manifestDigest"];
-  const own = raw["digest"];
-  const usagePresent = Array.isArray(raw["effects"]) && raw["effects"].some(
-    (effect) => isPlainObject(effect) && effect["usage"] !== undefined,
+  const { missingDigests } = verified;
+  const effects = raw["effects"] as Record<string, unknown>[];
+  const cells = Object.values(raw["cells"] as Record<string, Record<string, unknown>>);
+  const evs = raw["events"] as Record<string, unknown>[];
+  const has = (items: Record<string, unknown>[], key: string) => items.some((x) => x[key] !== undefined);
+  const label = (present: boolean, yes = "present") => (present ? yes : "absent");
+
+  const usage = has(effects, "usage");
+  const flags = effects.some((e) => e["cached"] !== undefined || e["retryable"] !== undefined);
+  const wake = has(effects, "wake");
+  const slot = has(cells, "slot");
+  const via = has(cells, "via");
+  const rounds = has(cells, "rounds");
+  const items = has(cells, "items");
+  const outputs = has(cells, "outputs");
+  const toolCalls = has(cells, "toolCalls");
+  const shadowOut = has(cells, "shadowOut");
+  const eventPath = has(evs, "path");
+  const eventOutcome = has(evs, "outcome");
+  const effectErrorMsg = effects.some(
+    (e) => isPlainObject(e["error"]) && typeof e["error"]["message"] === "string",
   );
-  const flagsPresent = Array.isArray(raw["effects"]) && raw["effects"].some(
-    (effect) => isPlainObject(effect) && (effect["cached"] !== undefined || effect["retryable"] !== undefined),
-  );
-  const wakePresent = Array.isArray(raw["effects"]) && raw["effects"].some(
-    (effect) => isPlainObject(effect) && effect["wake"] !== undefined,
-  );
-  const slotPresent = isPlainObject(raw["cells"]) && Object.values(raw["cells"]).some(
-    (cell) => isPlainObject(cell) && cell["slot"] !== undefined,
-  );
-  const viaPresent = isPlainObject(raw["cells"]) && Object.values(raw["cells"]).some(
-    (cell) => isPlainObject(cell) && cell["via"] !== undefined,
-  );
-  const roundsPresent = isPlainObject(raw["cells"]) && Object.values(raw["cells"]).some(
-    (cell) => isPlainObject(cell) && cell["rounds"] !== undefined,
-  );
-  const itemsPresent = isPlainObject(raw["cells"]) && Object.values(raw["cells"]).some(
-    (cell) => isPlainObject(cell) && cell["items"] !== undefined,
-  );
-  const outputsPresent = isPlainObject(raw["cells"]) && Object.values(raw["cells"]).some(
-    (cell) => isPlainObject(cell) && cell["outputs"] !== undefined,
-  );
-  const toolCallsPresent = isPlainObject(raw["cells"]) && Object.values(raw["cells"]).some(
-    (cell) => isPlainObject(cell) && cell["toolCalls"] !== undefined,
-  );
-  const shadowOutPresent = isPlainObject(raw["cells"]) && Object.values(raw["cells"]).some(
-    (cell) => isPlainObject(cell) && cell["shadowOut"] !== undefined,
-  );
-  const eventPathPresent = Array.isArray(raw["events"]) && raw["events"].some(
-    (event) => isPlainObject(event) && event["path"] !== undefined,
-  );
-  const eventOutcomePresent = Array.isArray(raw["events"]) && raw["events"].some(
-    (event) => isPlainObject(event) && event["outcome"] !== undefined,
-  );
-  const effectErrorMessagePresent = Array.isArray(raw["effects"]) && raw["effects"].some(
-    (effect) => isPlainObject(effect) && isPlainObject(effect["error"]) && typeof effect["error"]["message"] === "string",
-  );
-  const effectOutputPresent = Array.isArray(raw["effects"]) && raw["effects"].some(
-    (effect) => isPlainObject(effect) && effect["output"] !== undefined,
-  );
-  const configurationDigestPresent = Array.isArray(raw["effects"]) && raw["effects"].some(
-    (effect) => isPlainObject(effect) && effect["configurationDigest"] !== undefined,
-  );
+  const effectOutput = has(effects, "output");
+  const configDigest = has(effects, "configurationDigest");
+
   const draft: CaptureEventInput = {
     schema: "kizuki.event/v1",
     connector_id: ALGAL_RECEIPT_CONNECTOR_ID,
-    source_record_id: encodeSourceRecordId(["algal.run.v1", String(own)]),
+    source_record_id: encodeSourceRecordId(["algal.run.v1", String(raw["digest"])]),
     kind: "agent_runtime",
     occurred_at: input.observedAt,
     observed_at: input.observedAt,
     text: [
       "ALGAL run receipt (unverified, not executed, bytes not retrieved):",
       `executor-reported outcome ${String(raw["outcome"])}; independent observation absent`,
-      `executor-reported usage ${usagePresent ? "present" : "absent"}; independent cost observation absent`,
-      `executor-reported effect flags ${flagsPresent ? "pinned" : "absent"}; independent observation absent`,
-      `executor-reported wake ${wakePresent ? "present" : "absent"}; capability not conferred`,
-      `executor-reported slot ${slotPresent ? "present" : "absent"}; access not conferred`,
-      `executor-reported via ${viaPresent ? "present" : "absent"}; route not conferred`,
-      `executor-reported rounds ${roundsPresent ? "present" : "absent"}; measured reuse not conferred`,
-      `executor-reported items ${itemsPresent ? "present" : "absent"}; measured reuse not conferred`,
-      `executor-reported outputs ${outputsPresent ? "present" : "absent"}; execution not conferred`,
-      `executor-reported toolCalls ${toolCallsPresent ? "present" : "absent"}; execution not conferred`,
-      `executor-reported shadowOut ${shadowOutPresent ? "present" : "absent"}; decision not conferred`,
-      `executor-reported event path ${eventPathPresent ? "present" : "absent"}; path not resolved`,
-      `executor-reported event outcome ${eventOutcomePresent ? "present" : "absent"}; independent observation absent`,
-      `executor-reported effect error message ${effectErrorMessagePresent ? "present" : "absent"}; message not copied`,
-      `executor-reported effect output ${effectOutputPresent ? "present" : "absent"}; execution not conferred`,
-      `executor-reported configuration digest ${configurationDigestPresent ? "present" : "absent"}; configuration not applied`,
-      `manifest ${String(manifest)}`,
-      `receipt ${String(own)}`,
+      `executor-reported usage ${label(usage)}; independent cost observation absent`,
+      `executor-reported effect flags ${label(flags, "pinned")}; independent observation absent`,
+      `executor-reported wake ${label(wake)}; capability not conferred`,
+      `executor-reported slot ${label(slot)}; access not conferred`,
+      `executor-reported via ${label(via)}; route not conferred`,
+      `executor-reported rounds ${label(rounds)}; measured reuse not conferred`,
+      `executor-reported items ${label(items)}; measured reuse not conferred`,
+      `executor-reported outputs ${label(outputs)}; execution not conferred`,
+      `executor-reported toolCalls ${label(toolCalls)}; execution not conferred`,
+      `executor-reported shadowOut ${label(shadowOut)}; decision not conferred`,
+      `executor-reported event path ${label(eventPath)}; path not resolved`,
+      `executor-reported event outcome ${label(eventOutcome)}; independent observation absent`,
+      `executor-reported effect error message ${label(effectErrorMsg)}; message not copied`,
+      `executor-reported effect output ${label(effectOutput)}; execution not conferred`,
+      `executor-reported configuration digest ${label(configDigest)}; configuration not applied`,
+      `manifest ${String(raw["manifestDigest"])}`,
+      `receipt ${String(raw["digest"])}`,
       "source clock absent; occurred_at is the observation time",
     ].join("\n"),
     subjects: [],
@@ -449,42 +388,42 @@ export function parseAlgalRunReceipt(
         receipt: raw,
         coverage: {
           receipt_digest: "format_checked_not_replayed",
-          referenced_bytes: partial ? "unavailable" : "supplied",
+          referenced_bytes: missingDigests.length > 0 ? "unavailable" : "supplied",
           missing_digests: missingDigests,
           retrieved: false,
           executed: false,
           source_clock: "absent",
           executor_reported_outcome: raw["outcome"],
-          executor_reported_usage: usagePresent ? "present" : "absent",
+          executor_reported_usage: label(usage),
           usage_observation: "not_independent",
-          executor_reported_effect_flags: flagsPresent ? "pinned" : "absent",
-          wake: wakePresent ? "executor_reported" : "absent",
-          wake_digest: wakePresent ? "format_checked_not_resolved" : "absent",
+          executor_reported_effect_flags: label(flags, "pinned"),
+          wake: label(wake, "executor_reported"),
+          wake_digest: label(wake, "format_checked_not_resolved"),
           capability: "not_conferred",
-          executor_reported_slot: slotPresent ? "present" : "absent",
+          executor_reported_slot: label(slot),
           slot_access: "not_conferred",
-          executor_reported_via: viaPresent ? "present" : "absent",
+          executor_reported_via: label(via),
           via_route: "not_conferred",
-          executor_reported_rounds: roundsPresent ? "present" : "absent",
-          executor_reported_items: itemsPresent ? "present" : "absent",
-          executor_reported_outputs: outputsPresent ? "present" : "absent",
+          executor_reported_rounds: label(rounds),
+          executor_reported_items: label(items),
+          executor_reported_outputs: label(outputs),
           outputs_execution: "not_conferred",
-          executor_reported_tool_calls: toolCallsPresent ? "present" : "absent",
+          executor_reported_tool_calls: label(toolCalls),
           tool_calls_execution: "not_conferred",
-          executor_reported_shadow_out: shadowOutPresent ? "present" : "absent",
+          executor_reported_shadow_out: label(shadowOut),
           shadow_out: "not_copied",
           shadow_decision: "not_conferred",
-          executor_reported_event_path: eventPathPresent ? "present" : "absent",
+          executor_reported_event_path: label(eventPath),
           event_path_resolution: "not_resolved",
-          executor_reported_event_outcome: eventOutcomePresent ? "present" : "absent",
+          executor_reported_event_outcome: label(eventOutcome),
           event_outcome_observation: "not_independent",
-          executor_reported_effect_error_message: effectErrorMessagePresent ? "present" : "absent",
+          executor_reported_effect_error_message: label(effectErrorMsg),
           effect_error_message: "not_copied",
-          executor_reported_effect_output: effectOutputPresent ? "present" : "absent",
+          executor_reported_effect_output: label(effectOutput),
           effect_output: "not_copied",
           effect_output_execution: "not_conferred",
-          executor_reported_configuration_digest: configurationDigestPresent ? "present" : "absent",
-          configuration_digest: configurationDigestPresent ? "format_checked_not_applied" : "absent",
+          executor_reported_configuration_digest: label(configDigest),
+          configuration_digest: label(configDigest, "format_checked_not_applied"),
           configuration: "not_applied",
           measured_reuse: "not_conferred",
           independent_observation: "absent",
@@ -493,9 +432,5 @@ export function parseAlgalRunReceipt(
       },
     },
   };
-  const event = validateEventInput(draft);
-  if (!event.ok) return refused("invalid_record", "receipt does not fit kizuki.event/v1");
-  return partial
-    ? { status: "partial", code: "referenced_bytes_unavailable", event: event.value, missingDigests }
-    : { status: "normalized", code: "ok", event: event.value, missingDigests };
+  return finalizeReceiptEvent(draft, missingDigests, "receipt") as AlgalReceiptParse;
 }

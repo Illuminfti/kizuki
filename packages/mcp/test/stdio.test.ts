@@ -393,4 +393,98 @@ describe("the stdio process entry", () => {
     expect(ids).toContain(2);
     expect(ids.every((id) => id === 0 || id === 1 || id === 2)).toBe(true);
   });
+
+  test("owner stdio fast path emits _meta.latency_ms, upgrades cleanly to tools/list under 38 KB, and scoped agents omit _meta", async () => {
+    const running = live();
+    const ownerInput = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fast-upgrade", version: "0" } } }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "search", arguments: { query: "kettle" } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "world_view", arguments: { operation: "find_concepts", label: "" } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "system_health", arguments: {} } }),
+      "",
+    ].join("\n");
+    const ownerResult = await run(["--vault", running.vaultPath, "--owner"], ownerInput);
+    expect(ownerResult.code).toBe(0);
+    expect(ownerResult.stderr.trim()).toBe("kizuki-mcp ready principal=owner tools=10");
+    const ownerMessages = ownerResult.stdout.trim().split("\n").map((line) => JSON.parse(line) as {
+      id?: number;
+      result?: {
+        isError?: boolean;
+        content?: { type: string; text: string }[];
+        structuredContent?: Record<string, unknown>;
+        _meta?: { latency_ms?: unknown };
+        tools?: { name: string }[];
+      };
+    });
+    expect(ownerMessages.map((m) => m.id).sort((a, b) => (a ?? 0) - (b ?? 0))).toEqual([1, 2, 3, 4, 5]);
+    for (const id of [2, 3]) {
+      const res = ownerMessages.find((m) => m.id === id)?.result;
+      expect(res?.isError).toBeUndefined();
+      expect(typeof res?._meta?.latency_ms).toBe("number");
+      expect((res?._meta?.latency_ms as number) >= 0).toBe(true);
+      expect(JSON.parse(res?.content?.[0]?.text ?? "{}")).toEqual(res?.structuredContent);
+      expect(res?.structuredContent).not.toHaveProperty("_meta");
+    }
+    const healthRes = ownerMessages.find((m) => m.id === 5)?.result;
+    expect(healthRes?.isError).toBeUndefined();
+    expect(healthRes?._meta).toBeUndefined();
+    expect(JSON.parse(healthRes?.content?.[0]?.text ?? "{}")).toEqual(healthRes?.structuredContent);
+    const listed = ownerMessages.find((m) => m.id === 4)?.result;
+    expect(listed?.tools?.length).toBeGreaterThanOrEqual(10);
+    expect(Buffer.byteLength(JSON.stringify(listed), "utf8")).toBeLessThanOrEqual(38 * 1024);
+
+    // Scoped agent responses omit _meta so timing metadata never leaks across hidden policy changes.
+    const agentInput = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "agent-fast", version: "0" } } }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "search", arguments: { query: "kettle" } } }),
+      "",
+    ].join("\n");
+    const agentResult = await run(
+      ["--vault", running.vaultPath, "--token-env", "KIZUKI_TEST_TOKEN"],
+      agentInput,
+      { KIZUKI_TEST_TOKEN: running.tokens["reader-private"] as string },
+    );
+    expect(agentResult.code).toBe(0);
+    const agentSearch = agentResult.stdout.trim().split("\n").map((line) => JSON.parse(line)).find((m) => m.id === 2)?.result;
+    expect(agentSearch?.isError).toBeUndefined();
+    expect(agentSearch?._meta).toBeUndefined();
+  });
 });
+
+
+for (const token of [true,false]) {
+  test("first stdio ledger and health reads negotiate before dispatch, token=" + token, async () => {
+    const running=live();
+    const lines=HANDSHAKE.split("\n").slice(0,2);
+    const search={query:"kettle",scope:"ledger",limit:10,full_text:true};
+    const msg=(id:number,name:string,args:object)=>JSON.stringify({jsonrpc:"2.0",id,method:"tools/call",params:{name,arguments:args}});
+    lines.push(msg(10,"search",search),msg(11,"system_health",{}),
+      msg(12,"search",{...search,response_contract:"kizuki.envelope/v2"}),
+      msg(13,"search",{...search,response_contract:"unsupported"}),HANDSHAKE.split("\n")[2]!,
+      msg(14,"search",search),"");
+    const result=await run(["--vault",running.vaultPath,...(token ? ["--token-env","KIZUKI_TEST_TOKEN"] : ["--owner"])],
+      lines.join("\n"),token?{KIZUKI_TEST_TOKEN:running.tokens["reader-personal"]!}:{});
+    expect(result.code).toBe(0);
+    const rows=result.stdout.trim().split("\n").map(line=>JSON.parse(line));
+    const reply=(id:number)=>rows.find(row=>row.id===id)?.result;
+    const standard="kizuki.envelope/"+(token?"v2":"v1");
+    for (const id of [10,11,12,14]) {
+      const r=reply(id);
+      expect(r?.isError).not.toBe(true);
+      expect(r?.structuredContent?.schema).toBe(id===12?"kizuki.envelope/v2":standard);
+      if (id!==11) expect(JSON.stringify(r)).toContain("public kettle");
+      if (token) expect(JSON.stringify(r)).not.toContain("private kettle protocol");
+    }
+    expect(reply(13)?.isError).toBe(true);
+    expect(JSON.stringify(reply(13))).toContain("unsupported_contract");
+    expect(reply(2)?.tools?.length).toBeGreaterThan(0);
+    const calls=running.db.query<{tool:string;n:number},[]>(
+      "SELECT tool,count(*) n FROM agent_audit WHERE tool IN ('search','system_health') GROUP BY tool",
+    ).all();
+    expect(calls.find(c=>c.tool==="search")?.n).toBe(4);
+    expect(calls.find(c=>c.tool==="system_health")?.n).toBe(1);
+  });
+}

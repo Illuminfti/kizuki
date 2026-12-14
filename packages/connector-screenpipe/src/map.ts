@@ -1,20 +1,18 @@
 import path from "node:path";
-import type {
-  CaptureEventInput,
-  SubjectRef,
-} from "@kizuki/core";
+import type { CaptureEventInput, SubjectRef } from "@kizuki/core";
 import { SCREENPIPE_CONNECTOR_ID } from "./config";
 import { MAX_TEXT_CHARS } from "./cursor";
 import { ScreenpipeConnectorError } from "./errors";
 import type { FrameRow, TranscriptionRow } from "./read";
-import { resolveTimestamp, offsetSeconds } from "./time";
-import { redactBrowserUrl } from "./url";
+import { offsetSeconds, resolveTimestamp } from "./time";
 
 export interface MapOptions {
   occurredAt?: string;
   timeZone?: string | null;
   retainFullUrls?: boolean;
 }
+
+const SECRET_SEGMENT = /^(?:[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]+)$/;
 
 export function slug(name: string): string {
   return name
@@ -35,17 +33,20 @@ export function subjectId(kind: "app" | "audio-device", value: string): string {
 }
 
 export function siteHost(browserUrl: string | null): string | null {
-  if (browserUrl === null) return null;
-  try {
-    const parsed = new URL(browserUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return null;
-    }
-    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
-    return host.length > 0 ? host : null;
-  } catch {
-    return null;
-  }
+  const parsed = parseHttpUrl(browserUrl);
+  if (parsed === null) return null;
+  return parsed.hostname.toLowerCase().replace(/\.+$/, "") || null;
+}
+
+export function redactBrowserUrl(browserUrl: string | null, retainFull: boolean): string | null {
+  const parsed = parseHttpUrl(browserUrl);
+  if (parsed === null) return null;
+  if (retainFull) return parsed.toString();
+  const pathname = parsed.pathname
+    .split("/")
+    .map((segment) => (SECRET_SEGMENT.test(segment) ? "[redacted]" : segment))
+    .join("/");
+  return `${parsed.origin}${pathname === "" ? "/" : pathname}`;
 }
 
 export function mapFrame(
@@ -54,70 +55,37 @@ export function mapFrame(
   options: MapOptions = {},
 ): CaptureEventInput {
   const occurredAt =
-    options.occurredAt ??
-    requiredTimestamp(row.timestamp, "frame", options.timeZone ?? null);
-  const text = requiredFrameText(row.full_text);
-  const browserUrl = redactBrowserUrl(
-    row.browser_url,
-    options.retainFullUrls === true,
-  );
-  const truncated = text.length > MAX_TEXT_CHARS;
+    options.occurredAt ?? requiredTimestamp(row.timestamp, "frame", options.timeZone ?? null);
+  if (row.full_text === null) {
+    throw new ScreenpipeConnectorError("parse_error", "kizuki.screenpipe: frame text is unavailable");
+  }
+  const browserUrl = redactBrowserUrl(row.browser_url, options.retainFullUrls === true);
   const subjects: SubjectRef[] = [];
-  if (row.app_name !== null && row.app_name.length > 0) {
-    if (sourceIdentity(row.app_name).length > 0) {
-      subjects.push({
-        subject_id: subjectId("app", row.app_name),
-        role: "about",
-        display_name: row.app_name,
-      });
-    }
+  if (row.app_name) {
+    subjects.push({ subject_id: subjectId("app", row.app_name), role: "about", display_name: row.app_name });
   }
   const host = siteHost(browserUrl ?? row.browser_url);
   if (host !== null) {
-    subjects.push({
-      subject_id: `screenpipe:site:${host}`,
-      role: "about",
-      display_name: host,
-    });
+    subjects.push({ subject_id: `screenpipe:site:${host}`, role: "about", display_name: host });
   }
+  const attachments =
+    row.snapshot_path !== null && row.snapshot_path.length > 0
+      ? [{ attachment_id: "snapshot", media_type: "image/jpeg", filename: path.basename(row.snapshot_path) }]
+      : [];
 
-  const snapshot = row.snapshot_path;
-  return {
-    schema: "kizuki.event/v1",
-    connector_id: SCREENPIPE_CONNECTOR_ID,
-    source_record_id: `frame:${row.id}`,
-    kind: "screen_text",
-    occurred_at: occurredAt,
-    observed_at: observedAt,
-    text: truncateText(text),
-    subjects,
-    sensitivity_hint: "private",
-    deleted: false,
-    attachments:
-      snapshot !== null && snapshot.length > 0
-        ? [
-            {
-              attachment_id: "snapshot",
-              media_type: "image/jpeg",
-              filename: path.basename(snapshot),
-            },
-          ]
-        : [],
-    metadata: {
-      frame_id: row.id,
-      device_name: row.device_name,
-      app_name: row.app_name,
-      window_name: row.window_name,
-      browser_url: browserUrl,
-      document_path: row.document_path,
-      focused: row.focused,
-      capture_trigger: row.capture_trigger,
-      text_source: row.text_source,
-      video_chunk_id: row.video_chunk_id,
-      offset_index: row.offset_index,
-      text_truncated: truncated,
-    },
-  };
+  return buildEvent(`frame:${row.id}`, "screen_text", occurredAt, observedAt, row.full_text, subjects, attachments, {
+    frame_id: row.id,
+    device_name: row.device_name,
+    app_name: row.app_name,
+    window_name: row.window_name,
+    browser_url: browserUrl,
+    document_path: row.document_path,
+    focused: row.focused,
+    capture_trigger: row.capture_trigger,
+    text_source: row.text_source,
+    video_chunk_id: row.video_chunk_id,
+    offset_index: row.offset_index,
+  });
 }
 
 export function mapTranscription(
@@ -126,53 +94,32 @@ export function mapTranscription(
   options: MapOptions = {},
 ): CaptureEventInput {
   const base =
-    options.occurredAt ??
-    requiredTimestamp(
-      row.timestamp,
-      "transcription",
-      options.timeZone ?? null,
-    );
+    options.occurredAt ?? requiredTimestamp(row.timestamp, "transcription", options.timeZone ?? null);
   const occurredAt = offsetSeconds(base, row.start_time);
   if (occurredAt === null) {
-    throw new ScreenpipeConnectorError(
-      "parse_error",
-      "kizuki.screenpipe: transcription offset is invalid",
-    );
+    throw new ScreenpipeConnectorError("parse_error", "kizuki.screenpipe: transcription offset is invalid");
   }
-  const truncated = row.transcription.length > MAX_TEXT_CHARS;
   const subjects: SubjectRef[] = [];
   if (row.speaker_id !== null) {
     subjects.push({
       subject_id: `screenpipe:speaker:${row.speaker_id}`,
       role: "from",
-      ...(row.speaker_name !== null
-        ? { display_name: row.speaker_name }
-        : {}),
+      ...(row.speaker_name !== null ? { display_name: row.speaker_name } : {}),
     });
   }
   if (row.device.length > 0) {
-    if (sourceIdentity(row.device).length > 0) {
-      subjects.push({
-        subject_id: subjectId("audio-device", row.device),
-        role: "about",
-        display_name: row.device,
-      });
-    }
+    subjects.push({ subject_id: subjectId("audio-device", row.device), role: "about", display_name: row.device });
   }
 
-  return {
-    schema: "kizuki.event/v1",
-    connector_id: SCREENPIPE_CONNECTOR_ID,
-    source_record_id: `transcription:${row.id}`,
-    kind: "audio_transcription",
-    occurred_at: occurredAt,
-    observed_at: observedAt,
-    text: truncateText(row.transcription),
+  return buildEvent(
+    `transcription:${row.id}`,
+    "audio_transcription",
+    occurredAt,
+    observedAt,
+    row.transcription,
     subjects,
-    sensitivity_hint: "private",
-    deleted: false,
-    attachments: [],
-    metadata: {
+    [],
+    {
       transcription_id: row.id,
       audio_chunk_id: row.audio_chunk_id,
       offset_index: row.offset_index,
@@ -182,9 +129,44 @@ export function mapTranscription(
       start_time: row.start_time,
       end_time: row.end_time,
       speaker_id: row.speaker_id,
-      text_truncated: truncated,
     },
+  );
+}
+
+function buildEvent(
+  source_record_id: string,
+  kind: CaptureEventInput["kind"],
+  occurred_at: string,
+  observed_at: string,
+  rawText: string,
+  subjects: SubjectRef[],
+  attachments: CaptureEventInput["attachments"],
+  metadata: Record<string, unknown>,
+): CaptureEventInput {
+  return {
+    schema: "kizuki.event/v1",
+    connector_id: SCREENPIPE_CONNECTOR_ID,
+    source_record_id,
+    kind,
+    occurred_at,
+    observed_at,
+    text: truncateText(rawText),
+    subjects,
+    sensitivity_hint: "private",
+    deleted: false,
+    attachments,
+    metadata: { ...metadata, text_truncated: rawText.length > MAX_TEXT_CHARS },
   };
+}
+
+function parseHttpUrl(raw: string | null): URL | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function truncateText(text: string): string {
@@ -194,11 +176,7 @@ function truncateText(text: string): string {
   return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
-function requiredTimestamp(
-  raw: string,
-  rowKind: string,
-  timeZone: string | null,
-): string {
+function requiredTimestamp(raw: string, rowKind: string, timeZone: string | null): string {
   const resolved = resolveTimestamp(raw, timeZone);
   if ("reject" in resolved) {
     throw new ScreenpipeConnectorError(
@@ -207,14 +185,4 @@ function requiredTimestamp(
     );
   }
   return resolved.iso;
-}
-
-function requiredFrameText(text: string | null): string {
-  if (text === null) {
-    throw new ScreenpipeConnectorError(
-      "parse_error",
-      "kizuki.screenpipe: frame text is unavailable",
-    );
-  }
-  return text;
 }

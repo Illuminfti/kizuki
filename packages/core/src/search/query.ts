@@ -13,7 +13,7 @@ import { placeholders } from "../util/sql";
 import type { DocScope } from "./indexer";
 import { isQuestionQuery, RELAX_BELOW_MATCHES, toRelaxedFtsQuery } from "./relax";
 import type { RelaxedQuery } from "./relax";
-import { currentVersionSql } from "./versions";
+import { currentVersionSql, laterVersionConditions } from "./versions";
 
 export interface SearchOptions {
   selection?: EvidenceSelection;
@@ -65,40 +65,151 @@ export const NO_MATCH_LABEL = "query-no-match";
 const BOOLEAN_OPERATORS = new Set(["AND", "OR", "NOT", "NEAR"]);
 const OCCURRED_AT_PAIR = instantPairSql("search_docs.occurred_at");
 const HAS_TOKEN_CHAR = /[\p{L}\p{N}]/u;
+const ASCII_ONLY = /^[\x00-\x7f]+$/;
 const MAX_QUERY_CHARS = 32_000;
 const MAX_FILTER = 1_000;
-// Count highlighted match spans, rather than corpus-wide BM25 statistics:
-// adding evidence a reader cannot see must not change their ranking. Titles
-// count four times as much as body matches; length normalization is capped so
-// long entity pages are not buried by short digests.
-const matchSpans = (column: number, text: string) =>
-  `(length(highlight(search_docs, ${column}, char(1), char(2))) - length(${text})) / 2.0`;
-// Repeated mentions saturate instead of letting a long archive or digest
-// overwhelm the short page that records the decision. Using `1 - 1/(1 + x)`
-// evaluates `highlight()` once per column instead of twice.
+const MAX_RANK_TERMS = 12;
+const BODY_RANK_PREFIX_CHARS = 8_192;
+/**
+ * Bounded per-tier FTS5 candidate caps for literal queries. Filters run inside
+ * every tier before LIMIT, so hidden documents never displace visible ones and
+ * corpus-wide statistics never enter scoring.
+ */
+const CANDIDATE_TITLE_CAP = 500;
+const CANDIDATE_CANON_CAP = 2_000;
+const CANDIDATE_GENERAL_CAP = 600;
+const CANDIDATE_FAST_CAP = 600;
+// Count per-document match spans in pure SQL rather than corpus-wide BM25 or
+// FTS5 highlight(): adding evidence a reader cannot see never changes ranking,
+// and scoring avoids re-tokenizing every matching body in FTS5. Titles count
+// four times as much as body matches; length normalization is capped so long
+// entity pages are not buried by short digests.
 const frequency = (spans: string) => `(1.0 - 1.0 / (1.0 + (${spans})))`;
-const RANK_SQL = `-(4.0 * (${frequency(matchSpans(2, "search_docs.title"))}) + (${frequency(matchSpans(3, "search_docs.body"))})) / (1000.0 + min(length(search_docs.body), 1000))`;
 /**
  * Rank is negative, so scaling toward zero ranks a page lower. Loop-written
  * pages and rollups lose a close call to a page the owner wrote.
  */
 const MACHINE_EXHAUST_WEIGHT = 0.5;
 const MACHINE_EXHAUST_SQL = `(search_docs.scope = 'canon' AND (${machineOriginSql("search_docs.path")} OR search_docs.page_type = 'rollup'))`;
-const ADJUSTED_RANK_SQL = `${RANK_SQL} * CASE WHEN ${MACHINE_EXHAUST_SQL} THEN ${MACHINE_EXHAUST_WEIGHT} ELSE 1.0 END`;
+
+interface RankSpec {
+  sql: string;
+  adjustedSql: string;
+  bindings: string[];
+}
+
+function columnSpanCountSql(
+  colSql: string,
+  terms: readonly string[],
+): { sql: string; bindings: string[] } {
+  if (terms.length === 0) return { sql: "0.0", bindings: [] };
+  const parts: string[] = [];
+  const bindings: string[] = [];
+  for (const term of terms) {
+    const lower = term.toLowerCase();
+    const cpLen = Array.from(lower).length;
+    if (cpLen === 0) continue;
+    if (ASCII_ONLY.test(term) || term === lower) {
+      parts.push(`((length(${colSql}) - length(replace(lower(${colSql}), ?, ''))) / ${cpLen}.0)`);
+      bindings.push(lower);
+    } else {
+      parts.push(
+        `((length(${colSql}) - length(replace(replace(lower(${colSql}), ?, ''), ?, ''))) / ${cpLen}.0)`,
+      );
+      bindings.push(term, lower);
+    }
+  }
+  return parts.length === 0
+    ? { sql: "0.0", bindings: [] }
+    : { sql: parts.join(" + "), bindings };
+}
+
+function buildRankSpec(terms: readonly string[]): RankSpec {
+  const titleCount = columnSpanCountSql("search_docs.title", terms);
+  const bodySlice = `substr(search_docs.body, 1, ${BODY_RANK_PREFIX_CHARS})`;
+  const bodyCount = columnSpanCountSql(bodySlice, terms);
+  // Every candidate already matched FTS5; clamping the weighted frequency to
+  // 0.5 (= frequency(1)) guarantees diacritic-folded or deep-body matches with
+  // 0 ASCII prefix hits keep a strictly negative rank without repeating titleCount.
+  const sql = `-max(4.0 * (${frequency(titleCount.sql)}) + (${frequency(bodyCount.sql)}), 0.5) / (1000.0 + min(length(search_docs.body), 1000))`;
+  const adjustedSql = `${sql} * CASE WHEN ${MACHINE_EXHAUST_SQL} THEN ${MACHINE_EXHAUST_WEIGHT} ELSE 1.0 END`;
+  return {
+    sql,
+    adjustedSql,
+    bindings: [...titleCount.bindings, ...bodyCount.bindings],
+  };
+}
+
+function literalRankTerms(parsed: readonly { value: string; prefix: boolean }[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const { value } of parsed) {
+    const key = value.toLowerCase();
+    if (key.length === 0 || seen.has(key)) continue;
+    seen.add(key);
+    out.push(value);
+    if (out.length >= MAX_RANK_TERMS) break;
+  }
+  return out;
+}
+
+function relaxedRankTerms(relaxed: RelaxedQuery): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const termExpr of relaxed.terms) {
+    const atoms: string[] = [];
+    for (const match of termExpr.matchAll(/"((?:[^"]|"")+)"/g)) {
+      const atom = match[1]!.replaceAll('""', '"');
+      if (atom.length > 0) atoms.push(atom);
+    }
+    atoms.sort((a, b) => a.length - b.length);
+    const minimal: string[] = [];
+    for (const atom of atoms) {
+      const lower = atom.toLowerCase();
+      if (minimal.some((shorter) => lower.startsWith(shorter.toLowerCase()))) continue;
+      minimal.push(atom);
+    }
+    for (const atom of minimal) {
+      const key = atom.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(atom);
+      if (out.length >= MAX_RANK_TERMS) return out;
+    }
+  }
+  return out;
+}
 
 interface SearchPlan {
   /** A WITH clause the relaxed query needs ahead of its SELECT, or empty. */
   head: string;
+  /** Bindings for `head`. */
+  headBindings: (string | number)[];
   tail: string | null;
-  /** Bindings for `head`, then for `tail`. */
-  bindings: (string | number)[];
+  /** Bindings for `tail`. */
+  tailBindings: (string | number)[];
+  /** Per-document zero-IDF-leak rank expression and its bindings. */
+  rankSql: string;
+  rankBindings: string[];
+  /** FTS5 MATCH query used for snippet generation on the final returned rows. */
+  snippetMatch: string;
   /** SQL for the hit's share of the query's terms; null for a literal match, which is 1. */
   coverage: string | null;
   relaxed: boolean;
   degraded: string[];
 }
 
-const EMPTY_PLAN = { head: "", tail: null, bindings: [], coverage: null, relaxed: false };
+const EMPTY_PLAN = {
+  head: "",
+  headBindings: [],
+  tail: null,
+  tailBindings: [],
+  rankSql: "0.0",
+  rankBindings: [],
+  snippetMatch: "",
+  coverage: null,
+  relaxed: false,
+};
 
 /** Names a relaxed search's outcome from the rows it produced. */
 function relaxedOutcome(plan: SearchPlan, rows: number, skip: number): string[] {
@@ -160,14 +271,18 @@ function sanitizeToken(raw: string): { value: string; prefix: boolean } | null {
   return { value, prefix };
 }
 
-export function toFtsQuery(raw: string): string {
+function parseTokens(raw: string): { value: string; prefix: boolean }[] {
   return tokens(raw)
     .map(sanitizeToken)
-    .filter((token): token is { value: string; prefix: boolean } => token !== null)
-    .map(({ value, prefix }) =>
-      `"${value.replaceAll('"', '""')}"${prefix ? "*" : ""}`,
-    )
-    .join(" ");
+    .filter((token): token is { value: string; prefix: boolean } => token !== null);
+}
+
+function formatFtsToken({ value, prefix }: { value: string; prefix: boolean }): string {
+  return `"${value.replaceAll('"', '""')}"${prefix ? "*" : ""}`;
+}
+
+export function toFtsQuery(raw: string): string {
+  return parseTokens(raw).map(formatFtsToken).join(" ");
 }
 
 function validLimit(limit: number): number {
@@ -224,7 +339,8 @@ function searchPlan(
   canonPaths?: readonly string[],
   windows = 1,
 ): SearchPlan {
-  const ftsQuery = toFtsQuery(validQueryText(query));
+  const parsedTokens = parseTokens(validQueryText(query));
+  const ftsQuery = parsedTokens.map(formatFtsToken).join(" ");
   const degraded: string[] = [];
   if (ftsQuery.length === 0) {
     return { ...EMPTY_PLAN, degraded: ["query-empty"] };
@@ -249,120 +365,129 @@ function searchPlan(
     return { ...EMPTY_PLAN, degraded: [...degraded, "index-degraded"] };
   }
 
-  const clauses: string[] = [];
-  const bindings: (string | number)[] = [];
+  const sharedClauses: string[] = [];
+  const sharedBindings: (string | number)[] = [];
+  const canonClauses: string[] = [];
+  const canonBindings: (string | number)[] = [];
+  const ledgerClauses: string[] = [];
+  const ledgerBindings: (string | number)[] = [];
+
   if (opts.selection !== undefined) {
     const selected = selectedEventSql(opts.selection);
-    clauses.push(`(search_docs.scope<>'ledger' OR EXISTS(SELECT 1 FROM events WHERE events.event_id=CASE WHEN search_docs.doc_id LIKE 'event:%' THEN substr(search_docs.doc_id,7) ELSE search_docs.doc_id END AND ${selected.sql}))`);
-    bindings.push(...selected.bindings);
+    ledgerClauses.push(`(search_docs.scope<>'ledger' OR EXISTS(SELECT 1 FROM events WHERE events.event_id=CASE WHEN search_docs.doc_id LIKE 'event:%' THEN substr(search_docs.doc_id,7) ELSE search_docs.doc_id END AND ${selected.sql}))`);
+    ledgerBindings.push(...selected.bindings);
   }
   const heldPaths = canonIds === undefined && canonPaths === undefined ? [...readDerivedHolds(db).paths] : [];
   if (heldPaths.length > 0) {
-    clauses.push(
+    canonClauses.push(
       `(search_docs.scope != 'canon' OR path NOT IN (${placeholders(heldPaths.length)}))`,
     );
-    bindings.push(...heldPaths);
+    canonBindings.push(...heldPaths);
   }
   if (opts.scope !== undefined && opts.scope !== "all") {
-    clauses.push("scope = ?");
-    bindings.push(opts.scope);
+    sharedClauses.push("scope = ?");
+    sharedBindings.push(opts.scope);
   }
   if (ceiling !== null) {
-    clauses.push(ceilingSql("search_docs.sensitivity"));
-    bindings.push(ceiling);
+    sharedClauses.push(ceilingSql("search_docs.sensitivity"));
+    sharedBindings.push(ceiling);
   }
   if (canonIds !== undefined) {
     if (canonIds.length === 0) {
-      clauses.push("search_docs.scope != 'canon'");
+      canonClauses.push("search_docs.scope != 'canon'");
     } else if (canonIds.length <= 500) {
-      clauses.push(`(search_docs.scope != 'canon' OR search_docs.doc_id IN (${placeholders(canonIds.length)}))`);
-      bindings.push(...canonIds);
+      canonClauses.push(`(search_docs.scope != 'canon' OR search_docs.doc_id IN (${placeholders(canonIds.length)}))`);
+      canonBindings.push(...canonIds);
     } else {
-      clauses.push(`(search_docs.scope != 'canon' OR search_docs.doc_id IN (SELECT value FROM json_each(?)))`);
-      bindings.push(JSON.stringify(canonIds));
+      canonClauses.push(`(search_docs.scope != 'canon' OR search_docs.doc_id IN (SELECT value FROM json_each(?)))`);
+      canonBindings.push(JSON.stringify(canonIds));
     }
   }
   if (types !== undefined) {
-    clauses.push(`page_type IN (${placeholders(types.length)})`);
-    bindings.push(...types);
+    sharedClauses.push(`page_type IN (${placeholders(types.length)})`);
+    sharedBindings.push(...types);
   }
   if (opts.since !== undefined || opts.until !== undefined) {
     // Canon pages have no occurrence-time contract; never bypass a time bound.
-    clauses.push("search_docs.scope = 'ledger'");
+    sharedClauses.push("search_docs.scope = 'ledger'");
     if (opts.scope !== "ledger") degraded.push("canon-time-scope-unsupported");
   }
   if (opts.since !== undefined) {
-    clauses.push(`${OCCURRED_AT_PAIR} >= (?, ?)`);
-    bindings.push(...instantBoundPair(opts.since, "search since"));
+    sharedClauses.push(`${OCCURRED_AT_PAIR} >= (?, ?)`);
+    sharedBindings.push(...instantBoundPair(opts.since, "search since"));
   }
   if (opts.until !== undefined) {
-    clauses.push(`${OCCURRED_AT_PAIR} < (?, ?)`);
-    bindings.push(...instantBoundPair(opts.until, "search until"));
+    sharedClauses.push(`${OCCURRED_AT_PAIR} < (?, ?)`);
+    sharedBindings.push(...instantBoundPair(opts.until, "search until"));
   }
   if (subjects !== undefined) {
-    clauses.push(`EXISTS (
+    sharedClauses.push(`EXISTS (
       SELECT 1 FROM json_each(search_docs.subjects)
       WHERE value IN (${placeholders(subjects.length)})
     )`);
-    bindings.push(...subjects);
+    sharedBindings.push(...subjects);
   }
   if (excludePaths !== undefined && excludePaths.length > 0) {
-    clauses.push(`path NOT IN (${placeholders(excludePaths.length)})`);
-    bindings.push(...excludePaths);
+    sharedClauses.push(`path NOT IN (${placeholders(excludePaths.length)})`);
+    sharedBindings.push(...excludePaths);
   }
   if (canonPaths !== undefined) {
     if (canonPaths.length === 0) {
-      clauses.push("search_docs.scope != 'canon'");
+      canonClauses.push("search_docs.scope != 'canon'");
     } else if (canonPaths.length <= 500) {
-      clauses.push(`(search_docs.scope != 'canon' OR path IN (${placeholders(canonPaths.length)}))`);
-      bindings.push(...canonPaths);
+      canonClauses.push(`(search_docs.scope != 'canon' OR path IN (${placeholders(canonPaths.length)}))`);
+      canonBindings.push(...canonPaths);
     } else {
-      clauses.push("(search_docs.scope != 'canon' OR path IN (SELECT value FROM json_each(?)))");
-      bindings.push(JSON.stringify(canonPaths));
+      canonClauses.push("(search_docs.scope != 'canon' OR path IN (SELECT value FROM json_each(?)))");
+      canonBindings.push(JSON.stringify(canonPaths));
     }
   }
   const eventIdExpr = `CASE WHEN search_docs.doc_id LIKE 'event:%' THEN substr(search_docs.doc_id, 7) ELSE search_docs.doc_id END`;
-  const ledgerSourcePredicate = source === undefined ? null : sourceServingSql(db, source, ceiling);
+  const ledgerSourcePredicate =
+    opts.scope !== "canon" && source !== undefined ? sourceServingSql(db, source, ceiling) : null;
   // A standalone floor projection can be queried without a ledger. Serving
   // still requires live ledger evidence; when it is present, choose the
   // reader's current source version before counting or limiting matches.
-  const currentVersionPredicate =
+  const versionScope =
     opts.scope !== "canon" && tableExists(db, "events")
-      ? currentVersionSql(db, {
+      ? {
           ceiling,
           ...(types === undefined ? {} : { types }),
           ...(subjects === undefined ? {} : { subjects }),
           ...(opts.since === undefined ? {} : { since: opts.since }),
           ...(opts.until === undefined ? {} : { until: opts.until }),
           ...(source === undefined ? {} : { source }),
-        })
+        }
       : null;
 
-  if (ledgerSourcePredicate !== null && currentVersionPredicate !== null) {
+  if (ledgerSourcePredicate !== null && versionScope !== null) {
+    const currentVersionPredicate = currentVersionSql(db, versionScope);
     // Combine source authorization and current-version check into one events lookup.
-    clauses.push(`(search_docs.scope != 'ledger' OR EXISTS (
+    ledgerClauses.push(`(search_docs.scope != 'ledger' OR EXISTS (
       SELECT 1 FROM events
        WHERE events.event_id = ${eventIdExpr}
          AND ${ledgerSourcePredicate.sql}
          AND ${currentVersionPredicate.sql}
     ))`);
-    bindings.push(...ledgerSourcePredicate.bindings, ...currentVersionPredicate.bindings);
+    ledgerBindings.push(...ledgerSourcePredicate.bindings, ...currentVersionPredicate.bindings);
   } else {
     if (ledgerSourcePredicate !== null) {
       // Ledger rows correlate to events so LIMIT counts authorized identities.
       // Canon live provenance is vault-admitted, not an FTS primitive.
-      clauses.push(`(search_docs.scope != 'ledger' OR EXISTS (
+      ledgerClauses.push(`(search_docs.scope != 'ledger' OR EXISTS (
         SELECT 1 FROM events
          WHERE events.event_id = ${eventIdExpr}
            AND ${ledgerSourcePredicate.sql}
       ))`);
-      bindings.push(...ledgerSourcePredicate.bindings);
+      ledgerBindings.push(...ledgerSourcePredicate.bindings);
     }
-    if (currentVersionPredicate !== null) {
-      clauses.push(`(search_docs.scope != 'ledger' OR NOT EXISTS (
-        SELECT 1 FROM events WHERE events.event_id = ${eventIdExpr} AND NOT (${currentVersionPredicate.sql})
+    if (versionScope !== null) {
+      const laterCond = laterVersionConditions(db, versionScope);
+      ledgerClauses.push(`(search_docs.scope != 'ledger' OR NOT EXISTS (
+        SELECT 1 FROM events JOIN events AS later ON ${laterCond.sql}
+         WHERE events.event_id = ${eventIdExpr}
       ))`);
-      bindings.push(...currentVersionPredicate.bindings);
+      ledgerBindings.push(...laterCond.bindings);
     }
   }
   if (source !== undefined) {
@@ -371,22 +496,27 @@ function searchPlan(
       // Filter classes before the ranked window, so hidden canon does not
       // consume candidate slots. Snapshot authorization still verifies bytes.
       if (denied.includes("credential") && tableExists(db, "canon_page_classes")) {
-        clauses.push(`(search_docs.scope != 'canon' OR NOT EXISTS (
+        canonClauses.push(`(search_docs.scope != 'canon' OR NOT EXISTS (
           SELECT 1 FROM canon_page_classes pc WHERE pc.credential=1
             AND (search_docs.doc_id=pc.page_id OR search_docs.doc_id='page:' || pc.page_id)
         ))`);
       }
       if (tableExists(db, "event_classes")) {
-        clauses.push(`(search_docs.scope != 'canon' OR NOT EXISTS (
+        canonClauses.push(`(search_docs.scope != 'canon' OR NOT EXISTS (
           SELECT 1 FROM json_each(search_docs.provenance) src JOIN event_classes ec
             ON ec.event_id=CASE WHEN src.value LIKE 'event:%' THEN substr(src.value, 7) ELSE src.value END
            WHERE ec.class IN (${placeholders(denied.length)})
         ))`);
-        bindings.push(...denied);
+        canonBindings.push(...denied);
       }
     }
   }
+  const clauses = [...sharedClauses, ...canonClauses, ...ledgerClauses];
+  const bindings = [...sharedBindings, ...canonBindings, ...ledgerBindings];
   const filters = clauses.map((clause) => ` AND ${clause}`).join("");
+  const canonOnlyClauses = [...sharedClauses, ...canonClauses];
+  const canonOnlyBindings = [...sharedBindings, ...canonBindings];
+  const canonOnlyFilters = canonOnlyClauses.map((clause) => ` AND ${clause}`).join("");
 
   // A question that finds almost nothing literally is retried as its content
   // words; an unanswerable one then matches nothing instead of everything.
@@ -413,28 +543,166 @@ function searchPlan(
     relaxed !== null && relaxed.coherence !== null ? [relaxed.coherence] : [];
 
   // An exact title keeps its boost even when a question takes the relaxed path.
+  const rank = buildRankSpec(
+    relaxed === null ? literalRankTerms(parsedTokens) : relaxedRankTerms(relaxed),
+  );
   const order = ["CASE WHEN trim(search_docs.title) = ? COLLATE NOCASE THEN 0 ELSE 1 END"];
-  const orderBindings = [query.trim()];
+  const orderBindings: (string | number)[] = [query.trim()];
   if (relaxed !== null) order.push("covered.terms DESC");
-  order.push(ADJUSTED_RANK_SQL, "scope", "doc_id");
+  order.push(rank.adjustedSql, "scope", "doc_id");
+  orderBindings.push(...rank.bindings);
 
-  const covered = relaxed === null ? null : coverageCte(relaxed);
-  const tailBindings = [
-    relaxed === null ? ftsQuery : relaxed.fts,
-    ...bindings,
-    ...coherenceBindings,
-    ...orderBindings,
-    limit * windows,
-    ...(skip === 0 ? [] : [skip]),
-  ];
+  if (relaxed !== null) {
+    const covered = coverageCte(relaxed);
+    return {
+      head: covered.sql,
+      headBindings: covered.bindings,
+      tail: `FROM search_docs JOIN covered ON covered.id = search_docs.rowid WHERE 1=1${filters}${coherenceFilter} ORDER BY ${order.join(", ")} LIMIT ?${skip === 0 ? "" : " OFFSET ?"}`,
+      tailBindings: [
+        ...bindings,
+        ...coherenceBindings,
+        ...orderBindings,
+        limit * windows,
+        ...(skip === 0 ? [] : [skip]),
+      ],
+      rankSql: rank.sql,
+      rankBindings: rank.bindings,
+      snippetMatch: relaxed.fts,
+      coverage: `covered.terms * 1.0 / ${relaxed.terms.length}`,
+      relaxed: true,
+      degraded,
+    };
+  }
+
+  const need = limit * windows + skip;
+  // Tiered rowid bounds consult global search_documents bounds, so only owner/unscoped
+  // queries may enter this fast path; scoped readers always use the single exact filtered
+  // FTS5 query below so hidden documents never alter their query shape or candidate window.
+  if (source?.owner !== false && need <= CANDIDATE_FAST_CAP) {
+    const ftsParts = parsedTokens.map(formatFtsToken);
+    const titleMatch =
+      ftsParts.length === 1
+        ? `title : ${ftsParts[0]}`
+        : `(${ftsQuery}) AND title : (${ftsParts.join(" OR ")})`;
+    const hasTimeBound = opts.since !== undefined || opts.until !== undefined;
+    const effectiveScope =
+      hasTimeBound || opts.scope === "ledger"
+        ? "ledger"
+        : opts.scope === "canon"
+          ? "canon"
+          : "all";
+    const hasSearchDocuments = tableExists(db, "search_documents");
+    const canonBounds =
+      effectiveScope !== "ledger" && hasSearchDocuments
+        ? db
+            .query<{ lo: number | null; hi: number | null; max_all: number | null }, []>(
+              "SELECT min(rowid) AS lo, max(rowid) AS hi, (SELECT max(rowid) FROM search_documents) AS max_all FROM search_documents WHERE scope = 'canon'",
+            )
+            .get()
+        : null;
+
+    const tiers: string[] = [];
+    const tierBindings: (string | number)[] = [];
+    if (effectiveScope === "canon") {
+      tiers.push(
+        `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ?${canonOnlyFilters} ORDER BY rowid DESC LIMIT ${CANDIDATE_TITLE_CAP})`,
+      );
+      tierBindings.push(titleMatch, ...canonOnlyBindings);
+      if (canonBounds === null || canonBounds.max_all === null) {
+        // Standalone FTS fixture without search_documents rows.
+        tiers.push(
+          `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ?${canonOnlyFilters} ORDER BY rowid DESC LIMIT ${CANDIDATE_CANON_CAP})`,
+        );
+        tierBindings.push(ftsQuery, ...canonOnlyBindings);
+      } else {
+        if (canonBounds.lo !== null && canonBounds.hi !== null) {
+          tiers.push(
+            `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ? AND search_docs.rowid >= ? AND search_docs.rowid <= ?${canonOnlyFilters} ORDER BY rowid DESC LIMIT ${CANDIDATE_CANON_CAP})`,
+          );
+          tierBindings.push(ftsQuery, canonBounds.lo, canonBounds.hi, ...canonOnlyBindings);
+        }
+        // Catch any FTS row whose rowid drifted past search_documents (e.g. partial rebuilds).
+        tiers.push(
+          `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ? AND search_docs.rowid > ?${canonOnlyFilters} ORDER BY rowid DESC LIMIT ${CANDIDATE_CANON_CAP})`,
+        );
+        tierBindings.push(ftsQuery, canonBounds.max_all, ...canonOnlyBindings);
+      }
+    } else if (effectiveScope === "ledger") {
+      tiers.push(
+        `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ?${filters} ORDER BY rowid DESC LIMIT ${CANDIDATE_TITLE_CAP})`,
+        `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ?${filters} ORDER BY rowid DESC LIMIT ${CANDIDATE_GENERAL_CAP})`,
+      );
+      tierBindings.push(titleMatch, ...bindings, ftsQuery, ...bindings);
+    } else {
+      tiers.push(
+        `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ?${filters} ORDER BY rowid DESC LIMIT ${CANDIDATE_TITLE_CAP})`,
+      );
+      tierBindings.push(titleMatch, ...bindings);
+      if (canonBounds !== null && canonBounds.lo !== null && canonBounds.hi !== null) {
+        tiers.push(
+          `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ? AND search_docs.rowid >= ? AND search_docs.rowid <= ? AND search_docs.scope = 'canon'${canonOnlyFilters} ORDER BY rowid DESC LIMIT ${CANDIDATE_CANON_CAP})`,
+        );
+        tierBindings.push(ftsQuery, canonBounds.lo, canonBounds.hi, ...canonOnlyBindings);
+      }
+      if (canonBounds !== null && canonBounds.max_all !== null) {
+        tiers.push(
+          `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ? AND search_docs.rowid > ? AND search_docs.scope = 'canon'${canonOnlyFilters} ORDER BY rowid DESC LIMIT ${CANDIDATE_CANON_CAP})`,
+        );
+        tierBindings.push(ftsQuery, canonBounds.max_all, ...canonOnlyBindings);
+      }
+      tiers.push(
+        `SELECT rowid FROM (SELECT rowid FROM search_docs WHERE search_docs MATCH ?${filters} ORDER BY rowid DESC LIMIT ${CANDIDATE_GENERAL_CAP})`,
+      );
+      tierBindings.push(ftsQuery, ...bindings);
+    }
+
+    return {
+      head: "",
+      headBindings: [],
+      tail: `FROM search_docs WHERE search_docs.rowid IN (${tiers.join(" UNION ")}) ORDER BY ${order.join(", ")} LIMIT ?${skip === 0 ? "" : " OFFSET ?"}`,
+      tailBindings: [
+        ...tierBindings,
+        ...orderBindings,
+        limit * windows,
+        ...(skip === 0 ? [] : [skip]),
+      ],
+      rankSql: rank.sql,
+      rankBindings: rank.bindings,
+      snippetMatch: ftsQuery,
+      coverage: null,
+      relaxed: false,
+      degraded,
+    };
+  }
+
   return {
-    head: covered?.sql ?? "",
-    tail: `FROM search_docs${covered === null ? "" : " JOIN covered ON covered.id = search_docs.rowid"} WHERE search_docs MATCH ?${filters}${coherenceFilter} ORDER BY ${order.join(", ")} LIMIT ?${skip === 0 ? "" : " OFFSET ?"}`,
-    bindings: [...(covered?.bindings ?? []), ...tailBindings],
-    coverage: relaxed === null ? null : `covered.terms * 1.0 / ${relaxed.terms.length}`,
-    relaxed: relaxed !== null,
+    head: "",
+    headBindings: [],
+    tail: `FROM search_docs WHERE search_docs MATCH ?${filters} ORDER BY ${order.join(", ")} LIMIT ?${skip === 0 ? "" : " OFFSET ?"}`,
+    tailBindings: [
+      ftsQuery,
+      ...bindings,
+      ...orderBindings,
+      limit * windows,
+      ...(skip === 0 ? [] : [skip]),
+    ],
+    rankSql: rank.sql,
+    rankBindings: rank.bindings,
+    snippetMatch: ftsQuery,
+    coverage: null,
+    relaxed: false,
     degraded,
   };
+}
+
+interface RankedSearchRow extends Omit<SearchRow, "snippet" | "rank"> {
+  rowid: number;
+}
+
+interface SnippetAndRankRow {
+  rowid: number;
+  snippet: string;
+  rank: number;
 }
 
 export function searchResult(
@@ -447,8 +715,9 @@ export function searchResult(
   if (plan.tail === null) return { hits: [], degraded: plan.degraded };
 
   const rows = db
-    .query<SearchRow, (string | number)[]>(
+    .query<RankedSearchRow, (string | number)[]>(
       `${plan.head}SELECT
+         search_docs.rowid AS rowid,
          doc_id,
          scope,
          title,
@@ -460,18 +729,36 @@ export function searchResult(
          occurred_at,
          connector_id,
          subjects,
-         snippet(search_docs, 3, '[', ']', '…', 24) AS snippet,
-         ${RANK_SQL} AS rank,
          ${plan.coverage ?? "1.0"} AS coverage
        ${plan.tail}`,
     )
-    .all(...plan.bindings);
+    .all(...plan.headBindings, ...plan.tailBindings);
+
+  const metaByRowid = new Map<number, SnippetAndRankRow>();
+  if (rows.length > 0) {
+    const rowids = rows.map((row) => row.rowid);
+    const details = db
+      .query<SnippetAndRankRow, (string | number)[]>(
+        `SELECT rowid,
+                snippet(search_docs, 3, '[', ']', '…', 24) AS snippet,
+                ${plan.rankSql} AS rank
+           FROM search_docs
+          WHERE search_docs MATCH ? AND rowid IN (${placeholders(rowids.length)})`,
+      )
+      .all(...plan.rankBindings, plan.snippetMatch, ...rowids);
+    for (const detail of details) metaByRowid.set(detail.rowid, detail);
+  }
 
   return {
-    hits: rows.map((row) => ({
-      ...row,
-      subjects: JSON.parse(row.subjects) as string[],
-    })),
+    hits: rows.map(({ rowid, subjects, ...rest }) => {
+      const detail = metaByRowid.get(rowid);
+      return {
+        ...rest,
+        snippet: detail?.snippet ?? "",
+        rank: detail?.rank ?? 0,
+        subjects: JSON.parse(subjects) as string[],
+      };
+    }),
     degraded: [...new Set([...plan.degraded, ...relaxedOutcome(plan, rows.length, 0), ...(rows.length === 0 && isQuestionQuery(query) ? [NO_MATCH_LABEL] : [])])],
   };
 }
@@ -522,7 +809,7 @@ export function searchAuditCandidates(
     .query<AuditCandidate, (string | number)[]>(
       `${plan.head}SELECT doc_id, scope${plan.coverage === null ? "" : `, ${plan.coverage} AS coverage`} ${plan.tail}`,
     )
-    .all(...plan.bindings);
+    .all(...plan.headBindings, ...plan.tailBindings);
   return {
     candidates,
     degraded: [...plan.degraded, ...relaxedOutcome(plan, candidates.length, offset ?? 0)],

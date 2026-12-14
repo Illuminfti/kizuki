@@ -1,15 +1,15 @@
 import type { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { sha256Hex } from "../util/hash";
 import { isRfc3339 } from "../util/time";
 import { isPlainObject } from "../util/validate";
 import {
-  assertRegularStateFile,
   fsyncDirectory,
   isCoreUlid,
   MAX_CONNECTION_STATE_BYTES,
   MAX_JOURNAL_BYTES,
+  readRegularStateFile,
 } from "./connection-state-files";
 import type { ConnectedAtRow } from "./connection-state-rows";
 import { LedgerError } from "./connections";
@@ -92,15 +92,16 @@ export function quarantineJournal(directory: string, name: string): string {
  */
 function verifyCommittedState(directory: string, journal: SwapJournal): void {
   const finalPath = join(directory, journal.final_name);
-  const stats = assertRegularStateFile(finalPath, directory);
-  if (stats.size !== journal.final_bytes) {
+  const bytes = readRegularStateFile(
+    finalPath,
+    directory,
+    MAX_CONNECTION_STATE_BYTES,
+    "committed connection state exceeds maximum size",
+  );
+  if (bytes.byteLength !== journal.final_bytes) {
     throw new LedgerError("committed connection state size does not match the journal");
   }
-  if (stats.size > MAX_CONNECTION_STATE_BYTES) {
-    throw new LedgerError("committed connection state exceeds maximum size");
-  }
-  const bytes = readFileSync(finalPath);
-  if (bytes.byteLength !== journal.final_bytes || sha256Hex(bytes) !== journal.final_sha256) {
+  if (sha256Hex(bytes) !== journal.final_sha256) {
     throw new LedgerError("committed connection state hash does not match the journal");
   }
 }
@@ -109,11 +110,13 @@ export function repairSwap(db: Database, directory: string, name: string): void 
   const journalPath = join(directory, name);
   let journal: SwapJournal;
   try {
-    const stats = assertRegularStateFile(journalPath, directory);
-    if (stats.size > MAX_JOURNAL_BYTES) {
-      throw new LedgerError("connection state swap journal exceeds maximum size");
-    }
-    journal = decodeSwapJournal(JSON.parse(readFileSync(journalPath, "utf8")));
+    const rawBytes = readRegularStateFile(
+      journalPath,
+      directory,
+      MAX_JOURNAL_BYTES,
+      "connection state swap journal exceeds maximum size",
+    );
+    journal = decodeSwapJournal(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBytes)));
   } catch (error) {
     if (error instanceof LedgerError) throw error;
     throw new LedgerError("connection state swap journal is unreadable");

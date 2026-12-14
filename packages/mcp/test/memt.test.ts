@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -212,7 +212,7 @@ describe("MemT-1.0 MCP tools & context_packet integration", () => {
     const engine = createMemtEngine(running.vaultPath);
     cleanups.push(() => engine.close());
 
-    engine.experiences.recordExperience({
+    const { experience } = engine.experiences.recordExperience({
       domain: "kettle-ops",
       scope_key: "ada",
       sensitivity: "public",
@@ -226,18 +226,35 @@ describe("MemT-1.0 MCP tools & context_packet integration", () => {
     const snapDir = defaultMemtSnapshotDir(running.vaultPath);
     mkdirSync(snapDir, { recursive: true, mode: 0o700 });
     const snapBytes = buildMinimalSafetensorsBuffer({ identity: "sha-test-1" });
-    writeFileSync(join(snapDir, "ops.safetensors"), snapBytes);
-    engine.snapshots.registerSnapshot({
-      partition_key: "ops-clean",
-      sensitivity_ceiling: "public",
-      source_ids: [running.eventId],
-      snapshot_name: "ops.safetensors",
-      identity_sha256: "sha-test-1",
-      event_watermark: "2026-03-01T00:00:00Z",
-      taint_state: "clean",
-    });
+    const output = engine.snapshots.stageExport("ops-clean", snapDir, "ops.safetensors");
+    let committed = false;
+    try {
+      writeFileSync(output.stagedPath, snapBytes, { mode: 0o600 });
+      const { digest } = output.validate("sha-test-1");
+      const record = engine.snapshots.registerSnapshot({
+        partition_key: "ops-clean",
+        sensitivity_ceiling: "public",
+        source_ids: [running.eventId],
+        snapshot_name: "ops.safetensors",
+        identity_sha256: "sha-test-1",
+        event_watermark: "2026-03-01T00:00:00Z",
+        taint_state: "clean",
+      });
+      expect(engine.experiences.markInternalized([experience.id], record.snapshot_name)).toBe(1);
+      output.publish(record, digest, engine.snapshots.memberDigest(record.snapshot_name));
+      committed = true;
+    } finally { output.finish(committed); }
 
     const personalClient = await connectWithMemt(running.agent("reader-personal"), engine);
+
+    // Registration and a valid file alone cannot prove the training inputs.
+    const receipt = join(snapDir, "ops.safetensors.proof");
+    renameSync(receipt, receipt + ".held");
+    const unsigned = payloadOf(await call(personalClient, "memt_snapshot", {
+      action: "check", partition_key: "ops-clean",
+    }));
+    expect(unsigned).toMatchObject({ loadable: false, code: "stale" });
+    renameSync(receipt + ".held", receipt);
 
     const checkClean = payloadOf(
       await call(personalClient, "memt_snapshot", {
@@ -319,4 +336,34 @@ describe("MemT-1.0 MCP tools & context_packet integration", () => {
     expect(isolatedRec["deduplicated"]).toBe(false);
     expect((isolatedRec["experience"] as { sensitivity: string }).sensitivity).toBe("personal");
   });
+});
+
+test("broad MCP reads omit experiments and explicit recall respects project and ceiling", async () => {
+  const running = live();
+  const owner = await connectWithMemt(running.owner());
+  const personal = await connectWithMemt(running.agent("reader-personal"));
+  const domain = "harness-sim";
+  const scope_key = "sim-one";
+  const query = "synthscopefixture";
+  for (const [scope, marker] of [["sim-one", "only-first"], ["sim-two", "only-second"]] as const) {
+    const saved = await call(owner, "memt_experience", {
+      action: "record", domain, scope_key: scope, sensitivity: "private",
+      condition: query, recommendation: marker, verification: "checked fixture", citations: [running.eventId],
+    });
+    expect(saved.isError).toBeUndefined();
+  }
+  for (const tool of ["memt_experience", "memt_recall"] as const) {
+    const args = tool === "memt_experience" ? { action: "search", query } : { query, scope: "all" };
+    const read = async (client: Client, extra: Record<string, unknown> = {}) => {
+      const result = await call(client, tool, { ...args, ...extra });
+      expect(result.isError).toBeUndefined();
+      return JSON.stringify(payloadOf(result));
+    };
+    expect(await read(owner)).not.toContain("only-");
+    expect(await read(owner, { domain })).not.toContain("only-");
+    expect(await read(personal, { domain, scope_key })).not.toContain("only-");
+    const scoped = await read(owner, { domain, scope_key });
+    expect(scoped).toContain("only-first");
+    expect(scoped).not.toContain("only-second");
+  }
 });

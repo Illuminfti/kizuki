@@ -46,12 +46,42 @@ export function citedSources(
   // claim on the page rests on it, so a later deletion of the record still
   // finds the page.
   const evidence = new Set([...incoming, ...retained].flatMap((claim) => claim.provenance));
+  const nonLivePrior: string[] = [];
   const successors: string[] = [];
   for (const id of prior) {
     const event = eventIdFromReference(id);
     const current = returned.get(event);
-    if (!livePrior.has(event) && current === undefined) chosen.add(id);
+    if (!livePrior.has(event) && current === undefined) {
+      chosen.add(id);
+      nonLivePrior.push(id);
+    }
     if (current !== undefined && evidence.has(current)) { chosen.add(current); successors.push(current); }
+  }
+  // When per-claim representatives alone exceed the page cap (e.g. a high-volume
+  // page with >100 retained claims across many timestamps), consolidate live
+  // representatives at the page level. The canon gate evaluates a page's cited
+  // events as one set (every source/grant/fields, origin, class, and overall
+  // earliest/latest occurred_at), while non-live claims and ended prior sources
+  // remain cited so inadmissibility stays visible. Full claim provenance stays
+  // intact in the ledger.
+  if (chosen.size > MAX_FRONTMATTER_ARRAY_ITEMS) {
+    const consolidated = new Set<string>([...nonLivePrior, ...successors]);
+    for (const cite of [...kept, ...own]) {
+      if (!cite.live && cite.required.length > 0) consolidated.add(cite.required[0]!);
+    }
+    const allLiveOrdered = [
+      ...new Set([
+        ...prior.map(eventIdFromReference).filter((id) => evidence.has(id)),
+        ...successors,
+        ...incoming.flatMap((claim) => claim.provenance),
+        ...retained.flatMap((claim) => claim.provenance),
+      ]),
+    ];
+    for (const id of gateRepresentatives(db, allLiveOrdered)) consolidated.add(id);
+    if (consolidated.size < chosen.size) {
+      chosen.clear();
+      for (const id of consolidated) chosen.add(id);
+    }
   }
   for (const id of [
     ...prior.filter((id) => livePrior.has(eventIdFromReference(id))),
@@ -66,6 +96,7 @@ export function citedSources(
       ...successors,
       ...own.flatMap((cite) => [...cite.ids, ...cite.required]),
       ...kept.flatMap((cite) => cite.required),
+      ...chosen,
     ]),
   ].filter((id) => chosen.has(id));
 }

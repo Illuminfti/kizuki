@@ -22,6 +22,7 @@ export function claimReadSql(
   db: Database,
   scope: ClaimReadScope,
   alias = "claims",
+  bulk = false,
 ): { sql: string; bindings: (string | number)[] } {
   const { grant, source: sourceScope } = scope;
   const clauses = [
@@ -57,7 +58,7 @@ export function claimReadSql(
     clauses.push(`${instantPairSql("claims.valid_from")} <= (?,?)`);
     bindings.push(...instantBoundPair(grant.until, "until"));
   }
-  const source = sourceServingSql(db, { ...sourceScope, deny_classes: denyClassesOf(grant) }, SENSITIVITY_ORDER[grant.ceiling]);
+  const source = sourceServingSql(db, { ...sourceScope, bulk, deny_classes: denyClassesOf(grant) }, SENSITIVITY_ORDER[grant.ceiling]);
   // The CASE keeps malformed hidden JSON out of json_each, regardless of
   // SQLite's choice of predicate evaluation order.
   const provenance = "CASE WHEN json_valid(claims.provenance) THEN claims.provenance ELSE '[]' END";

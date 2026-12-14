@@ -81,6 +81,36 @@ test("an unknown query contract is refused and audited even when the index is st
   } finally { db.close(); }
 });
 
+test("v2 text warns about the same unavailable retrieval as the structured response", async () => {
+  const { openConfiguredRetrieval } = await import("../src/retrieval-runtime");
+  const f = tempVault();
+  const imported = runCli(f.env, "import", "markdown-folder", "--source", f.notes, ...fixtureConsent(f.root));
+  expect(imported.exitCode, imported.stderr).toBe(0);
+  const query = ["query", "Acme", "--scope", "ledger", "--response-contract"];
+  const clean = runCli(f.env, ...query, V2);
+  expect(clean.exitCode, clean.stderr).toBe(0);
+  expect(clean.stderr).not.toContain("retrieval_unavailable");
+  writeFileSync(join(f.vault, ".kizuki/serve.toml"), '[ports]\nretrieval="kizuki.retrieval.embedded-pg"\n');
+  const held = await openConfiguredRetrieval(f.vault);
+  try {
+    expect(held).toBeDefined();
+    const legacy = runCli(f.env, ...query, V1);
+    expect(legacy.exitCode, legacy.stderr).toBe(0);
+    expect(legacy.stderr).toContain("retrieval-unavailable");
+    const structured = runCli(f.env, ...query, V2, "--json");
+    expect(structured.exitCode, structured.stderr).toBe(0);
+    const { result } = JSON.parse(structured.stdout);
+    expect(result.schema).toBe(V2);
+    expect(result.data.gaps).toContain("retrieval_unavailable");
+    const text = runCli(f.env, ...query, V2);
+    expect(text.exitCode, text.stderr).toBe(0);
+    expect(text.stdout).toContain("ada met grace at the acme library");
+    expect(text.stdout).toContain(result.quoted[0].text);
+    expect((await held!.health()).status).toBe("ready");
+    expect(text.stderr).toContain("retrieval_unavailable");
+  } finally { await held?.close(); }
+});
+
 test("v2 queries preserve bounded excerpts and explicit full-text reads", () => {
   const setup = tempVault();
   writeFileSync(join(setup.notes, "long.md"), `zqxenvexcerpt ${"filler word ".repeat(500)}\n`);

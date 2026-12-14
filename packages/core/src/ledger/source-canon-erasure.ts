@@ -1,12 +1,14 @@
 import {
   closeSync,
+  constants,
   existsSync,
   fsyncSync,
   lstatSync,
   openSync,
   readFileSync,
   renameSync,
-  writeFileSync,
+  rmSync,
+  writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { assertReceiptPaths } from "../canon/paths";
@@ -320,19 +322,45 @@ export function eraseSourceCanon(
       return false;
     }
     const temp = join(dirname(log), `.source-erasure-${ulid()}.tmp`);
-    writeFileSync(temp, lines.join("\n"), { flag: "wx", mode: 0o600 });
-    let fd = openSync(temp, "r");
+    const payload = new TextEncoder().encode(lines.join("\n"));
+    const fd = openSync(
+      temp,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600,
+    );
     try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+      try {
+        let offset = 0;
+        while (offset < payload.byteLength) {
+          const written = writeSync(
+            fd,
+            payload,
+            offset,
+            payload.byteLength - offset,
+          );
+          if (written <= 0) {
+            throw new Error("source erasure log write made no progress");
+          }
+          offset += written;
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(temp, log);
+    } catch (error) {
+      try {
+        rmSync(temp, { force: true });
+      } catch {
+        /* best-effort temp cleanup */
+      }
+      throw error;
     }
-    renameSync(temp, log);
-    fd = openSync(dirname(log), "r");
+    const dirFd = openSync(dirname(log), "r");
     try {
-      fsyncSync(fd);
+      fsyncSync(dirFd);
     } finally {
-      closeSync(fd);
+      closeSync(dirFd);
     }
   }
   db.transaction(() => {

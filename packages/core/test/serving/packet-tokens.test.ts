@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Tiktoken } from "js-tiktoken/lite";
 import ranks from "js-tiktoken/ranks/cl100k_base";
 import { serveContextPacket } from "../../src/serving/packet";
+import { fitPlainHistory } from "../../src/serving/task-eval";
 import { packetPrefix, packetTokens } from "../../src/serving/packet-tokenizer";
 import { rebuildDerived } from "../../src/derived";
 import { ServeError } from "../../src/serving/types";
@@ -146,3 +147,67 @@ test("cached segment counting and prefix truncation match js-tiktoken exactly", 
     }
   }
 });
+
+test("rank collisions and partial UTF-8 prefixes match the pinned byte vocabulary", () => {
+  // The first four examples share a three-byte head and length. One is not a rank.
+  for (const value of [
+    " the", " tho", " thx", " thr", " the thx thr tho", " ".repeat(128), " ".repeat(129),
+    "\uFEFFfirst\uFEFF second", "a\u0000b\u0000c", "\uD800x\uDC00", "e\u0301\u0308👩🏽‍💻中",
+    "🪿\n한글\r\nभारत <|endoftext|>",
+  ]) {
+    const expected = encoding.encode(value, [], []);
+    expect(packetTokens(value)).toBe(expected.length);
+    for (let budget = 1; budget < expected.length; budget++) {
+      expect(packetPrefix(value, budget)).toBe(encoding.decode(expected.slice(0, budget)));
+    }
+    expect(packetPrefix(value, expected.length)).toBe(value);
+  }
+});
+
+test("incremental counts reuse only a matching prefix at a safe line boundary", () => {
+  const endings = ["\n", "\r\n", "\n\r\n", "\u2003\n"];
+  const suffixes = ["A", "B\n", "!\r\n", "\u0301x", "\u00A0a", "\u2003e\u0301", "\t\r\n", "\rX", "👩🏽‍💻"];
+  // Cross the exact-cache limit with equal-length prefixes whose token counts differ.
+  for (let i = 0; i < 70; i++) {
+    const ending = endings[i % endings.length]!;
+    const suffix = suffixes[i % suffixes.length]!;
+    const a = `header ${i}\n the${ending}`;
+    const b = `header ${i}\n thx${ending}`;
+    for (const value of [a, b, a + suffix, b + suffix]) {
+      expect(packetTokens(value)).toBe(count(value));
+    }
+  }
+});
+
+test("long interdependent merges follow the pinned leftmost tie break at and across block edges", () => {
+  const values = ["a","  ", "?\n", "𠮷", "é", "abc", "inheriting", "xYzz", "善意", "_", "\u0303",
+    "🪿🎋", "mnpqrSTU", "xA🧑🏽‍💻", "-+=/\\?."];
+  let seed = 0x4198;
+  const random = () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0);
+  const runs = values.flatMap(s => [127,128,129,257,511].map(n => s.repeat(Math.ceil(n/s.length)).slice(0,n)));
+  for (let n = 0; n < 36; n++) {
+    const alphabet = ["aabbbbbaaa", "abczQFWrvUI", "!$@#-_=+", "忍耐見守"][n%4]!;
+    runs.push(Array.from({length: 100 + random()%311}, () => alphabet[random()%alphabet.length]!).join(""));
+  }
+  for (const value of runs) {
+    const reference = encoding.encode(value, [], []);
+    expect(packetTokens(value)).toBe(reference.length);
+    for (const budget of new Set([1, 2, 7, 8, 9, 15, 16, 17, Math.floor(reference.length/2), reference.length-1])) {
+      if (budget <= 0 || budget >= reference.length) continue;
+      expect(packetPrefix(value, budget)).toBe(encoding.decode(reference.slice(0, budget)));
+    }
+  }
+});
+
+for (const budget of [50,120,450,1000,2000]) {
+  test("plain history counts its decoded prefix against the budget " + budget, () => {
+    const body = "123".repeat(budget - 1);
+    const input = body + "\u043e\u0400";
+    expect(packetTokens(packetPrefix(input, budget))).toBe(budget + 1);
+    const fitted = fitPlainHistory(input, budget);
+    expect(packetTokens(fitted)).toBeLessThanOrEqual(budget);
+    expect(fitted.startsWith(body)).toBeTrue();
+    expect(fitPlainHistory(body, budget)).toBe(body);
+    expect(fitPlainHistory("水 🌔", budget)).toBe("水 🌔");
+  });
+}

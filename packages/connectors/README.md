@@ -402,10 +402,9 @@ archive importer above does not supply that qualification.
 - Live sync of WhatsApp, Pocket, or Omnivore. There is no sanctioned personal
   API for any of the three: the first has none for personal history, and the
   other two are closed services.
-- WHOOP. `@kizuki/connector-whoop` exists as a synthetic-tested component and
-  is not registered here. Native enrollment, live-account qualification, and
-  provider OAuth compatibility are unrun. Local desktop custody of a WHOOP
-  Client Secret is not sanctioned.
+- WHOOP. Not registered or shipped. Native enrollment, live-account
+  qualification, and provider OAuth compatibility are unrun, and local desktop
+  custody of a WHOOP Client Secret is not sanctioned.
 - The WhatsApp Business API, and Composio as an integration provider. Both were
   deferred by an explicit decision.
 - Reading zip archives, downloading or parsing media, and converting saved

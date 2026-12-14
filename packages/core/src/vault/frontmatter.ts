@@ -102,6 +102,14 @@ function parseInlineArray(raw: string, key: string): string[] {
   }
   const inner = raw.slice(1, -1).trim();
   if (inner.length === 0) return [];
+  // The writer emits flat JSON arrays of strings. Keep the line parser
+  // for hand-edited syntax, mixed items, diagnostics and nested inputs.
+  if (raw.length <= 65_536 && inner[0] === '"' && !inner.includes("[") && !inner.includes("{")) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.every(item => typeof item === "string")) return parsed;
+    } catch { /* The grammar below owns the error, including the field name. */ }
+  }
   return splitInlineArray(inner, key).map((item) => parseArrayItem(item, key));
 }
 
@@ -147,12 +155,13 @@ export function parseFrontmatter(markdown: string): VaultPage {
     if (Object.prototype.hasOwnProperty.call(data, key)) {
       throw new SyntaxError(`${key}: duplicate frontmatter key`);
     }
-    Object.defineProperty(data, key, {
-      value: parseValue(line.slice(separator + 1).trim(), key),
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
+    const value = parseValue(line.slice(separator + 1).trim(), key);
+    if (key in data) {
+      // Preserve own data properties even for inherited names and setters.
+      Object.defineProperty(data, key, { value, enumerable: true, configurable: true, writable: true });
+    } else {
+      data[key] = value;
+    }
   }
 
   return {

@@ -1,21 +1,33 @@
 import type { Database } from "bun:sqlite";
-import { stampCredentialClass } from "./event-classes";
-import { authorizeSourceCapture, bindSourceEvent, type SourceAdmission } from "./source-grants";
-import { validateEventInput } from "../contracts/event";
+import { hasContextPacketMarker } from "../canon/origin";
+import { stampCredentialClass, stampRuleClasses } from "./event-classes";
+import {
+  authorizeSourceCapture,
+  bindSourceEvent,
+  inspectSourceGrant,
+  type SourceAdmission,
+  type SourceGrant,
+} from "./source-grants";
+import { raiseSensitivity, validateEventInput } from "../contracts/event";
 import type {
   CaptureEvent,
   CaptureEventInput,
 } from "../contracts/event";
+import { getConnectorSensitivity } from "../sensitivity/store";
 import { canonicalSerialize, computeContentHash, computeLegacyContentHash, sha256Hex } from "../util/hash";
 import { instantBoundPair, instantNanoSql, instantPairSql, instantSecondSql } from "../query/sql";
 import { canonicalizeRfc3339Utc, isRfc3339 } from "../util/time";
 import { isUlid, ulid } from "../util/ulid";
-import { EventRecordError, eventFromRow as fromRow, type EventRow } from "./event-record";
-import { EventOriginError, classifyNewEventOrigin } from "./event-origin";
+import { WORLD_MIGRATION_VERSIONS } from "../world/tables/versions";
+import { getConnection } from "./connections";
+import { EventRecordError, evidenceEventFromRow, eventFromRow as fromRow, type EventRow } from "./event-record";
+import { ABSENT_BYTE_HASH, EventOriginError, classifyNewEventOrigin } from "./event-origin";
 import { computeOriginBinding, nativeRequestDigest } from "./event-origin-binding";
 import { runImmediate } from "./busy";
 import { classifySqliteFailure, LedgerStoreError } from "./errors";
+import { readSchemaVersion } from "./integrity";
 import { LEDGER_ID_MAX, LEDGER_KIND_MAX, MAX_READ_SINCE, REPLAY_PAGE_SIZE } from "./limits";
+import { machineBodyHash, machineImageHashes } from "./machine-image";
 import { findPurgeSuppression } from "./purge-suppression";
 import { tableExists } from "./schema";
 import { placeholders } from "../util/sql";
@@ -82,14 +94,409 @@ const EVENT_COLUMNS = `
   origin_binding
 `;
 
-function decodeStored(row: EventRow, db: Database): CaptureEvent {
+const INSERT_EVENT_SQL = `INSERT INTO events (${EVENT_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+
+const FIND_DUPLICATE_OR_LEGACY_SQL = `
+  SELECT ${EVENT_COLUMNS}
+    FROM events
+   WHERE connector_id = ?
+     AND source_record_id = ?
+     AND (content_hash = ? OR content_hash_version = 1)
+`;
+
+const FIND_EVENT_ID_SQL = "SELECT event_id, content_hash FROM events WHERE event_id = ?";
+
+const BIND_SOURCE_EVENT_SQL = "INSERT INTO source_event_bindings VALUES (?,?,?,?)";
+
+const ORIGIN_IMAGE_MATCH_SQL = `
+  SELECT 1 AS found FROM canon_receipts WHERE writer='loop' AND before_hash IN (SELECT value FROM json_each(?))
+  UNION ALL SELECT 1 AS found FROM canon_receipts WHERE writer='loop' AND after_hash IN (SELECT value FROM json_each(?))
+  UNION ALL SELECT 1 AS found FROM canon_machine_byte_intents WHERE before_hash IN (SELECT value FROM json_each(?))
+  UNION ALL SELECT 1 AS found FROM canon_machine_byte_intents WHERE after_hash IN (SELECT value FROM json_each(?)) LIMIT 1
+`;
+
+const ORIGIN_BODY_MATCH_SQL = "SELECT 1 AS found FROM canon_machine_body_images WHERE body_hash = ? LIMIT 1";
+
+interface CachedSourceAdmission {
+  readonly source: SourceAdmission;
+  readonly grant: SourceGrant;
+  readonly connectorFloor: "public" | "personal" | "private";
+  readonly allowedFields: ReadonlySet<string>;
+  readonly hasClassRules: boolean;
+}
+
+/**
+ * Transaction-scoped snapshot for batched ingestion inside one BEGIN IMMEDIATE
+ * chunk. Must never outlive the write transaction in which it was created.
+ */
+export interface AcceptBatchContext {
+  readonly hasPurgeSuppressions: boolean;
+  readonly originChecked: boolean;
+  readonly schemaVersion: number;
+  readonly hasLoopReceipts: boolean;
+  readonly hasByteIntents: boolean;
+  readonly hasBodyImages: boolean;
+  readonly sourceCache: CachedSourceAdmission | null;
+}
+
+/** Snapshot immutable-within-transaction state once per ingest chunk. */
+export function createAcceptBatchContext(
+  db: Database,
+  source?: SourceAdmission,
+): AcceptBatchContext {
+  const hasPurgeSuppressions =
+    !tableExists(db, "event_purges") ||
+    db.query<{ found: number }, []>("SELECT 1 AS found FROM event_purges LIMIT 1").get() !== null;
+
+  let originChecked = false;
+  let schemaVersion = 0;
+  let hasLoopReceipts = true;
+  let hasByteIntents = true;
+  let hasBodyImages = true;
   try {
-    return fromRow(row, db);
+    if (
+      tableExists(db, "canon_receipts") &&
+      tableExists(db, "canon_machine_byte_intents") &&
+      tableExists(db, "canon_machine_body_images")
+    ) {
+      schemaVersion = readSchemaVersion(db);
+      hasLoopReceipts =
+        db.query<{ found: number }, []>("SELECT 1 AS found FROM canon_receipts WHERE writer = 'loop' LIMIT 1").get() !== null;
+      hasByteIntents =
+        db.query<{ found: number }, []>("SELECT 1 AS found FROM canon_machine_byte_intents LIMIT 1").get() !== null;
+      hasBodyImages =
+        db.query<{ found: number }, []>("SELECT 1 AS found FROM canon_machine_body_images LIMIT 1").get() !== null;
+      originChecked = true;
+    }
+  } catch {
+    originChecked = false;
+  }
+
+  let sourceCache: CachedSourceAdmission | null = null;
+  if (source !== undefined) {
+    try {
+      const grant = inspectSourceGrant(db, source.source_key);
+      if (
+        grant !== null &&
+        grant.status === "active" &&
+        grant.revision === source.expected_revision &&
+        grant.policy.purposes.includes("capture")
+      ) {
+        const connection = getConnection(db, grant.connector_id, grant.source_key);
+        if (connection !== null && connection.disconnected_at === null) {
+          const connectorFloor =
+            getConnectorSensitivity(db, grant.connector_id, grant.source_key)?.floor ?? "private";
+          sourceCache = {
+            source,
+            grant,
+            connectorFloor,
+            allowedFields: new Set(grant.policy.allowed_fields),
+            hasClassRules: (grant.policy.class_rules?.length ?? 0) > 0,
+          };
+        }
+      }
+    } catch {
+      sourceCache = null;
+    }
+  }
+
+  return {
+    hasPurgeSuppressions,
+    originChecked,
+    schemaVersion,
+    hasLoopReceipts,
+    hasByteIntents,
+    hasBodyImages,
+    sourceCache,
+  };
+}
+
+function classifyOriginFast(
+  db: Database,
+  text: string,
+  textHash: string,
+  source: { connector_id: string; source_record_id: string; source_key: string | null },
+  batchCtx: AcceptBatchContext | undefined,
+): "external" | "self" {
+  if (batchCtx === undefined || !batchCtx.originChecked) {
+    return classifyNewEventOrigin(db, { text, text_hash: textHash }, source);
+  }
+  if (!batchCtx.hasLoopReceipts && !batchCtx.hasByteIntents && !batchCtx.hasBodyImages) {
+    return hasContextPacketMarker(text) ? "self" : "external";
+  }
+  if (batchCtx.hasLoopReceipts || batchCtx.hasByteIntents) {
+    const candidates = JSON.stringify(
+      [...new Set([textHash, ...machineImageHashes(text)])].filter(
+        (candidate) => candidate !== ABSENT_BYTE_HASH,
+      ),
+    );
+    const hit = db
+      .query<{ found: number }, [string, string, string, string]>(ORIGIN_IMAGE_MATCH_SQL)
+      .get(candidates, candidates, candidates, candidates);
+    if (hit !== null) {
+      return classifyNewEventOrigin(db, { text, text_hash: textHash }, source);
+    }
+  }
+  if (hasContextPacketMarker(text)) return "self";
+  if (batchCtx.schemaVersion < WORLD_MIGRATION_VERSIONS.machine_images) return "external";
+  if (batchCtx.hasBodyImages) {
+    const bodyHash = machineBodyHash(text);
+    if (
+      bodyHash !== null &&
+      db.query<{ found: number }, [string]>(ORIGIN_BODY_MATCH_SQL).get(bodyHash) !== null
+    ) {
+      return classifyNewEventOrigin(db, { text, text_hash: textHash }, source);
+    }
+  }
+  return "external";
+}
+
+function authorizeFast(
+  db: Database,
+  normalized: CaptureEventInput,
+  source: SourceAdmission,
+  cached: CachedSourceAdmission | null | undefined,
+): CaptureEventInput {
+  if (cached === null || cached === undefined || cached.source.source_key !== source.source_key) {
+    return authorizeSourceCapture(db, normalized, source);
+  }
+  const { grant, allowedFields, connectorFloor } = cached;
+  if (grant.connector_id !== normalized.connector_id) {
+    return authorizeSourceCapture(db, normalized, source);
+  }
+  if (
+    (normalized.text.length > 0 && !allowedFields.has("text")) ||
+    (normalized.subjects.length > 0 && !allowedFields.has("subjects")) ||
+    (normalized.attachments.length > 0 && !allowedFields.has("attachments")) ||
+    (Object.keys(normalized.metadata).length > 0 && !allowedFields.has("metadata"))
+  ) {
+    return authorizeSourceCapture(db, normalized, source);
+  }
+  const sensitivity = raiseSensitivity(
+    raiseSensitivity(normalized.sensitivity_hint ?? "private", grant.policy.sensitivity_floor),
+    connectorFloor,
+  );
+  if (normalized.sensitivity_hint === sensitivity) return normalized;
+  return { ...normalized, sensitivity_hint: sensitivity };
+}
+
+function isPrimaryKeyConflict(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = "code" in error ? error.code : undefined;
+  return code === "SQLITE_CONSTRAINT_PRIMARYKEY" || code === "SQLITE_CONSTRAINT_UNIQUE";
+}
+
+function decodeStored<T = CaptureEvent>(
+  row: EventRow, db: Database, decode: (row: EventRow, db: Database) => T,
+): T {
+  try {
+    return decode(row, db);
   } catch (error) {
     if (error instanceof EventRecordError || error instanceof EventOriginError) {
       throw new LedgerStoreError("corrupt", error.message, { cause: error });
     }
     throw error;
+  }
+}
+
+function acceptInsideTx(
+  db: Database,
+  initial: CaptureEventInput,
+  eventId: string,
+  customId: boolean,
+  source: SourceAdmission | undefined,
+  batchCtx: AcceptBatchContext | undefined,
+): AcceptResult {
+  const normalized =
+    source === undefined
+      ? initial
+      : authorizeFast(db, initial, source, batchCtx?.sourceCache);
+  const contentHash = computeContentHash(normalized);
+
+  if (batchCtx === undefined || batchCtx.hasPurgeSuppressions) {
+    const suppressedBy = findPurgeSuppression(
+      db,
+      normalized.connector_id,
+      normalized.source_record_id,
+      source?.source_key ?? null,
+    );
+    if (suppressedBy !== null) return { status: "suppressed", receipt_id: suppressedBy };
+  }
+
+  const textHash = sha256Hex(normalized.text);
+  const existingRows = db
+    .query<EventRow, [string, string, string]>(FIND_DUPLICATE_OR_LEGACY_SQL)
+    .all(normalized.connector_id, normalized.source_record_id, contentHash);
+
+  let duplicate: EventRow | null = null;
+  if (existingRows.length > 0) {
+    const exactHash = existingRows.find((row) => row.content_hash === contentHash) ?? null;
+    if (exactHash !== null) {
+      if (
+        exactHash.content_hash_version !== 2 ||
+        canonicalSerialize(fromRow(exactHash, db)) !== canonicalSerialize(normalized)
+      ) {
+        throw new EventRecordError();
+      }
+      duplicate = exactHash;
+    } else {
+      let legacyHash: string | null = null;
+      for (const row of existingRows) {
+        if (row.content_hash_version !== 1) continue;
+        legacyHash ??= computeLegacyContentHash(normalized);
+        if (
+          row.content_hash === legacyHash &&
+          canonicalSerialize(fromRow(row, db)) === canonicalSerialize(normalized)
+        ) {
+          duplicate = row;
+          break;
+        }
+      }
+    }
+  }
+
+  if (duplicate !== null) {
+    if (source !== undefined) bindSourceEvent(db, duplicate.event_id, source, true);
+    fromRow(duplicate, db);
+    return { status: "duplicate" };
+  }
+
+  if (customId) {
+    const idCollision = db
+      .query<ExistingEventRow, [string]>(FIND_EVENT_ID_SQL)
+      .get(eventId);
+    if (idCollision !== null) {
+      const detail =
+        idCollision.content_hash === contentHash
+          ? "already belongs to another source record"
+          : "existing row has a different content_hash";
+      return {
+        status: "error",
+        error: `event_id collision for ${eventId}: ${detail}`,
+        kind: "validation",
+      };
+    }
+  }
+
+  const origin = classifyOriginFast(
+    db,
+    normalized.text,
+    textHash,
+    {
+      connector_id: normalized.connector_id,
+      source_record_id: normalized.source_record_id,
+      source_key: source?.source_key ?? null,
+    },
+    batchCtx,
+  );
+
+  let originBinding: string;
+  try {
+    originBinding = insertBoundEvent(
+      db,
+      normalized,
+      eventId,
+      origin,
+      "capture",
+      null,
+      { contentHash, textHash },
+    );
+  } catch (error) {
+    if (!customId && isPrimaryKeyConflict(error)) {
+      const idCollision = db
+        .query<ExistingEventRow, [string]>(FIND_EVENT_ID_SQL)
+        .get(eventId);
+      if (idCollision !== null) {
+        const detail =
+          idCollision.content_hash === contentHash
+            ? "already belongs to another source record"
+            : "existing row has a different content_hash";
+        return {
+          status: "error",
+          error: `event_id collision for ${eventId}: ${detail}`,
+          kind: "validation",
+        };
+      }
+    }
+    throw error;
+  }
+
+  if (source !== undefined) {
+    const cached = batchCtx?.sourceCache;
+    if (cached !== null && cached !== undefined && cached.source.source_key === source.source_key) {
+      db.query(BIND_SOURCE_EVENT_SQL).run(
+        eventId,
+        source.source_key,
+        source.expected_revision,
+        cached.grant.policy_digest,
+      );
+      if (cached.hasClassRules) {
+        stampRuleClasses(db, eventId, cached.grant.policy.class_rules ?? []);
+      }
+    } else {
+      bindSourceEvent(db, eventId, source);
+    }
+  }
+
+  const storedEvent: CaptureEvent = {
+    ...normalized,
+    event_id: eventId,
+    content_hash: contentHash,
+    content_hash_version: 2,
+    text_hash: textHash,
+    origin,
+    origin_binding_version: 1,
+    origin_binding_kind: "capture",
+    origin_binding: originBinding,
+  };
+  return { status: "stored", event: storedEvent };
+}
+
+/**
+ * Internal batch acceptance helper: caller already holds a write transaction
+ * and passes a chunk-scoped `AcceptBatchContext`. When `prevalidated` is true,
+ * `input` has already passed `validateEventInput` in the same ingest call.
+ */
+export function acceptInBatch(
+  db: Database,
+  input: unknown | CaptureEventInput,
+  batchCtx: AcceptBatchContext,
+  opts: { source?: SourceAdmission; prevalidated?: boolean } = {},
+): AcceptResult {
+  let normalized: CaptureEventInput;
+  if (opts.prevalidated) {
+    normalized = input as CaptureEventInput;
+  } else {
+    const validation = validateEventInput(input);
+    if (!validation.ok) {
+      return {
+        status: "error",
+        error: validation.errors.join("; "),
+        kind: "validation",
+      };
+    }
+    normalized = validation.value;
+  }
+
+  try {
+    const eventId = ulid();
+    return acceptInsideTx(db, normalized, eventId, false, opts.source, batchCtx);
+  } catch (error) {
+    const infra = classifySqliteFailure(error);
+    if (infra !== null) throw infra;
+    if (error instanceof LedgerStoreError) throw error;
+    if (error instanceof EventRecordError || error instanceof EventOriginError) {
+      return {
+        status: "error",
+        error: error.message,
+        kind: "infrastructure",
+      };
+    }
+    return {
+      status: "error",
+      error: error instanceof Error ? error.message : String(error),
+      kind: "validation",
+    };
   }
 }
 
@@ -108,9 +515,9 @@ export function accept(
   }
 
   try {
-    let normalized = validation.value;
-    let contentHash = computeContentHash(normalized);
-    const eventId = (deps.generateId ?? ulid)();
+    const normalized = validation.value;
+    const customId = deps.generateId !== undefined;
+    const eventId = customId ? deps.generateId!() : ulid();
     if (!isUlid(eventId)) {
       return {
         status: "error",
@@ -119,75 +526,9 @@ export function accept(
       };
     }
 
-    return runImmediate(db, (): AcceptResult => {
-      if (deps.source !== undefined) { normalized = authorizeSourceCapture(db, normalized, deps.source); contentHash = computeContentHash(normalized); }
-      const suppressedBy = findPurgeSuppression(db, normalized.connector_id, normalized.source_record_id, deps.source?.source_key ?? null);
-      if (suppressedBy !== null) return { status: "suppressed", receipt_id: suppressedBy };
-      const textHash = sha256Hex(normalized.text);
-      let duplicate = db
-        .query<EventRow, [string, string, string]>(
-          `
-            SELECT ${EVENT_COLUMNS}
-            FROM events
-            WHERE connector_id = ?
-              AND source_record_id = ?
-              AND content_hash = ?
-            LIMIT 1
-          `,
-        )
-        .get(
-          normalized.connector_id,
-          normalized.source_record_id,
-          contentHash,
-        );
-      if (duplicate !== null && (duplicate.content_hash_version !== 2 ||
-          canonicalSerialize(fromRow(duplicate, db)) !== canonicalSerialize(normalized))) throw new EventRecordError();
-      if (duplicate === null) {
-        using statement = db.prepare<EventRow, [string, string, string]>(`SELECT ${EVENT_COLUMNS} FROM events
-          WHERE connector_id=? AND source_record_id=? AND content_hash=? AND content_hash_version=1 LIMIT 1`);
-        const legacy = statement.get(normalized.connector_id, normalized.source_record_id, computeLegacyContentHash(normalized));
-        if (legacy !== null && canonicalSerialize(fromRow(legacy, db)) === canonicalSerialize(normalized)) duplicate = legacy;
-      }
-      if (duplicate !== null) {
-        if (deps.source !== undefined) bindSourceEvent(db, duplicate.event_id, deps.source, true);
-        fromRow(duplicate, db);
-        return { status: "duplicate" };
-      }
-
-      const idCollision = db
-        .query<ExistingEventRow, [string]>(
-          "SELECT event_id, content_hash FROM events WHERE event_id = ?",
-        )
-        .get(eventId);
-      if (idCollision !== null) {
-        const detail =
-          idCollision.content_hash === contentHash
-            ? "already belongs to another source record"
-            : "existing row has a different content_hash";
-        return {
-          status: "error",
-          error: `event_id collision for ${eventId}: ${detail}`,
-          kind: "validation",
-        };
-      }
-
-      const origin = classifyNewEventOrigin(db, { text: normalized.text, text_hash: textHash }, {
-        connector_id: normalized.connector_id, source_record_id: normalized.source_record_id,
-        source_key: deps.source?.source_key ?? null,
-      });
-      insertBoundEvent(db, normalized, eventId, origin, "capture", null);
-
-      if (deps.source !== undefined) bindSourceEvent(db, eventId, deps.source);
-      const stored = db
-        .query<EventRow, [string]>(
-          `SELECT ${EVENT_COLUMNS} FROM events WHERE event_id = ?`,
-        )
-        .get(eventId);
-      if (stored === null) {
-        throw new LedgerStoreError("corrupt", "stored event could not be read back");
-      }
-      return { status: "stored", event: decodeStored(stored, db) };
-    });
+    return runImmediate(db, (): AcceptResult =>
+      acceptInsideTx(db, normalized, eventId, customId, deps.source, undefined),
+    );
   } catch (error) {
     const infra = classifySqliteFailure(error);
     if (infra !== null) throw infra;
@@ -211,18 +552,55 @@ export function accept(
  *  `accepted_at` is wall time after BEGIN IMMEDIATE, so lock wait is not
  *  included. It is not a commit sequence: a backwards clock can invert two
  *  writers, and replay ties break on `event_id`. */
-function insertBoundEvent(db: Database, input: CaptureEventInput, eventId: string,
-  origin: CaptureEvent["origin"], kind: CaptureEvent["origin_binding_kind"], requestDigest: string | null,
-): void {
+function insertBoundEvent(
+  db: Database,
+  input: CaptureEventInput,
+  eventId: string,
+  origin: CaptureEvent["origin"],
+  kind: CaptureEvent["origin_binding_kind"],
+  requestDigest: string | null,
+  precomputed?: { contentHash: string; textHash: string },
+): string {
   const acceptedAt = new Date().toISOString();
-  const identity = { event_id: eventId, content_hash_version: 2 as const,
-    content_hash: computeContentHash(input), text_hash: sha256Hex(input.text), origin };
-  using insert = db.prepare(`INSERT INTO events (${EVENT_COLUMNS}) VALUES (${Array(20).fill("?").join(",")})`);
-  insert.run(eventId, input.connector_id, input.source_record_id, input.kind, input.occurred_at, input.observed_at,
-    input.text, JSON.stringify(input.subjects), input.sensitivity_hint ?? null, input.deleted ? 1 : 0,
-    JSON.stringify(input.attachments), JSON.stringify(input.metadata), identity.content_hash, acceptedAt, 2,
-    identity.text_hash, origin, 1, kind, computeOriginBinding(identity, acceptedAt, kind, requestDigest));
+  const contentHash = precomputed?.contentHash ?? computeContentHash(input);
+  const textHash = precomputed?.textHash ?? sha256Hex(input.text);
+  const identity = {
+    event_id: eventId,
+    content_hash_version: 2 as const,
+    content_hash: contentHash,
+    text_hash: textHash,
+    origin,
+  };
+  const originBinding = computeOriginBinding(identity, acceptedAt, kind, requestDigest);
+  const inserted = db
+    .query(INSERT_EVENT_SQL)
+    .run(
+      eventId,
+      input.connector_id,
+      input.source_record_id,
+      input.kind,
+      input.occurred_at,
+      input.observed_at,
+      input.text,
+      JSON.stringify(input.subjects),
+      input.sensitivity_hint ?? null,
+      input.deleted ? 1 : 0,
+      JSON.stringify(input.attachments),
+      JSON.stringify(input.metadata),
+      contentHash,
+      acceptedAt,
+      2,
+      textHash,
+      origin,
+      1,
+      kind,
+      originBinding,
+    );
+  if (inserted.changes !== 1) {
+    throw new LedgerStoreError("corrupt", "stored event could not be read back");
+  }
   stampCredentialClass(db, eventId, input);
+  return originBinding;
 }
 
 /** Internal Core native operation. Public capture has no exemption parameter. */
@@ -236,10 +614,11 @@ export function recordNativeCorrectionEvent(db: Database, input: CaptureEventInp
   if (db.inTransaction) throw new Error("native correction recording requires a top-level transaction");
   const event = checked.value;
   return db.transaction(() => {
-    using existing = db.prepare<EventRow, [string, string]>(`SELECT * FROM events
-      WHERE connector_id=? AND source_record_id=?
-      ORDER BY ${instantSecondSql("accepted_at")}, ${instantNanoSql("accepted_at")}, event_id LIMIT 1`);
-    const prior = existing.get(event.connector_id, event.source_record_id);
+    const prior = db
+      .query<EventRow, [string, string]>(`SELECT * FROM events
+        WHERE connector_id=? AND source_record_id=?
+        ORDER BY ${instantSecondSql("accepted_at")}, ${instantNanoSql("accepted_at")}, event_id LIMIT 1`)
+      .get(event.connector_id, event.source_record_id);
     if (prior !== null) {
       const stored = fromRow(prior, db);
       if (nativeRequestDigest(db, stored.event_id) !== requestDigest) {
@@ -252,10 +631,12 @@ export function recordNativeCorrectionEvent(db: Database, input: CaptureEventInp
     // current authority check inside this existing capture transaction.
     beforeRecord?.();
     const eventId = ulid();
-    insertBoundEvent(db, event, eventId, "external", "native", requestDigest);
-    using proof = db.prepare(`INSERT INTO native_owner_evidence
-      (event_id,origin,request_digest,recorded_at,filing_state,event_content_hash) VALUES (?,'correction',?,?,'recorded',?)`);
-    proof.run(eventId, requestDigest, event.observed_at, computeContentHash(event));
+    const contentHash = computeContentHash(event);
+    const textHash = sha256Hex(event.text);
+    insertBoundEvent(db, event, eventId, "external", "native", requestDigest, { contentHash, textHash });
+    db.query(`INSERT INTO native_owner_evidence
+      (event_id,origin,request_digest,recorded_at,filing_state,event_content_hash) VALUES (?,'correction',?,?,'recorded',?)`)
+      .run(eventId, requestDigest, event.observed_at, contentHash);
     const stored = readEvent(db, eventId);
     if (stored === null) throw new Error("native correction recording failed");
     // This writer bypasses connector ingestion. Keep its independently readable
@@ -286,7 +667,7 @@ function pageFromRows(
 ): LedgerPage {
   const last = rows.at(-1);
   return {
-    events: rows.map((row) => decodeStored(row, db)),
+    events: rows.map((row) => decodeStored(row, db, fromRow)),
     cursor:
       last === undefined
         ? previous
@@ -300,15 +681,24 @@ export function readEvent(db: Database, eventId: string): CaptureEvent | null {
   const row = db.query<EventRow, [string]>(
     `SELECT ${EVENT_COLUMNS} FROM events WHERE event_id = ?`,
   ).get(eventId);
-  return row === null ? null : decodeStored(row, db);
+  return row === null ? null : decodeStored(row, db, fromRow);
+}
+
+function liveEventRow(db: Database, eventId: string) {
+  return db.query<EventRow, [string]>(
+    `SELECT ${EVENT_COLUMNS} FROM events WHERE event_id=? AND ${LIVE_PREDICATE}`,
+  ).get(eventId);
 }
 
 /** Bounded current evidence lookup, sharing replay's source-tombstone ordering. */
 export function readLiveEvent(db: Database, eventId: string): CaptureEvent | null {
-  const row = db.query<EventRow, [string]>(
-    `SELECT ${EVENT_COLUMNS} FROM events WHERE event_id=? AND ${LIVE_PREDICATE}`,
-  ).get(eventId);
-  return row === null ? null : decodeStored(row, db);
+  const row = liveEventRow(db, eventId);
+  return row === null ? null : decodeStored(row, db, fromRow);
+}
+
+export function isLiveExternalEvent(db: Database, eventId: string): boolean {
+  const row = liveEventRow(db, eventId);
+  return row !== null && decodeStored(row, db, evidenceEventFromRow).origin === "external";
 }
 
 /** Metadata-only batches use the same accepted-at/event-id order as live replay. */
@@ -566,7 +956,7 @@ function* replayPages(
         `,
       )
       .all(...where.bindings, REPLAY_PAGE_SIZE);
-    for (const row of rows) yield decodeStored(row, db);
+    for (const row of rows) yield decodeStored(row, db, fromRow);
     const last = rows.at(-1);
     if (last === undefined || rows.length < REPLAY_PAGE_SIZE) return;
     cursor = { accepted_at: last.accepted_at, event_id: last.event_id };

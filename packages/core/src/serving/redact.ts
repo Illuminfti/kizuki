@@ -7,6 +7,13 @@ export type { RedactionCounts } from "../producer/scrub";
 
 /** Every character a renderer may treat as a line break. */
 const LINE_BREAK = /\r\n|[\n\r\u000B\u000C\u0085\u2028\u2029]/;
+/**
+ * Printable ASCII plus tab/LF, excluding `<` (neutralized to `&lt;`), `%`
+ * (percent-escape decoding in `matchingView`), `\r`, and all control/non-ASCII
+ * code units. For owner calls with no exact serving secrets, strings matching
+ * this class are provably invariant under sanitize + scrub + control-tag escape.
+ */
+const SAFE_OWNER_ASCII = /^[\t\n\x20-\x24\x26-\x3B\x3D-\x7E]*$/;
 
 /**
  * One call's serving-output redaction. An agent principal's text loses hidden
@@ -33,6 +40,7 @@ export function stripInvisible(value: string): string {
 export function createRedactor(principal: Pick<Principal, "kind">, exactSecrets: readonly string[] = []): Redactor {
   const counts: RedactionCounts = {};
   const scrub = principal.kind !== "owner";
+  const ownerFast = !scrub && exactSecrets.length === 0;
   // Remember only outputs, never raw secret-bearing inputs. A sliced marker
   // is safe too, even though it no longer looks like a complete marker.
   // This set belongs to one serving call and cannot bless another call's input.
@@ -41,6 +49,11 @@ export function createRedactor(principal: Pick<Principal, "kind">, exactSecrets:
     counts,
     text(value, window) {
       let output = value;
+      if (ownerFast && SAFE_OWNER_ASCII.test(value)) {
+        if (window === undefined) return value;
+        if (window.inline) output = output.replace(/\s+/g, " ").trim();
+        return output.slice(window.offset, window.offset + window.span);
+      }
       if (!served.has(value)) {
         const visible = sanitizeCapturedText(value);
         const scrubbed = scrubText(visible, exactSecrets, scrub);
@@ -56,11 +69,26 @@ export function createRedactor(principal: Pick<Principal, "kind">, exactSecrets:
       return output;
     },
     format(value, render) {
-      const output = neutralizeControlTags(sanitizeCapturedText(render(this.text(value))));
+      const clean = this.text(value);
+      const rendered = render(clean);
+      if (ownerFast && SAFE_OWNER_ASCII.test(rendered)) return rendered;
+      const output = neutralizeControlTags(sanitizeCapturedText(rendered));
       served.add(output);
       return output;
     },
     join(values) {
+      if (values.length === 0) return "";
+      if (values.length === 1) return this.text(values[0]!);
+      if (ownerFast) {
+        let allSafe = true;
+        for (let i = 0; i < values.length; i += 1) {
+          if (!SAFE_OWNER_ASCII.test(values[i]!)) {
+            allSafe = false;
+            break;
+          }
+        }
+        if (allSafe) return values.join("");
+      }
       const ranges: { start: number; end: number }[] = [];
       let joined = "";
       for (const value of values) {
@@ -90,13 +118,26 @@ export function redactValue<T>(redactor: Redactor, value: T): T {
 function walk(redactor: Redactor, value: unknown): unknown {
   if (typeof value === "string") return redactor.text(value);
   if (typeof value !== "object" || value === null) return value;
-  if (Array.isArray(value)) return value.map((item) => walk(redactor, item));
-  // What JSON would serialize is what is walked, so no object shape is a way around it.
-  const json = (value as { toJSON?: () => unknown }).toJSON;
-  if (typeof json === "function") return walk(redactor, json.call(value));
+  if (Array.isArray(value)) {
+    const len = value.length;
+    const out = new Array<unknown>(len);
+    for (let i = 0; i < len; i += 1) out[i] = walk(redactor, value[i]);
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    // What JSON would serialize is what is walked, so no object shape is a way around it.
+    const json = (value as { toJSON?: () => unknown }).toJSON;
+    if (typeof json === "function") return walk(redactor, json.call(value));
+  } else if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    return walk(redactor, (value as { toJSON: () => unknown }).toJSON());
+  }
   const copy: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value))
+  for (const key in value) {
+    if (proto !== null && !Object.hasOwn(value, key)) continue;
+    const item = (value as Record<string, unknown>)[key];
     copy[key] = isIssuedOpaqueField(value, key, item) ? item : walk(redactor, item);
+  }
   return copy;
 }
 

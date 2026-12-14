@@ -20,15 +20,22 @@ import type { AuditDenial, DenyReason, Grant, Sensitivity, Servable } from "../a
 import { PREVIEW_CODE_POINTS, timeline } from "../query/timeline";
 import type { TimelineEntry, TimelineOptions } from "../query/timeline";
 import { bareRetrievalId, retrievalDocId } from "../retrieval/ids";
-import type { SearchHit } from "../search/query";
 import { placeholders } from "../util/sql";
-import { asSensitivity } from "./canon";
+import { registerServingCacheTrimmer } from "./cache-registry";
+import { asSensitivity, ownerDbStamp } from "./canon";
 import { redactorOf } from "./redact";
 import { boundScrubText } from "../producer/scrub";
 import type { QuotedChunk } from "./types";
 
 /** Bound on one `IN (...)` list, matching the graph layer's frontier chunk. */
 const ID_CHUNK = 500;
+
+/**
+ * Maximum candidate identities inspected by one floor scan. Source policy
+ * and sensitivity are applied before LIMIT for the answer; the owner may
+ * separately inspect a bounded sample of withheld identities.
+ */
+export const WITHHELD_SCAN_BOUND = 500;
 
 export interface ServableEvent {
   event_id: string;
@@ -43,6 +50,7 @@ export interface ServableEvent {
 export interface QuotedSource extends ServableEvent {
   connector_id: string;
   text: string;
+  observed_at?: string;
   source_record_id?: string;
   text_hash?: string;
   accepted_at?: string;
@@ -129,10 +137,18 @@ export function createSourceGrantLookup(db: Database): SourceGrantLookup {
   return (sourceKey: string): SourceGrant | null => {
     if (grants.has(sourceKey)) return grants.get(sourceKey)!;
     const loaded = inspectSourceGrant(db, sourceKey);
+    // Keep a bounded, rotating working set. A cold prefix must not make
+    // a later source pay the validation cost on every single event.
+    if (grants.size >= 2_048) grants.delete(grants.keys().next().value!);
     grants.set(sourceKey, loaded);
     return loaded;
   };
 }
+
+let ownerNoDeniedEventsCache = new WeakMap<Database, { stamp: string; byPurpose: Map<string, boolean> }>();
+registerServingCacheTrimmer(() => {
+  ownerNoDeniedEventsCache = new WeakMap();
+});
 
 /**
  * Owner-only fast-path check: true only when every live event in the ledger is
@@ -157,18 +173,37 @@ export function ownerCannotHaveDeniedEvents(
     return false;
   }
   const db = ctx.db;
+  const purpose = ctx.sourcePurpose ?? "recall";
+  const stamp = ownerDbStamp(db);
+  if (stamp !== null) {
+    const cached = ownerNoDeniedEventsCache.get(db);
+    if (cached !== undefined && cached.stamp === stamp) {
+      const hit = cached.byPurpose.get(purpose);
+      if (hit !== undefined) return hit;
+    }
+  }
+  const record = (value: boolean): boolean => {
+    if (stamp !== null) {
+      let entry = ownerNoDeniedEventsCache.get(db);
+      if (entry === undefined || entry.stamp !== stamp) {
+        entry = { stamp, byPurpose: new Map() };
+        ownerNoDeniedEventsCache.set(db, entry);
+      }
+      entry.byPurpose.set(purpose, value);
+    }
+    return value;
+  };
   if (
     db.query(
       "SELECT 1 FROM events WHERE deleted = 0 AND (sensitivity_hint IS NULL OR sensitivity_hint NOT IN ('public', 'personal', 'private')) LIMIT 1",
     ).get() !== null
   ) {
-    return false;
+    return record(false);
   }
-  if (sourcePolicyEpoch(db) === 0) return true;
+  if (sourcePolicyEpoch(db) === 0) return record(true);
   if (!tableExists(db, "source_grants") || !tableExists(db, "source_event_bindings")) {
-    return false;
+    return record(false);
   }
-  const purpose = ctx.sourcePurpose ?? "recall";
   const lookup = grantOf ?? createSourceGrantLookup(db);
   const rows = db.query<{ source_key: string }, []>("SELECT source_key FROM source_grants").all();
   for (const row of rows) {
@@ -179,7 +214,7 @@ export function ownerCannotHaveDeniedEvents(
       !loaded.policy.purposes.includes(purpose) ||
       !SOURCE_FIELDS.every((field) => loaded.policy.allowed_fields.includes(field))
     ) {
-      return false;
+      return record(false);
     }
   }
   if (
@@ -187,9 +222,81 @@ export function ownerCannotHaveDeniedEvents(
       "SELECT 1 FROM source_event_bindings b WHERE NOT EXISTS (SELECT 1 FROM source_grants g WHERE g.source_key = b.source_key) LIMIT 1",
     ).get() !== null
   ) {
-    return false;
+    return record(false);
   }
-  return true;
+  return record(true);
+}
+
+/**
+ * Source policy only. The caller must separately check liveness, class,
+ * projection grant and selection. A missing key denies admission. Batched
+ * claim reads apply these floors to the derived claim, not to source text.
+ */
+export function readSourceFloorsBatch(
+  ctx: ServeContext,
+  pendingIds: string[],
+  lookup: SourceGrantLookup,
+): Map<string, Sensitivity> {
+  const db = ctx.db;
+  const floors = new Map<string, Sensitivity>();
+  if (pendingIds.length === 0) return floors;
+  if (sourcePolicyEpoch(db) === 0) {
+    for (const id of pendingIds) floors.set(id, "public");
+    return floors;
+  }
+  const dbOwner = ctx.principal.kind === "owner";
+  const purpose = ctx.sourcePurpose ?? "recall";
+  interface BindingRow {
+    event_id: string;
+    has_text: number;
+    has_subjects: number;
+    has_attachments: number;
+    has_metadata: number;
+    source_key: string | null;
+    is_native: number;
+  }
+  const hasNative = tableExists(db, "native_owner_evidence");
+  const nativeJoin = hasNative
+    ? "LEFT JOIN native_owner_evidence n ON n.event_id = e.event_id AND n.origin = 'correction'"
+    : "";
+  const nativeCol = hasNative ? "CASE WHEN n.event_id IS NOT NULL THEN 1 ELSE 0 END" : "0";
+  const rawFields = db.query<{ subjects: string; attachments: string; metadata: string }, [string]>(
+    "SELECT subjects, attachments, metadata FROM events WHERE event_id = ?",
+  );
+  for (const group of chunks(pendingIds)) {
+    const rows = db.query<BindingRow, string[]>(
+      `SELECT e.event_id, (e.text <> '') AS has_text,
+              (e.subjects <> '[]') AS has_subjects, (e.attachments <> '[]') AS has_attachments,
+              (e.metadata <> '{}') AS has_metadata,
+              b.source_key, ${nativeCol} AS is_native
+         FROM events e
+         LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
+         ${nativeJoin}
+        WHERE e.event_id IN (${placeholders(group.length)})`,
+    ).all(...group);
+    for (const row of rows) {
+      if (row.source_key === null) {
+        if (dbOwner || row.is_native !== 0) floors.set(row.event_id, "public");
+        continue;
+      }
+      const source = lookup(row.source_key);
+      if (source === null || source.status !== "active" || !source.policy.purposes.includes(purpose)) continue;
+      const allowed = source.policy.allowed_fields;
+      if ((row.has_text !== 0 || purpose === "extract") && !allowed.includes("text")) continue;
+      const checkSubjects = row.has_subjects !== 0 && !allowed.includes("subjects");
+      const checkAttachments = row.has_attachments !== 0 && !allowed.includes("attachments");
+      const checkMetadata = row.has_metadata !== 0 && !allowed.includes("metadata");
+      if (checkSubjects || checkAttachments || checkMetadata) {
+        const raw = rawFields.get(row.event_id);
+        if (raw === null ||
+            (checkSubjects && Object.keys(JSON.parse(raw.subjects) as object).length > 0) ||
+            (checkAttachments && Object.keys(JSON.parse(raw.attachments) as object).length > 0) ||
+            (checkMetadata && Object.keys(JSON.parse(raw.metadata) as object).length > 0)) continue;
+      }
+      floors.set(row.event_id, source.policy.sensitivity_floor);
+    }
+  }
+  return floors;
 }
 
 export type EventDecisionResult = ReturnType<typeof eventDecision>;
@@ -211,8 +318,6 @@ export function authorizeEventsBatch(
   const db = ctx.db;
   const lookup = grantOf ?? createSourceGrantLookup(db);
   const deniedClassSet = new Set<string>(denyClassesOf(grant));
-  const owner = ctx.principal.kind === "owner";
-  const purpose = ctx.sourcePurpose ?? "recall";
 
   // Pre-filter with in-memory scope check before any SQL lookups.
   const pending: ServableEvent[] = [];
@@ -227,80 +332,28 @@ export function authorizeEventsBatch(
   }
   if (pending.length === 0) return results;
 
-  const pendingIds = [...new Set(pending.map((event) => event.event_id))];
   const missingClassIds = [...new Set(pending.filter((event) => event.classes === undefined).map((event) => event.event_id))];
   const loadedClasses = missingClassIds.length > 0 ? classesByEvent(db, missingClassIds) : null;
 
-  const epoch = sourcePolicyEpoch(db);
-  interface BindingRow {
-    event_id: string;
-    has_text: number;
-    subjects: string;
-    attachments: string;
-    metadata: string;
-    source_key: string | null;
-    is_native: number;
-  }
-  const bindingById = new Map<string, BindingRow>();
-  if (epoch !== 0) {
-    const hasNative = tableExists(db, "native_owner_evidence");
-    const nativeJoin = hasNative
-      ? "LEFT JOIN native_owner_evidence n ON n.event_id = e.event_id AND n.origin = 'correction'"
-      : "";
-    const nativeCol = hasNative ? "CASE WHEN n.event_id IS NOT NULL THEN 1 ELSE 0 END" : "0";
-    for (const group of chunks(pendingIds)) {
-      const rows = db.query<BindingRow, string[]>(
-        `SELECT e.event_id, (length(e.text) > 0) AS has_text, e.subjects, e.attachments, e.metadata,
-                b.source_key, ${nativeCol} AS is_native
-           FROM events e
-           LEFT JOIN source_event_bindings b ON b.event_id = e.event_id
-           ${nativeJoin}
-          WHERE e.event_id IN (${placeholders(group.length)})`,
-      ).all(...group);
-      for (const row of rows) bindingById.set(row.event_id, row);
+  const admitted = new Set<string>();
+  for (const facts of pending) {
+    if (results.has(facts.event_id) || admitted.has(facts.event_id)) continue;
+    const classes = facts.classes ?? loadedClasses?.get(facts.event_id) ?? [];
+    if (deniedClassSet.size > 0 && classes.some((name) => deniedClassSet.has(name))) {
+      results.set(facts.event_id, { allow: false, reason: "held" });
+    } else {
+      admitted.add(facts.event_id);
     }
   }
+  const floors = readSourceFloorsBatch(ctx, [...admitted], lookup);
 
   for (const facts of pending) {
     if (results.has(facts.event_id)) continue;
     const classes = facts.classes ?? loadedClasses?.get(facts.event_id) ?? [];
-    if (deniedClassSet.size > 0 && classes.some((name) => deniedClassSet.has(name))) {
+    const floor = floors.get(facts.event_id);
+    if (floor === undefined) {
       results.set(facts.event_id, { allow: false, reason: "held" });
       continue;
-    }
-    let sourceGrant: SourceGrant | null = null;
-    if (epoch !== 0) {
-      const row = bindingById.get(facts.event_id);
-      if (row === undefined) {
-        results.set(facts.event_id, { allow: false, reason: "held" });
-        continue;
-      }
-      if (row.source_key === null) {
-        if (row.is_native === 0 && !owner) {
-          results.set(facts.event_id, { allow: false, reason: "held" });
-          continue;
-        }
-      } else {
-        sourceGrant = lookup(row.source_key);
-        if (
-          sourceGrant === null ||
-          sourceGrant.status !== "active" ||
-          !sourceGrant.policy.purposes.includes(purpose)
-        ) {
-          results.set(facts.event_id, { allow: false, reason: "held" });
-          continue;
-        }
-        const allowed = sourceGrant.policy.allowed_fields;
-        if (
-          ((row.has_text !== 0 || purpose === "extract") && !allowed.includes("text")) ||
-          (!allowed.includes("subjects") && Object.keys(JSON.parse(row.subjects) as object).length > 0) ||
-          (!allowed.includes("attachments") && Object.keys(JSON.parse(row.attachments) as object).length > 0) ||
-          (!allowed.includes("metadata") && Object.keys(JSON.parse(row.metadata) as object).length > 0)
-        ) {
-          results.set(facts.event_id, { allow: false, reason: "held" });
-          continue;
-        }
-      }
     }
     if (ctx.selection !== undefined && !selectedEvent(db, ctx.selection, facts.event_id)) {
       results.set(facts.event_id, { allow: false, reason: "held" });
@@ -311,10 +364,7 @@ export function authorizeEventsBatch(
       results.set(facts.event_id, { allow: false, reason: "missing_sensitivity" });
       continue;
     }
-    const label =
-      epoch !== 0 && bindingById.get(facts.event_id)?.source_key !== null
-        ? raiseSensitivity(original, sourceGrant?.policy.sensitivity_floor ?? "private")
-        : original;
+    const label = raiseSensitivity(original, floor);
     const known: ServableEvent = facts.classes === undefined ? { ...facts, classes } : facts;
     const decision = authorize(grant, { ...eventServable(known), sensitivity: label });
     results.set(
@@ -358,6 +408,7 @@ export function currentQuotedSourcesBatch(
     const rows = db.query<
       ServableEventRow & {
         connector_id: string;
+        observed_at: string;
         text: string;
         source_record_id: string;
         text_hash: string;
@@ -366,7 +417,7 @@ export function currentQuotedSourcesBatch(
       },
       string[]
     >(
-      `SELECT event_id, connector_id, source_record_id, kind, occurred_at, text,
+      `SELECT event_id, connector_id, source_record_id, kind, occurred_at, observed_at, text,
               coalesce(sensitivity_hint, 'unlabeled') AS sensitivity, subjects,
               text_hash, accepted_at, metadata
          FROM events WHERE event_id IN (${placeholders(group.length)})`,
@@ -488,14 +539,10 @@ export function collectAuthorizedTimeline(
       ...(after === undefined ? {} : { after }),
     });
     if (entries.length === 0) break;
-    const live = liveEventIds(
-      ctx.db,
-      entries.map((entry) => entry.event_id),
-    );
+    // `timeline()` already applies LIVE_PREDICATE on `events`, so every returned row is live.
     const liveSources: { entry: TimelineEntry; source: QuotedSource }[] = [];
     for (const entry of entries) {
       seen.add(entry.event_id);
-      if (!live.has(entry.event_id)) continue;
       liveSources.push({ entry, source: timelineSource(entry) });
     }
     const decisions = authorizeEventsBatch(
@@ -529,8 +576,18 @@ export function collectAuthorizedTimeline(
       for (const { source, sensitivity } of allowed) {
         const text = texts.get(source.event_id);
         if (text === undefined) continue;
-        const chunk = quotedChunk({ ...source, text }, sensitivity, ctx);
-        quoted.push({ ...chunk, text: redactor.text(chunk.text, { offset: 0, span: PREVIEW_CODE_POINTS, inline: true }) });
+        const bounded = boundScrubText(text, 4096);
+        quoted.push({
+          event_id: source.event_id,
+          connector_id: redactor.text(source.connector_id),
+          kind: redactor.text(source.kind),
+          occurred_at: source.occurred_at,
+          sensitivity,
+          subjects: source.subjects.map((subject) => redactor.text(subject)),
+          text: redactor.text(bounded.text, { offset: 0, span: PREVIEW_CODE_POINTS, inline: true }),
+          ...(bounded.truncated ? { truncated: true as const } : {}),
+          tainted: true,
+        });
         if (quoted.length >= limit) break;
       }
     }
@@ -541,24 +598,13 @@ export function collectAuthorizedTimeline(
   return { quoted, withheld, seen };
 }
 
-export function ledgerHitSource(hit: SearchHit): QuotedSource {
-  return {
-    event_id: bareRetrievalId(hit.doc_id),
-    connector_id: hit.connector_id,
-    kind: hit.page_type,
-    occurred_at: hit.occurred_at,
-    sensitivity: hit.sensitivity,
-    subjects: hit.subjects,
-    text: hit.snippet,
-  };
-}
-
 /** Load the current authoritative row; cached retrieval snippets are never evidence. */
 export function currentQuotedSource(db: Database, eventId: string): QuotedSource | null {
   if (!liveEventIds(db, [eventId]).has(eventId)) return null;
   const row = db.query<
     ServableEventRow & {
       connector_id: string;
+      observed_at: string;
       text: string;
       source_record_id: string;
       text_hash: string;
@@ -567,7 +613,7 @@ export function currentQuotedSource(db: Database, eventId: string): QuotedSource
     },
     [string]
   >(
-    `SELECT event_id, connector_id, source_record_id, kind, occurred_at, text,
+    `SELECT event_id, connector_id, source_record_id, kind, occurred_at, observed_at, text,
             coalesce(sensitivity_hint, 'unlabeled') AS sensitivity, subjects,
             text_hash, accepted_at, metadata
        FROM events WHERE event_id = ?`,

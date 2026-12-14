@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import type { Statement } from "bun:sqlite";
 import {
   chmodSync,
   existsSync,
@@ -19,21 +20,21 @@ import type {
 } from "../contracts/ports";
 import { registerPort } from "../contracts/registry";
 import {
+  MUTATION_FENCE_CAPABILITY,
+  PROVENANCE_ERASURE_CAPABILITY,
   RETRIEVAL_CONTRACT,
   RETRIEVAL_CONTRACT_MINOR,
-  PROVENANCE_ERASURE_CAPABILITY,
-  MUTATION_FENCE_CAPABILITY,
-  validateProvenanceEventIds,
   requireRetrievalCapability,
+  validateProvenanceEventIds,
   validateRetrievalDoc,
   validateRetrievalQuery,
 } from "../contracts/retrieval";
 import type {
   AbsenceProof,
-  ProvenanceAbsenceProof,
   EntityRef,
   GraphQueryOptions,
   GraphResult,
+  ProvenanceAbsenceProof,
   RetrievalAuthority,
   RetrievalDoc,
   RetrievalDocKind,
@@ -45,19 +46,18 @@ import type {
 } from "../contracts/retrieval";
 import { ceilingSql, instantBoundPair, instantPairSql } from "../query/sql";
 import { toFtsQuery } from "../search/query";
+import type { AdvisoryFileLock } from "../util/advisory-file-lock";
+import { openOwnedDirectory } from "../util/owned-directory";
+import type { OwnedDirectory } from "../util/owned-directory";
 import { isRfc3339 } from "../util/time";
 import { isPlainObject } from "../util/validate";
+import { lockFtsGeneration, removeFtsGeneration, validateFtsGeneration } from "./fts5-owned";
 import {
   FTS5_RETRIEVAL_ENGINE_REL,
   FTS5_RETRIEVAL_STORE_REL,
   UNLABELED_SENSITIVITY,
   initFts5RetrievalStore,
 } from "./schema";
-
-import { lockFtsGeneration, removeFtsGeneration, validateFtsGeneration } from "./fts5-owned";
-import { openOwnedDirectory } from "../util/owned-directory";
-import type { OwnedDirectory } from "../util/owned-directory";
-import type { AdvisoryFileLock } from "../util/advisory-file-lock";
 
 export const FTS5_RETRIEVAL_ID = "kizuki.retrieval.fts5";
 
@@ -71,7 +71,6 @@ export const FTS5_RETRIEVAL_DESCRIPTOR = {
   optional_package: null,
 } as const satisfies PortDescriptor;
 
-const OCCURRED_AT_PAIR = instantPairSql("search_docs.occurred_at");
 const LOOKUP_CHUNK = 500;
 const SNIPPET_TOKENS = 24;
 const MATCH_ALL_SNIPPET = 160;
@@ -93,6 +92,20 @@ interface SearchRow {
   sensitivity: Sensitivity;
   taint: "clean" | "quoted";
   authority: RetrievalAuthority;
+}
+
+interface ExistingDocRow {
+  rowid: number;
+  kind: string;
+  title: string;
+  text: string;
+  sensitivity: string;
+  taint: string;
+  authority: string;
+  subjects: string;
+  provenance: string;
+  occurred_at: string;
+  updated_at: string;
 }
 
 function placeholders(count: number): string {
@@ -124,13 +137,19 @@ function matchAllSnippet(text: string): string {
 }
 
 export class Fts5RetrievalPort implements RetrievalPort {
-  static validateOwnedGeneration(ctx: PortContext): void { validateFtsGeneration(ctx); }
+  static validateOwnedGeneration(ctx: PortContext): void {
+    validateFtsGeneration(ctx);
+  }
   ownsGeneration(vaultPath: string): boolean {
-    return resolve(vaultPath) === resolve(this.ctx.vault_path) && resolve(this.ctx.data_dir) === resolve(vaultPath, ".kizuki/retrieval", FTS5_RETRIEVAL_ID);
+    return (
+      resolve(vaultPath) === resolve(this.ctx.vault_path) &&
+      resolve(this.ctx.data_dir) === resolve(vaultPath, ".kizuki/retrieval", FTS5_RETRIEVAL_ID)
+    );
   }
   readonly descriptor: PortDescriptor;
   private readonly ctx: PortContext;
   private readonly db: Database;
+  private readonly stmts = new Map<string, Statement>();
   private closed = false;
   private closingFailure: Error | null = null;
   private readonly lock: AdvisoryFileLock;
@@ -148,23 +167,40 @@ export class Fts5RetrievalPort implements RetrievalPort {
     mkdirSync(join(ctx.data_dir, "store"), { recursive: true, mode: 0o700 });
     const dbPath = join(ctx.data_dir, FTS5_RETRIEVAL_STORE_REL);
     let root: OwnedDirectory | null = null;
-    try { root = openOwnedDirectory(ctx.data_dir); } catch (error) { if (!(error instanceof Error) || error.message !== "owned_directory_unsupported") throw error; }
+    try {
+      root = openOwnedDirectory(ctx.data_dir);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "owned_directory_unsupported") throw error;
+    }
     this.ownedRoot = root;
-    try { this.lock = lockFtsGeneration(ctx.data_dir); } catch (error) { root?.close(); throw error; }
+    try {
+      this.lock = lockFtsGeneration(ctx.data_dir);
+    } catch (error) {
+      root?.close();
+      throw error;
+    }
     try {
       this.db = new Database(dbPath);
-    } catch (error) { this.lock.release(); this.ownedRoot?.close(); throw error; }
+    } catch (error) {
+      this.lock.release();
+      this.ownedRoot?.close();
+      throw error;
+    }
     try {
       this.db.exec("PRAGMA busy_timeout = 0");
       this.db.exec("PRAGMA journal_mode = WAL");
+      this.db.exec("PRAGMA synchronous = NORMAL");
       // Freed pages must not keep the text of documents purge later removes.
       this.db.exec("PRAGMA secure_delete = ON");
+      this.db.exec("PRAGMA temp_store = MEMORY");
+      this.db.exec("PRAGMA cache_size = -32768");
       initFts5RetrievalStore(this.db);
       chmodSync(dbPath, 0o600);
       this.storeIdentity = lstatSync(join(ctx.data_dir, "store"));
       this.databaseIdentity = lstatSync(dbPath);
       this.ensureEngineJson();
     } catch (error) {
+      this.stmts.clear();
       this.db.close();
       this.lock.release();
       this.ownedRoot?.close();
@@ -172,14 +208,27 @@ export class Fts5RetrievalPort implements RetrievalPort {
     }
   }
 
+  private stmt(sql: string): Statement {
+    let compiled = this.stmts.get(sql);
+    if (compiled === undefined) {
+      compiled = this.db.query(sql);
+      this.stmts.set(sql, compiled);
+    }
+    return compiled;
+  }
+
   async fenceMutations(): Promise<{ readonly store: string; assertCurrent(): void }> {
     this.assertMutable();
-    if (this.ownedRoot === null) throw new PortError("not_supported", "native mutation fencing is unsupported", false);
+    if (this.ownedRoot === null) {
+      throw new PortError("not_supported", "native mutation fencing is unsupported", false);
+    }
     // A replaced lock name must not let a still-running SQL transaction pass
     // the fence. Acquiring SQLite's writer proves that transaction has ended.
-    this.db.transaction(() => {
-      this.assertGeneration();
-    }).immediate();
+    this.db
+      .transaction(() => {
+        this.assertGeneration();
+      })
+      .immediate();
     return Object.freeze({ store: this.descriptor.id, assertCurrent: () => this.assertMutable() });
   }
 
@@ -189,9 +238,15 @@ export class Fts5RetrievalPort implements RetrievalPort {
       this.lock.assertCurrent();
       const store = lstatSync(join(this.ctx.data_dir, "store"));
       const database = lstatSync(join(this.ctx.data_dir, FTS5_RETRIEVAL_STORE_REL));
-      if (!store.isDirectory() || !database.isFile() || database.nlink !== 1 ||
-          store.dev !== this.storeIdentity.dev || store.ino !== this.storeIdentity.ino ||
-          database.dev !== this.databaseIdentity.dev || database.ino !== this.databaseIdentity.ino) {
+      if (
+        !store.isDirectory() ||
+        !database.isFile() ||
+        database.nlink !== 1 ||
+        store.dev !== this.storeIdentity.dev ||
+        store.ino !== this.storeIdentity.ino ||
+        database.dev !== this.databaseIdentity.dev ||
+        database.ino !== this.databaseIdentity.ino
+      ) {
         throw new Error("owned generation changed");
       }
     } catch {
@@ -199,96 +254,150 @@ export class Fts5RetrievalPort implements RetrievalPort {
     }
   }
 
-  async upsert(
-    docs: readonly RetrievalDoc[],
-  ): Promise<RetrievalMutationReport> {
+  async upsert(docs: readonly RetrievalDoc[]): Promise<RetrievalMutationReport> {
     this.assertMutable();
     return this.writeDocs(docs.map(validateRetrievalDoc));
   }
 
   private writeDocs(validated: readonly RetrievalDoc[]): RetrievalMutationReport {
-    this.db.transaction(() => {
-      this.assertGeneration();
-      const removeDocs = this.db.query<never, [string]>(
-        "DELETE FROM search_docs WHERE doc_id = ?",
-      );
-      const replace = this.db.query<
-        never,
-        [
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-        ]
-      >(
-        `INSERT OR REPLACE INTO search_documents (
-           doc_id, kind, title, text, sensitivity, taint, authority,
-           subjects, provenance, occurred_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      );
-      const insert = this.db.query<
-        never,
-        [
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-        ]
-      >(
-        `INSERT INTO search_docs (
-           doc_id, kind, title, text, sensitivity, taint, authority,
-           subjects, provenance, occurred_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      );
-      for (const doc of validated) {
-        removeDocs.run(doc.doc_id);
-        const bindings: [
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-          string,
-        ] = [
+    this.db
+      .transaction(() => {
+        this.assertGeneration();
+        this.writeDocsInTx(validated, false);
+      })
+      .immediate();
+    return { processed: validated.length };
+  }
+
+  private writeDocsInTx(validated: readonly RetrievalDoc[], knownEmpty: boolean): void {
+    const findExisting = this.stmt(
+      `SELECT rowid, kind, title, text, sensitivity, taint, authority,
+              subjects, provenance, occurred_at, updated_at
+       FROM search_documents WHERE doc_id = ?`,
+    );
+    const deleteFtsByRowid = this.stmt("DELETE FROM search_docs WHERE rowid = ?");
+    const updateDoc = this.stmt(
+      `UPDATE search_documents
+       SET kind = ?, title = ?, text = ?, sensitivity = ?, taint = ?, authority = ?,
+           subjects = ?, provenance = ?, occurred_at = ?, updated_at = ?
+       WHERE doc_id = ?`,
+    );
+    const insertDoc = this.stmt(
+      `INSERT INTO search_documents (
+         doc_id, kind, title, text, sensitivity, taint, authority,
+         subjects, provenance, occurred_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const lookupRowid = this.stmt("SELECT rowid FROM search_documents WHERE doc_id = ?");
+    const insertFts = this.stmt(
+      `INSERT INTO search_docs (
+         rowid, doc_id, kind, title, text, sensitivity, taint, authority,
+         subjects, provenance, occurred_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const delSubj = this.stmt("DELETE FROM search_doc_subjects WHERE doc_id = ?");
+    const insSubj = this.stmt(
+      "INSERT OR IGNORE INTO search_doc_subjects(subject, doc_id) VALUES (?, ?)",
+    );
+    const delProv = this.stmt("DELETE FROM search_doc_provenance WHERE doc_id = ?");
+    const insProv = this.stmt(
+      "INSERT OR IGNORE INTO search_doc_provenance(prov, doc_id) VALUES (?, ?)",
+    );
+
+    // Deduplicate repeated doc_ids in one batch (last write wins).
+    const deduped =
+      validated.length <= 1
+        ? validated
+        : [...new Map(validated.map((doc) => [doc.doc_id, doc] as const)).values()];
+
+    for (const doc of deduped) {
+      const sensitivity = storedSensitivity(doc.sensitivity);
+      const subjectsJson = JSON.stringify(doc.subjects);
+      const provenanceJson = JSON.stringify(doc.provenance);
+      const occurredAt = doc.occurred_at ?? "";
+      const updatedAt = doc.updated_at ?? "";
+
+      const existing = knownEmpty
+        ? null
+        : (findExisting.get(doc.doc_id) as ExistingDocRow | null);
+
+      if (
+        existing !== null &&
+        existing.kind === doc.kind &&
+        existing.title === doc.title &&
+        existing.text === doc.text &&
+        existing.sensitivity === sensitivity &&
+        existing.taint === doc.taint &&
+        existing.authority === doc.authority &&
+        existing.subjects === subjectsJson &&
+        existing.provenance === provenanceJson &&
+        existing.occurred_at === occurredAt &&
+        existing.updated_at === updatedAt
+      ) {
+        // Exact idempotent no-op: avoid FTS5 delete+reinsert churn.
+        continue;
+      }
+
+      let rowid: number;
+      if (existing !== null) {
+        deleteFtsByRowid.run(existing.rowid);
+        updateDoc.run(
+          doc.kind,
+          doc.title,
+          doc.text,
+          sensitivity,
+          doc.taint,
+          doc.authority,
+          subjectsJson,
+          provenanceJson,
+          occurredAt,
+          updatedAt,
+          doc.doc_id,
+        );
+        rowid = existing.rowid;
+        delSubj.run(doc.doc_id);
+        delProv.run(doc.doc_id);
+      } else {
+        insertDoc.run(
           doc.doc_id,
           doc.kind,
           doc.title,
           doc.text,
-          storedSensitivity(doc.sensitivity),
+          sensitivity,
           doc.taint,
           doc.authority,
-          JSON.stringify(doc.subjects),
-          JSON.stringify(doc.provenance),
-          doc.occurred_at ?? "",
-          doc.updated_at ?? "",
-        ];
-        replace.run(...bindings);
-        insert.run(...bindings);
+          subjectsJson,
+          provenanceJson,
+          occurredAt,
+          updatedAt,
+        );
+        rowid = (lookupRowid.get(doc.doc_id) as { rowid: number }).rowid;
       }
-    }).immediate();
-    return { processed: validated.length };
+
+      insertFts.run(
+        rowid,
+        doc.doc_id,
+        doc.kind,
+        doc.title,
+        doc.text,
+        sensitivity,
+        doc.taint,
+        doc.authority,
+        subjectsJson,
+        provenanceJson,
+        occurredAt,
+        updatedAt,
+      );
+
+      for (const subject of doc.subjects) insSubj.run(subject, doc.doc_id);
+      for (const prov of doc.provenance) insProv.run(prov, doc.doc_id);
+    }
   }
 
-  async rebuildFromDocuments(source: AsyncIterable<RetrievalDoc> | Iterable<RetrievalDoc>, options: { signal?: AbortSignal; snapshot_id?: string; assertCurrent?: () => void } = {}): Promise<void> {
+  async rebuildFromDocuments(
+    source: AsyncIterable<RetrievalDoc> | Iterable<RetrievalDoc>,
+    options: { signal?: AbortSignal; snapshot_id?: string; assertCurrent?: () => void } = {},
+  ): Promise<void> {
     options.signal?.throwIfAborted();
     this.assertMutable();
     this.rebuilding = true;
@@ -296,21 +405,27 @@ export class Fts5RetrievalPort implements RetrievalPort {
       const docs: RetrievalDoc[] = [];
       for await (const doc of source) {
         options.signal?.throwIfAborted();
-        if (docs.length >= 10_000) throw new PortError("config_invalid", "FTS rebuild exceeds 10000 documents", false);
-        docs.push(structuredClone(validateRetrievalDoc(doc)));
+        if (docs.length >= 10_000) {
+          throw new PortError("config_invalid", "FTS rebuild exceeds 10000 documents", false);
+        }
+        docs.push(validateRetrievalDoc(doc));
       }
       this.assertOpen();
       options.signal?.throwIfAborted();
       this.assertGeneration();
       options.assertCurrent?.();
-      this.db.transaction(() => {
-        this.assertGeneration();
-        this.db.exec("DELETE FROM search_docs; DELETE FROM search_documents");
-        this.writeDocs(docs);
-        this.setMeta("rebuilt_at", this.ctx.clock());
-        options.signal?.throwIfAborted();
-        options.assertCurrent?.();
-      }).immediate();
+      this.db
+        .transaction(() => {
+          this.assertGeneration();
+          this.db.exec(
+            "DELETE FROM search_docs; DELETE FROM search_documents; DELETE FROM search_doc_subjects; DELETE FROM search_doc_provenance;",
+          );
+          this.writeDocsInTx(docs, true);
+          this.setMeta("rebuilt_at", this.ctx.clock());
+          options.signal?.throwIfAborted();
+          options.assertCurrent?.();
+        })
+        .immediate();
       this.projectEngineJson();
     } finally {
       this.rebuilding = false;
@@ -319,7 +434,9 @@ export class Fts5RetrievalPort implements RetrievalPort {
 
   private assertMutable(): void {
     this.assertOpen();
-    if (this.rebuilding) throw new PortError("unavailable", "retrieval rebuild is in progress", true);
+    if (this.rebuilding) {
+      throw new PortError("unavailable", "retrieval rebuild is in progress", true);
+    }
     // No retained instance may publish into a replaced lock/store generation.
     this.assertGeneration();
   }
@@ -363,83 +480,74 @@ export class Fts5RetrievalPort implements RetrievalPort {
     }
 
     const ftsQuery = toFtsQuery(validated.text);
-    const clauses: string[] = [
-      ceilingSql("search_docs.sensitivity"),
-    ];
-    const bindings: (string | number)[] = [
-      SENSITIVITY_ORDER[validated.ceiling],
-    ];
+    const useFts = ftsQuery.length > 0;
+    // Empty inventory queries read indexed search_documents instead of scanning FTS5.
+    const table = useFts ? "search_docs" : "search_documents";
+    const occurredAtPair = instantPairSql(`${table}.occurred_at`);
 
-    if (ftsQuery.length > 0) {
+    const clauses: string[] = [ceilingSql(`${table}.sensitivity`)];
+    const bindings: (string | number)[] = [SENSITIVITY_ORDER[validated.ceiling]];
+
+    if (useFts) {
       clauses.push("search_docs MATCH ?");
       bindings.push(ftsQuery);
     }
     if (validated.scope.kinds !== undefined) {
-      clauses.push(`kind IN (${placeholders(validated.scope.kinds.length)})`);
+      clauses.push(`${table}.kind IN (${placeholders(validated.scope.kinds.length)})`);
       bindings.push(...validated.scope.kinds);
     }
     if (validated.scope.subjects !== undefined) {
-      clauses.push(`EXISTS (
-        SELECT 1 FROM json_each(search_docs.subjects)
-        WHERE value IN (${placeholders(validated.scope.subjects.length)})
-      )`);
+      clauses.push(
+        `EXISTS (SELECT 1 FROM search_doc_subjects AS s WHERE s.doc_id = ${table}.doc_id AND s.subject IN (${placeholders(validated.scope.subjects.length)}))`,
+      );
       bindings.push(...validated.scope.subjects);
     }
     if (validated.scope.since !== undefined) {
-      clauses.push(
-        `(search_docs.occurred_at != '' AND ${OCCURRED_AT_PAIR} >= (?, ?))`,
-      );
+      clauses.push(`(${table}.occurred_at != '' AND ${occurredAtPair} >= (?, ?))`);
       bindings.push(...instantBoundPair(validated.scope.since, "retrieval since"));
     }
     if (validated.scope.until !== undefined) {
-      clauses.push(
-        `(search_docs.occurred_at != '' AND ${OCCURRED_AT_PAIR} < (?, ?))`,
-      );
+      clauses.push(`(${table}.occurred_at != '' AND ${occurredAtPair} < (?, ?))`);
       bindings.push(...instantBoundPair(validated.scope.until, "retrieval until"));
     }
     bindings.push(validated.limit);
 
-    const snippetExpr =
-      ftsQuery.length > 0
-        ? `snippet(search_docs, 3, '[', ']', '…', ${SNIPPET_TOKENS})`
-        : `substr(text, 1, ${MATCH_ALL_SNIPPET})`;
-    const rankExpr =
-      ftsQuery.length > 0
-        ? "bm25(search_docs, 0, 0, 4.0, 1.0, 0, 0, 0, 0, 0, 0, 0)"
-        : "0";
+    const snippetExpr = useFts
+      ? `snippet(search_docs, 3, '[', ']', '…', ${SNIPPET_TOKENS})`
+      : `substr(text, 1, ${MATCH_ALL_SNIPPET})`;
+    const rankExpr = useFts
+      ? "bm25(search_docs, 0, 0, 4.0, 1.0, 0, 0, 0, 0, 0, 0, 0)"
+      : "0";
 
-    const rows = this.db
-      .query<SearchRow, (string | number)[]>(
-        `SELECT
-           doc_id,
-           -(${rankExpr}) AS score,
-           ${snippetExpr} AS snippet,
-           kind,
-           sensitivity,
-           taint,
-           authority
-         FROM search_docs
-         WHERE ${clauses.join(" AND ")}
-         ORDER BY score DESC,
-           CASE authority
-             WHEN 'owner_correction' THEN 0
-             WHEN 'owner_authored' THEN 1
-             WHEN 'connector_evidence' THEN 2
-             WHEN 'model_inference' THEN 3
-             ELSE 4
-           END,
-           doc_id
-         LIMIT ?`,
-      )
-      .all(...bindings);
+    const sql = `SELECT
+       ${table}.doc_id,
+       -(${rankExpr}) AS score,
+       ${snippetExpr} AS snippet,
+       ${table}.kind,
+       ${table}.sensitivity,
+       ${table}.taint,
+       ${table}.authority
+     FROM ${table}
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY score DESC,
+       CASE ${table}.authority
+         WHEN 'owner_correction' THEN 0
+         WHEN 'owner_authored' THEN 1
+         WHEN 'connector_evidence' THEN 2
+         WHEN 'model_inference' THEN 3
+         ELSE 4
+       END,
+       ${table}.doc_id
+     LIMIT ?`;
+
+    const rows = this.stmt(sql).all(...bindings) as SearchRow[];
 
     this.assertDeadline(started, validated.deadline_ms);
 
     const hits: RetrievalHit[] = rows.map((row) => ({
       doc_id: row.doc_id,
       score: row.score,
-      snippet:
-        ftsQuery.length === 0 ? matchAllSnippet(row.snippet) : row.snippet,
+      snippet: !useFts ? matchAllSnippet(row.snippet) : row.snippet,
       kind: row.kind,
       sensitivity: row.sensitivity,
       taint: row.taint,
@@ -465,16 +573,44 @@ export class Fts5RetrievalPort implements RetrievalPort {
 
   private removeMatching(ids: readonly string[], byProvenance: boolean): RetrievalMutationReport {
     this.assertMutable();
-    const values = JSON.stringify(byProvenance ? ids.flatMap(id => [id, `event:${id}`]) : ids);
-    this.db.transaction(() => {
-      this.assertGeneration();
-      for (const table of ["search_documents", "search_docs"] as const) {
-        const condition = byProvenance
-          ? `EXISTS (SELECT 1 FROM json_each(${table}.provenance) AS p WHERE p.value IN (SELECT value FROM json_each(?)))`
-          : "doc_id IN (SELECT value FROM json_each(?))";
-        this.db.query<never, [string]>(`DELETE FROM ${table} WHERE ${condition}`).run(values);
-      }
-    }).immediate();
+    this.db
+      .transaction(() => {
+        this.assertGeneration();
+        if (ids.length === 0) return;
+
+        const targetDocIds = new Set<string>();
+        if (byProvenance) {
+          const expanded = [...new Set(ids.flatMap((id) => [id, `event:${id}`]))];
+          for (const group of chunks(expanded, LOOKUP_CHUNK)) {
+            const ph = placeholders(group.length);
+            for (const row of this.db
+              .query<{ doc_id: string }, string[]>(
+                `SELECT DISTINCT doc_id FROM search_doc_provenance WHERE prov IN (${ph})`,
+              )
+              .all(...group)) {
+              targetDocIds.add(row.doc_id);
+            }
+          }
+        } else {
+          for (const id of ids) targetDocIds.add(id);
+        }
+
+        if (targetDocIds.size === 0) return;
+        const delFts = this.stmt("DELETE FROM search_docs WHERE rowid = ?");
+        for (const group of chunks([...targetDocIds], LOOKUP_CHUNK)) {
+          const ph = placeholders(group.length);
+          const rowids = this.db
+            .query<{ rowid: number }, string[]>(
+              `SELECT rowid FROM search_documents WHERE doc_id IN (${ph})`,
+            )
+            .all(...group);
+          for (const { rowid } of rowids) delFts.run(rowid);
+          this.db.query(`DELETE FROM search_documents WHERE doc_id IN (${ph})`).run(...group);
+          this.db.query(`DELETE FROM search_doc_subjects WHERE doc_id IN (${ph})`).run(...group);
+          this.db.query(`DELETE FROM search_doc_provenance WHERE doc_id IN (${ph})`).run(...group);
+        }
+      })
+      .immediate();
     if (byProvenance) this.sealErasedEvidence();
     return { processed: ids.length };
   }
@@ -486,13 +622,12 @@ export class Fts5RetrievalPort implements RetrievalPort {
    */
   private sealErasedEvidence(): void {
     this.db.exec("INSERT INTO search_docs(search_docs) VALUES ('rebuild')");
-    // A reader holding the file open keeps old pages in the log or the file. Say
-    // so, so the purge operation stays pending and is retried, instead of
-    // reporting absence over bytes that are still there.
-    const priorTimeout = this.db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout ?? 0;
+    const priorTimeout =
+      this.db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout ?? 0;
     this.db.exec("PRAGMA busy_timeout=2000");
     try {
-      const checkpoint = () => this.db.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy !== 0;
+      const checkpoint = () =>
+        this.db.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy !== 0;
       if (checkpoint()) throw new Error("retrieval store files are busy; retry");
       this.db.exec("VACUUM");
       if (checkpoint()) throw new Error("retrieval store files are busy; retry");
@@ -513,25 +648,32 @@ export class Fts5RetrievalPort implements RetrievalPort {
   private verifyMatching(ids: readonly string[], byProvenance: boolean): AbsenceProof {
     this.assertOpen();
     const found: string[] = [];
-    const condition = byProvenance
-      ? "EXISTS (SELECT 1 FROM json_each(d.provenance) AS p WHERE p.value IN (r.id, 'event:' || r.id))"
-      : "d.doc_id = r.id";
     for (const group of chunks(ids, LOOKUP_CHUNK)) {
       if (group.length === 0) continue;
-      found.push(
-        ...this.db
-          .query<{ doc_id: string }, [string]>(
-            `WITH requested(id) AS (SELECT value FROM json_each(?))
-             SELECT DISTINCT r.id AS doc_id FROM requested AS r
-              WHERE EXISTS (
-                SELECT 1 FROM search_documents AS d WHERE ${condition}
-              ) OR EXISTS (
-                SELECT 1 FROM search_docs AS d WHERE ${condition}
-              ) ORDER BY doc_id`,
-          )
-          .all(JSON.stringify(group))
-          .map(({ doc_id }) => doc_id),
-      );
+      if (byProvenance) {
+        found.push(
+          ...(
+            this.stmt(
+              `WITH requested(id) AS (SELECT value FROM json_each(?))
+               SELECT DISTINCT r.id AS doc_id FROM requested AS r
+                WHERE EXISTS (
+                  SELECT 1 FROM search_doc_provenance AS p
+                  WHERE p.prov = r.id OR p.prov = 'event:' || r.id
+                ) ORDER BY doc_id`,
+            ).all(JSON.stringify(group)) as Array<{ doc_id: string }>
+          ).map(({ doc_id }) => doc_id),
+        );
+      } else {
+        const ph = placeholders(group.length);
+        found.push(
+          ...this.db
+            .query<{ doc_id: string }, string[]>(
+              `SELECT doc_id FROM search_documents WHERE doc_id IN (${ph}) ORDER BY doc_id`,
+            )
+            .all(...group)
+            .map(({ doc_id }) => doc_id),
+        );
+      }
     }
     return {
       checked: ids.length,
@@ -553,11 +695,8 @@ export class Fts5RetrievalPort implements RetrievalPort {
   async health(): Promise<PortHealth> {
     this.assertOpen();
     const count =
-      this.db
-        .query<{ count: number }, []>(
-          "SELECT count(*) AS count FROM search_docs",
-        )
-        .get()?.count ?? 0;
+      (this.stmt("SELECT count(*) AS count FROM search_documents").get() as { count: number } | null)
+        ?.count ?? 0;
     return { status: "ready", detail: { documents: count } };
   }
 
@@ -565,7 +704,13 @@ export class Fts5RetrievalPort implements RetrievalPort {
     if (this.closingFailure !== null) throw this.closingFailure;
     if (this.closed) return;
     this.closed = true;
-    try { this.db.close(); this.lock.release(); } finally { this.ownedRoot?.close(); }
+    this.stmts.clear();
+    try {
+      this.db.close();
+      this.lock.release();
+    } finally {
+      this.ownedRoot?.close();
+    }
   }
 
   /** Dispose only this separate derived store; the main ledger is never opened here. */
@@ -573,48 +718,58 @@ export class Fts5RetrievalPort implements RetrievalPort {
     this.assertOpen();
     const root = this.ownedRoot;
     if (root === null) throw new Error("owned_directory_unsupported");
-    try { root.assertCurrent(); } catch {
-      this.closed = true; root.close();
+    try {
+      root.assertCurrent();
+    } catch {
+      this.closed = true;
+      root.close();
       this.closingFailure = new Error("owned_generation_changed_restart_required");
       throw this.closingFailure;
     }
     validateFtsGeneration(this.ctx);
     const expectedStore = root.childIdentity("store");
     const checkpoint = this.db.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get();
-    if (checkpoint?.busy !== 0) throw new PortError("unavailable", "owned FTS generation has active readers", true);
+    if (checkpoint?.busy !== 0) {
+      throw new PortError("unavailable", "owned FTS generation has active readers", true);
+    }
     this.closed = true;
-    try { this.db.close(); } catch (error) { root.close(); throw error; }
-    try { removeFtsGeneration(this.ctx, root, expectedStore); } finally { root.close(); this.lock.release(); }
+    this.stmts.clear();
+    try {
+      this.db.close();
+    } catch (error) {
+      root.close();
+      throw error;
+    }
+    try {
+      removeFtsGeneration(this.ctx, root, expectedStore);
+    } finally {
+      root.close();
+      this.lock.release();
+    }
   }
 
   private assertOpen(): void {
     if (this.closed) {
-      throw new PortError(
-        "unavailable",
-        "retrieval port is closed",
-        false,
-      );
+      throw new PortError("unavailable", "retrieval port is closed", false);
     }
   }
 
   private assertDeadline(started: number, deadlineMs: number): void {
     if (Date.now() - started > deadlineMs) {
-      throw new PortError(
-        "timeout",
-        "retrieval search exceeded deadline_ms",
-        true,
-      );
+      throw new PortError("timeout", "retrieval search exceeded deadline_ms", true);
     }
   }
 
   private meta(key: string): string | null {
-    return this.db.query<{ value: string }, [string]>(
-      "SELECT value FROM retrieval_meta WHERE key = ?",
-    ).get(key)?.value ?? null;
+    return (
+      (this.stmt("SELECT value FROM retrieval_meta WHERE key = ?").get(key) as {
+        value: string;
+      } | null)?.value ?? null
+    );
   }
 
   private setMeta(key: string, value: string): void {
-    this.db.query("INSERT OR REPLACE INTO retrieval_meta(key, value) VALUES (?, ?)").run(key, value);
+    this.stmt("INSERT OR REPLACE INTO retrieval_meta(key, value) VALUES (?, ?)").run(key, value);
   }
 
   private committedEngine(): EngineJson {
@@ -688,7 +843,12 @@ export async function eraseOwnedFts5Generation(ctx: PortContext): Promise<void> 
   try {
     const expectedStore = root.childIdentity("store");
     lock = root.tryLock(["writer.lock"]) ?? undefined;
-    if (lock === undefined) throw new PortError("lease_required", "owned FTS generation is busy", true);
+    if (lock === undefined) {
+      throw new PortError("lease_required", "owned FTS generation is busy", true);
+    }
     removeFtsGeneration(ctx, root, expectedStore);
-  } finally { root.close(); lock?.release(); }
+  } finally {
+    root.close();
+    lock?.release();
+  }
 }

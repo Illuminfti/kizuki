@@ -10,6 +10,7 @@ import { worldFixture } from "../serving/world-fixture";
 import { getClaim } from "../../src/claims/store";
 import { pendingWorldCanonClaims, worldCanonTarget } from "../../src/canon/world-materialization";
 import { applyCanonWrite } from "../../src/canon/apply";
+import { requireCanonWriteCapacity } from "../../src/canon/capacity";
 import { CanonWriteError } from "../../src/canon/errors";
 import { createBudgetTracker } from "../../src/canon/budget";
 import { undoReceipt } from "../../src/canon/undo";
@@ -419,6 +420,22 @@ describe("the writer at the ceiling", () => {
     expect(report.canon?.state).toBe("scan_limited");
     expect(report.canon?.next).toContain("max_scan_files");
     expect(report.failures.some(line => line.includes("counts are incomplete"))).toBe(true);
+  });
+
+  test("fatal scan skips without budget exhaustion report actual skip codes instead of blaming max_scan_files", () => {
+    const { vault } = fixture(100);
+    mkdirSync(join(vault, "topics"), { recursive: true });
+    writeFileSync(join(vault, "topics", "broken.md"), "---\nid: [unterminated\n---\nbroken\n");
+    let refusal: unknown;
+    try {
+      requireCanonWriteCapacity(vault, true, 1, 100);
+    } catch (error) { refusal = error; }
+    expect(refusal).toBeInstanceOf(CanonWriteError);
+    const err = refusal as CanonWriteError;
+    expect(err.code).toBe("canon_scan_incomplete");
+    expect(err.message).toContain("parse");
+    expect(err.message).not.toContain("max_scan_files");
+    expect(err.message).not.toContain("max_scan_bytes");
   });
 
 });

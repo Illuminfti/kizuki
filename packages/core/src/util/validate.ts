@@ -39,6 +39,15 @@ export function snapshotDataRecord(
   errors: string[],
   maxKeys: number,
 ): Record<string, unknown> | undefined {
+  const snapshot = copyDataRecord(value, path, errors, maxKeys);
+  return snapshot === undefined ? undefined : Object.freeze(snapshot);
+}
+
+// Keep the first pass shallow. All descriptors must be observed before any
+// child is visited, including when a later child is an invalid value.
+function copyDataRecord(
+  value: unknown, path: string, errors: string[], maxKeys: number,
+): Record<string, unknown> | undefined {
   if (!isPlainObject(value)) {
     errors.push(`${path}: must be a plain object`);
     return undefined;
@@ -61,7 +70,7 @@ export function snapshotDataRecord(
     }
     out[key] = property.value;
   }
-  return Object.freeze(out);
+  return out;
 }
 
 /** A dense data array; reject named, hidden, symbol and accessor properties. */
@@ -71,6 +80,13 @@ export function snapshotDataArray(
   maxLength: number,
   errors: string[],
 ): readonly unknown[] | undefined {
+  const snapshot = copyDataArray(value, path, maxLength, errors);
+  return snapshot === undefined ? undefined : Object.freeze(snapshot);
+}
+
+function copyDataArray(
+  value: unknown, path: string, maxLength: number, errors: string[],
+): unknown[] | undefined {
   if (!Array.isArray(value)) {
     errors.push(`${path}: must be an array`);
     return undefined;
@@ -96,7 +112,7 @@ export function snapshotDataArray(
     }
     items.push(property.value);
   }
-  return Object.freeze(items);
+  return items;
 }
 
 export function isNonEmptyString(v: unknown): v is string {
@@ -206,12 +222,11 @@ function cloneArray(
   budget: JsonBudget,
   stack: WeakSet<object>,
 ): ExactJson[] | undefined {
-  const snapshot = snapshotDataArray(value, path, limits.maxArrayLength, errors);
+  const snapshot = copyDataArray(value, path, limits.maxArrayLength, errors);
   if (snapshot === undefined) return undefined;
 
   stack.add(value);
   charge(budget, 2, path, limits, errors);
-  const items: ExactJson[] = [];
   for (let index = 0; index < snapshot.length; index += 1) {
     if (index > 0) charge(budget, 1, path, limits, errors);
     const item = walkExactJson(
@@ -227,10 +242,10 @@ function cloneArray(
       stack.delete(value);
       return undefined;
     }
-    items.push(item);
+    snapshot[index] = item;
   }
   stack.delete(value);
-  return Object.freeze(items) as ExactJson[];
+  return Object.freeze(snapshot) as ExactJson[];
 }
 
 function cloneObject(
@@ -242,13 +257,12 @@ function cloneObject(
   budget: JsonBudget,
   stack: WeakSet<object>,
 ): { [key: string]: ExactJson } | undefined {
-  const snapshot = snapshotDataRecord(value, path, errors, limits.maxKeysPerObject);
+  const snapshot = copyDataRecord(value, path, errors, limits.maxKeysPerObject);
   if (snapshot === undefined) return undefined;
   const keys = Object.keys(snapshot);
 
   stack.add(value);
   charge(budget, 2, path, limits, errors);
-  const out = Object.create(null) as { [key: string]: ExactJson };
   for (let index = 0; index < keys.length; index += 1) {
     const key = keys[index]!;
     if (FORBIDDEN_KEYS.has(key)) {
@@ -276,15 +290,12 @@ function cloneObject(
       stack.delete(value);
       return undefined;
     }
-    Object.defineProperty(out, key, {
-      value: cloned,
-      enumerable: true,
-      writable: false,
-      configurable: false,
-    });
+    // The local snapshot has no prototype and contains only own data
+    // properties. Replace each value in place before freezing it once.
+    snapshot[key] = cloned;
   }
   stack.delete(value);
-  return Object.freeze(out);
+  return Object.freeze(snapshot) as { [key: string]: ExactJson };
 }
 
 function charge(

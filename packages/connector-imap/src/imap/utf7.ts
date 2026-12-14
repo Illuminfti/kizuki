@@ -2,25 +2,24 @@ const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,
 
 function decodeChunk(chunk: string): string | null {
   let bits = 0;
-  let accumulator = 0;
+  let acc = 0;
   const units: number[] = [];
-  for (const character of chunk) {
-    const value = BASE64.indexOf(character);
+  for (const ch of chunk) {
+    const value = BASE64.indexOf(ch);
     if (value === -1) return null;
-    accumulator = (accumulator << 6) | value;
+    acc = (acc << 6) | value;
     bits += 6;
     if (bits >= 16) {
       bits -= 16;
-      units.push((accumulator >> bits) & 0xffff);
+      units.push((acc >> bits) & 0xffff);
     }
   }
-  if (bits >= 6 || (accumulator & ((1 << bits) - 1)) !== 0) return null;
-  // Modified UTF-7 carries UTF-16: preserve malformed runs rather than
-  // emitting lone surrogates that become replacement characters in UTF-8.
-  for (let index = 0; index < units.length; index += 1) {
-    const unit = units[index]!;
+  if (bits >= 6 || (acc & ((1 << bits) - 1)) !== 0) return null;
+  // Validate UTF-16 surrogate pairs so malformed runs stay verbatim instead of U+FFFD.
+  for (let i = 0; i < units.length; i += 1) {
+    const unit = units[i]!;
     if (unit >= 0xd800 && unit <= 0xdbff) {
-      const next = units[++index];
+      const next = units[++i];
       if (next === undefined || next < 0xdc00 || next > 0xdfff) return null;
     } else if (unit >= 0xdc00 && unit <= 0xdfff) {
       return null;
@@ -29,10 +28,7 @@ function decodeChunk(chunk: string): string | null {
   return String.fromCharCode(...units);
 }
 
-/**
- * RFC 3501 modified UTF-7. A malformed run is left verbatim: a mailbox name
- * the server chose is not the connector's to reject.
- */
+/** RFC 3501 modified UTF-7; malformed runs stay verbatim. */
 export function decodeModifiedUtf7(wire: string): string {
   let out = "";
   let index = 0;
@@ -43,16 +39,7 @@ export function decodeModifiedUtf7(wire: string): string {
     const end = wire.indexOf("-", start + 1);
     if (end === -1) return out + wire.slice(start);
     const chunk = wire.slice(start + 1, end);
-    if (chunk.length === 0) {
-      out += "&";
-    } else {
-      const decoded = decodeChunk(chunk);
-      if (decoded === null) {
-        out += wire.slice(start, end + 1);
-      } else {
-        out += decoded;
-      }
-    }
+    out += chunk.length === 0 ? "&" : (decodeChunk(chunk) ?? wire.slice(start, end + 1));
     index = end + 1;
   }
   return out;

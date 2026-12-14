@@ -11,8 +11,7 @@ connector; it supplies no live-account evidence. Registration does not
 establish real-account qualification.
 
 Provider pricing, quotas and the exact loopback-callback rule were last read
-from official documentation on 2026-09-02 in
-[the lane specification](../../docs/wave1/specs/connector-x.md) and have not
+from official documentation on 2026-09-02 and have not
 been re-verified since. Re-check them before funding access or attempting the
 first real enrollment; nothing in this package authorizes spend.
 

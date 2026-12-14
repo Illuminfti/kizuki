@@ -10,7 +10,7 @@ import type { CanonChunk, RetrievalPort, ServeContext } from "@kizuki/core";
 import { listClaims } from "@kizuki/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { MemtEngine } from "@kizuki/memt";
+import { MemtEngine } from "@kizuki/memt";
 import { createServer } from "../src/server";
 import { recordedPage } from "../../core/test/helpers/recorded-page";
 import { call, connectClient, envelopeOf, errorOf, pageIds, resolvedCanon, captured, claimId } from "./client";
@@ -543,18 +543,16 @@ describe("the stdio MCP server over a real client", () => {
   test("transient MemT errors degrade gracefully on context_packet/system_health and map SQLITE_BUSY to busy on memt tools", async () => {
     const running = live();
     const busyError = Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
-    const failingMemt = {
-      isGpuOnline: false,
-      status: async () => { throw busyError; },
-      experiences: {
-        countExperiences: () => { throw busyError; },
-        searchExperiences: () => { throw busyError; },
-      },
-      snapshots: {
-        listSnapshots: () => { throw busyError; },
-      },
-      close: async () => {},
-    } as unknown as MemtEngine;
+    // Keep the real registry binding and revision checks. Inject faults only
+    // at the operations whose retry and degradation behavior is under test.
+    const failingMemt = new MemtEngine({ vaultPath: running.vaultPath, env: {} });
+    open.push(() => failingMemt.close());
+    let statusCalls = 0;
+    let countCalls = 0;
+    failingMemt.status = async () => { statusCalls++; throw busyError; };
+    failingMemt.experiences.countExperiences = () => { countCalls++; throw busyError; };
+    failingMemt.experiences.searchExperiences = () => { throw busyError; };
+    failingMemt.snapshots.listSnapshots = () => { throw busyError; };
 
     const server = createServer(running.agent("reader-personal"), { memtEngine: failingMemt });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -584,5 +582,7 @@ describe("the stdio MCP server over a real client", () => {
     expect(refusal.error).toBe("busy");
     expect(refusal.retry_after_seconds).toBe(1);
     expect(refusal.message).not.toContain("database is locked");
+    expect(statusCalls).toBe(1);
+    expect(countCalls).toBeGreaterThan(0);
   });
 });

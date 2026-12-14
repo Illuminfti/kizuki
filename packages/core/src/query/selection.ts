@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { placeholders } from "../util/sql";
 import { rawRef, rawSubjectNamespace, type RawSubjectRef } from "../contracts/claim-v2";
 
 /** Resolved request filters, never authority. Public callers provide wire refs;
@@ -8,6 +9,18 @@ export interface EvidenceSelection {
   readonly subjects?: readonly RawSubjectRef[];
   readonly source?: { readonly sourceKey: string | null; readonly captureEventId: string | null };
 }
+
+/** SQLite selects the first duplicate key and JSON.parse the last. Only an
+ * unambiguous text ID can witness a subject grant, selection or coverage gap. */
+export function eventSubjectSql(count: number | "json"): string {
+  const values = count === "json" ? "SELECT value FROM json_each(?)" : placeholders(count);
+  return `EXISTS(SELECT 1 FROM json_each(events.subjects) es
+    WHERE CASE WHEN es.type='object' THEN (
+      SELECT CASE WHEN count(*)=1 AND max(type)='text' THEN max(atom) END
+        FROM json_each(es.value) WHERE key='subject_id'
+    ) END IN (${values}))`;
+}
+
 export function rawSubjectMembership(raw: RawSubjectRef): { sql: string; bindings: string[] } | null {
   if (!rawRef(raw)) return null;
   if (raw.kind === "occurrence") return {
@@ -17,7 +30,7 @@ export function rawSubjectMembership(raw: RawSubjectRef): { sql: string; binding
   };
   if (!("namespace" in raw)) return null;
   return { sql: `events.connector_id=? AND EXISTS(SELECT 1 FROM source_event_bindings b WHERE b.event_id=events.event_id AND b.source_key=?)
-    AND EXISTS(SELECT 1 FROM json_each(events.subjects) s WHERE json_extract(s.value,'$.subject_id')=?)`,
+    AND ${eventSubjectSql(1)}`,
     bindings: [raw.namespace.connector_id, raw.namespace.source_key, raw.id] };
 }
 export function selectedEventSql(selection: EvidenceSelection | undefined): { sql: string; bindings: string[] } {

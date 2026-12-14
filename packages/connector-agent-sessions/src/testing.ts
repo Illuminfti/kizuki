@@ -5,7 +5,6 @@ import { FIXTURE_FILES } from "./fixture";
 
 export { FIXTURE_FILES, FIXTURE_NOW } from "./fixture";
 
-/** Writes the synthetic transcripts for one flavor under `root`. */
 export async function writeFixtureTree(root: string, flavor: SessionFlavor): Promise<void> {
   for (const [relpath, lines] of Object.entries(FIXTURE_FILES[flavor])) {
     const target = path.join(root, relpath);

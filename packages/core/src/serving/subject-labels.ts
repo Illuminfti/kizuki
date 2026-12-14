@@ -7,7 +7,8 @@ import { getClaim } from "../claims/store";
 import { claimReadSql } from "../claims/read-scope";
 import { compareText } from "../util/order";
 import { stringArray, type CanonPage } from "../vault/pages";
-import { pageDecision, type CanonIndex } from "./canon";
+import { ServeError } from "./types";
+import { CanonUnreadableError, pageDecision, type CanonIndex } from "./canon";
 import { claimReader } from "./claims";
 import type { CanonChunk, QuotedChunk, SubjectLabel, SubjectLabelDegradation } from "./types";
 
@@ -43,7 +44,12 @@ export function projectSubjectLabels(index: CanonIndex, grant: Grant, at: string
     }
     return result;
   }
-  catch { return { labels: new Map(), audit: new Map(), degraded: ["subject-labels-unavailable"] }; }
+  catch (error) {
+    // When this is the first page read in an event-only request, a held or
+    // incomplete canon snapshot remains a refusal, never an omitted label.
+    if (error instanceof ServeError || error instanceof CanonUnreadableError) throw error;
+    return { labels: new Map(), audit: new Map(), degraded: ["subject-labels-unavailable"] };
+  }
 }
 
 function readSubjectLabels(index: CanonIndex, grant: Grant, at: string, subjects: readonly string[]): SubjectLabelProjection {

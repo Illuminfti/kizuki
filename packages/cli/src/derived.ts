@@ -1,19 +1,18 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
-import type { CanonReceipt, CaptureEvent, LedgerCursor, RetrievalPort } from "@kizuki/core";
-import {
-  count,
-  countCanonReceipts,
-  countSince,
-  isLiveCanonPage,
-  isPlainObject,
-  listCanonPagesReport,
-  listCanonReceipts,
-  pendingRetrievalOps,
-  readSince,
-} from "@kizuki/core";
-import { indexEvents, indexPage, publishLedgerEvent, reconcileDerivedPagesWhenChanged, removeCanonPath } from "@kizuki/core/internal";
+import { countCanonReceipts, listCanonReceipts } from "../../core/src/canon/receipts";
+import type { CanonReceipt } from "../../core/src/canon/receipts";
+import { pendingRetrievalOps } from "../../core/src/claims/store";
+import type { CaptureEvent } from "../../core/src/contracts/event";
+import type { RetrievalPort } from "../../core/src/contracts/retrieval";
+import { reconcileDerivedPagesWhenChanged } from "../../core/src/derived-refresh";
+import { count, countSince, readSince } from "../../core/src/ledger/ledger";
+import type { LedgerCursor } from "../../core/src/ledger/ledger";
+import { publishLedgerEvent } from "../../core/src/retrieval/events";
+import { indexEvents, indexPage, removeCanonPath } from "../../core/src/search/indexer";
+import { isPlainObject } from "../../core/src/util/validate";
+import { isLiveCanonPage, listCanonPagesReport } from "../../core/src/vault/pages";
 import { writeAtomicFile } from "./atomic-file";
 
 export const INDEX_CURSOR_SCHEMA = "kizuki.cli.index-cursor/v1" as const;

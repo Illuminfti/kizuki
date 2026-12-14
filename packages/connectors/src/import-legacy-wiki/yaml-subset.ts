@@ -1,24 +1,12 @@
-/**
- * The scalar half of the wiki frontmatter reader: quoting, comments, flow
- * collections, block scalars, and the refusals that name a YAML construct the
- * subset does not cover. Nothing here reaches outside one line except a block
- * scalar, which is why it holds the shared reader cursor.
- */
-
 import { sanitizeLine } from "../legacy/coerce";
 
 const NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 export const KEY = /^[^\s:#][^:]*$/;
-
 export const MAX_FRONTMATTER_KEYS = 500;
 export const MAX_FRONTMATTER_DEPTH = 8;
 
-export interface Reader {
-  lines: string[];
-  index: number;
-  keys: number;
-  problems: string[];
-}
+export interface Reader { lines: string[]; index: number; keys: number; problems: string[]; }
+export type Chomp = "clip" | "strip" | "keep";
 
 export class Unparsable extends Error {
   constructor(rule: string) {
@@ -27,144 +15,90 @@ export class Unparsable extends Error {
   }
 }
 
-function countKey(reader: Reader): void {
-  reader.keys += 1;
-  if (reader.keys > MAX_FRONTMATTER_KEYS) {
-    throw new Unparsable(`more than ${MAX_FRONTMATTER_KEYS} keys`);
-  }
-}
-
-/**
- * The one insertion rule every mapping form shares — block, sequence item and
- * flow alike. The first value for a key wins and the repeat is reported: a
- * reader that kept the last would resolve a page's type or label to whichever
- * of two lines came second, which is not a decision the estate made.
- */
-export function insertKey(
-  data: Record<string, unknown>,
-  rawKey: string,
-  value: unknown,
-  reader: Reader | null,
-): void {
+export function insertKey(data: Record<string, unknown>, rawKey: string, value: unknown, reader: Reader | null): void {
   const key = rawKey.trim();
   if (!KEY.test(key)) throw new Unparsable("unusable key");
-  if (reader !== null) countKey(reader);
+  if (reader !== null && ++reader.keys > MAX_FRONTMATTER_KEYS) {
+    throw new Unparsable(`more than ${MAX_FRONTMATTER_KEYS} keys`);
+  }
   if (Object.prototype.hasOwnProperty.call(data, key)) {
-    reader?.problems.push(
-      `duplicate key ${JSON.stringify(sanitizeLine(key, 120))}`,
-    );
+    reader?.problems.push(`duplicate key ${JSON.stringify(sanitizeLine(key, 120))}`);
     return;
   }
-  // Defined rather than assigned: a key named after an Object member must
-  // become data on this object, never a change to its prototype.
-  Object.defineProperty(data, key, {
-    value,
-    enumerable: true,
-    configurable: true,
-    writable: true,
-  });
+  Object.defineProperty(data, key, { value, enumerable: true, configurable: true, writable: true });
 }
 
 export function indentOf(line: string): number {
   let indent = 0;
   while (indent < line.length) {
-    const character = line[indent];
-    if (character === " ") {
-      indent += 1;
-      continue;
-    }
-    if (character === "\t") throw new Unparsable("tab in indentation");
-    break;
+    const ch = line[indent];
+    if (ch === " ") indent += 1;
+    else if (ch === "\t") throw new Unparsable("tab in indentation");
+    else break;
   }
   return indent;
 }
 
-function isSkippable(line: string): boolean {
-  const trimmed = line.trim();
-  return trimmed.length === 0 || trimmed.startsWith("#");
-}
-
-/** Index of the next line that carries structure, or -1 at the end. */
 export function peek(reader: Reader): number {
   let index = reader.index;
-  while (
-    index < reader.lines.length &&
-    isSkippable(reader.lines[index] as string)
-  ) {
+  while (index < reader.lines.length) {
+    const trimmed = (reader.lines[index] as string).trim();
+    if (trimmed.length > 0 && !trimmed.startsWith("#")) return index;
     index += 1;
   }
-  return index < reader.lines.length ? index : -1;
+  return -1;
 }
 
-export function stripComment(raw: string): string {
+function scanUnquoted(raw: string, onChar: (ch: string, index: number) => boolean): void {
   let quote: '"' | "'" | undefined;
   let escaped = false;
   for (let i = 0; i < raw.length; i += 1) {
-    const character = raw[i];
+    const ch = raw[i]!;
     if (quote === '"') {
       if (escaped) escaped = false;
-      else if (character === "\\") escaped = true;
-      else if (character === '"') quote = undefined;
-      continue;
-    }
-    if (quote === "'") {
-      if (character === "'") quote = undefined;
-      continue;
-    }
-    if (character === '"' || character === "'") {
-      quote = character;
-      continue;
-    }
-    // YAML only starts a comment after whitespace, so `a#b` stays one scalar.
-    if (character === "#" && i > 0 && /\s/.test(raw[i - 1] as string)) {
-      return raw.slice(0, i);
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') quote = undefined;
+    } else if (quote === "'") {
+      if (ch === "'") quote = undefined;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (onChar(ch, i)) {
+      return;
     }
   }
-  return raw;
+}
+
+export function stripComment(raw: string): string {
+  let cut = raw.length;
+  scanUnquoted(raw, (ch, i) => {
+    if (ch === "#" && i > 0 && /\s/.test(raw[i - 1] as string)) {
+      cut = i;
+      return true;
+    }
+    return false;
+  });
+  return cut === raw.length ? raw : raw.slice(0, cut);
 }
 
 export function refuseSpecial(content: string): void {
-  if (content.startsWith("&"))
-    throw new Unparsable("anchors are not supported");
-  if (content.startsWith("*"))
-    throw new Unparsable("aliases are not supported");
+  if (content.startsWith("&")) throw new Unparsable("anchors are not supported");
+  if (content.startsWith("*")) throw new Unparsable("aliases are not supported");
   if (content.startsWith("!")) throw new Unparsable("tags are not supported");
-  if (content.startsWith("%"))
-    throw new Unparsable("directives are not supported");
-  if (content === "?" || content.startsWith("? ")) {
-    throw new Unparsable("complex keys are not supported");
-  }
+  if (content.startsWith("%")) throw new Unparsable("directives are not supported");
+  if (content === "?" || content.startsWith("? ")) throw new Unparsable("complex keys are not supported");
 }
 
 function splitFlow(inner: string): string[] {
   const parts: string[] = [];
   let start = 0;
-  let quote: '"' | "'" | undefined;
-  let escaped = false;
-  for (let i = 0; i < inner.length; i += 1) {
-    const character = inner[i];
-    if (quote === '"') {
-      if (escaped) escaped = false;
-      else if (character === "\\") escaped = true;
-      else if (character === '"') quote = undefined;
-      continue;
-    }
-    if (quote === "'") {
-      if (character === "'") quote = undefined;
-      continue;
-    }
-    if (character === '"' || character === "'") {
-      quote = character;
-      continue;
-    }
-    if (character === "[" || character === "{") {
-      throw new Unparsable("nested flow collections are not supported");
-    }
-    if (character === ",") {
+  scanUnquoted(inner, (ch, i) => {
+    if (ch === "[" || ch === "{") throw new Unparsable("nested flow collections are not supported");
+    if (ch === ",") {
       parts.push(inner.slice(start, i));
       start = i + 1;
     }
-  }
+    return false;
+  });
   parts.push(inner.slice(start));
   return parts;
 }
@@ -194,64 +128,37 @@ function parseQuoted(value: string): string | undefined {
 
 export function parseScalar(raw: string, reader: Reader | null = null): unknown {
   const value = raw.trim();
-  if (value.length === 0 || value === "~" || value.toLowerCase() === "null") {
-    return null;
-  }
+  const lower = value.toLowerCase();
+  if (value.length === 0 || value === "~" || lower === "null") return null;
   refuseSpecial(value);
-  if (value.startsWith('"') || value.startsWith("'")) {
-    // An unterminated quote is a plain scalar here rather than a refusal: it
-    // is the single most common hand-editing slip in a wiki.
-    return parseQuoted(value) ?? value;
-  }
+  if (value.startsWith('"') || value.startsWith("'")) return parseQuoted(value) ?? value;
   if (value.startsWith("[")) {
-    if (!value.endsWith("]"))
-      throw new Unparsable("multi-line flow is not supported");
+    if (!value.endsWith("]")) throw new Unparsable("multi-line flow is not supported");
     const inner = value.slice(1, -1).trim();
-    return inner.length === 0
-      ? []
-      : splitFlow(inner).map((item) => parseScalar(item, reader));
+    return inner.length === 0 ? [] : splitFlow(inner).map((item) => parseScalar(item, reader));
   }
   if (value.startsWith("{")) {
-    if (!value.endsWith("}"))
-      throw new Unparsable("multi-line flow is not supported");
+    if (!value.endsWith("}")) throw new Unparsable("multi-line flow is not supported");
     const inner = value.slice(1, -1).trim();
     const mapping: Record<string, unknown> = {};
     if (inner.length === 0) return mapping;
     for (const pair of splitFlow(inner)) {
-      const separator = pair.indexOf(":");
-      if (separator <= 0)
-        throw new Unparsable("flow mapping needs key: value pairs");
-      // A flow mapping is a mapping: the same key grammar, the same key
-      // budget and the same duplicate rule as the block form.
-      insertKey(
-        mapping,
-        pair.slice(0, separator),
-        parseScalar(pair.slice(separator + 1), reader),
-        reader,
-      );
+      const sep = pair.indexOf(":");
+      if (sep <= 0) throw new Unparsable("flow mapping needs key: value pairs");
+      insertKey(mapping, pair.slice(0, sep), parseScalar(pair.slice(sep + 1), reader), reader);
     }
     return mapping;
   }
-  const lower = value.toLowerCase();
   if (lower === "true") return true;
   if (lower === "false") return false;
-  if (NUMBER.test(value)) return Number(value);
-  return value;
+  return NUMBER.test(value) ? Number(value) : value;
 }
 
-export type Chomp = "clip" | "strip" | "keep";
-
-export function blockHeader(
-  value: string,
-): { style: "literal" | "folded"; chomp: Chomp } | null {
-  const style =
-    value[0] === "|" ? "literal" : value[0] === ">" ? "folded" : null;
+export function blockHeader(value: string): { style: "literal" | "folded"; chomp: Chomp } | null {
+  const style = value[0] === "|" ? "literal" : value[0] === ">" ? "folded" : null;
   if (style === null || value.length > 2) return null;
-  const suffix = value[1];
-  if (suffix === undefined) return { style, chomp: "clip" };
-  if (suffix === "-") return { style, chomp: "strip" };
-  if (suffix === "+") return { style, chomp: "keep" };
-  return null;
+  const chomp = value[1] === undefined ? "clip" : value[1] === "-" ? "strip" : value[1] === "+" ? "keep" : null;
+  return chomp === null ? null : { style, chomp };
 }
 
 function fold(lines: string[]): string {
@@ -281,20 +188,13 @@ export function readBlockScalar(
     raw.push(line);
     reader.index += 1;
   }
-  const first = raw.find((line) => line.trim().length > 0);
-  if (first === undefined)
-    return header.chomp === "keep" ? "\n".repeat(raw.length) : "";
+  const first = raw.find((l) => l.trim().length > 0);
+  if (first === undefined) return header.chomp === "keep" ? "\n".repeat(raw.length) : "";
   const contentIndent = indentOf(first);
-  const dedented = raw.map((line) =>
-    line.trim().length === 0 ? "" : line.slice(contentIndent),
-  );
-
+  const dedented = raw.map((l) => (l.trim().length === 0 ? "" : l.slice(contentIndent)));
   let end = dedented.length;
   while (end > 0 && dedented[end - 1] === "") end -= 1;
-  const body = dedented.slice(0, end);
-  const trailing = dedented.length - end;
-  const core = header.style === "literal" ? body.join("\n") : fold(body);
+  const core = header.style === "literal" ? dedented.slice(0, end).join("\n") : fold(dedented.slice(0, end));
   if (header.chomp === "strip") return core;
-  if (header.chomp === "keep") return core + "\n".repeat(trailing + 1);
-  return `${core}\n`;
+  return header.chomp === "keep" ? core + "\n".repeat(dedented.length - end + 1) : `${core}\n`;
 }

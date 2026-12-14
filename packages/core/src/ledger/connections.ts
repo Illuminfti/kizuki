@@ -4,6 +4,7 @@ import { MAX_CURSOR_BYTES } from "../contracts/connector";
 import type { RunResult } from "../ingest/run";
 import { isPlainObject } from "../util/validate";
 import { isUlid } from "../util/ulid";
+export { DEFAULT_CONNECTION_RUNS_KEEP, pruneConnectionRuns } from "./connections-schema";
 
 export interface Connection {
   connector_id: string;

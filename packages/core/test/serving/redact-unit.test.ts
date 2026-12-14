@@ -43,3 +43,21 @@ test("an object of any shape is walked as JSON would serialize it", () => {
   const output: unknown = redactValue<unknown>(redactor, { when: new Date(0), row: new Row() });
   expect(output).toEqual({ when: "1970-01-01T00:00:00.000Z", row: { label: "DB_PASSWORD=[redacted:secret_assignment]" } });
 });
+
+test("owner ASCII fast path matches full sanitation across tags, escapes, controls, joins, and exact secrets", () => {
+  const owner = createRedactor(OWNER);
+  expect(owner.text("plain ASCII title 123\t\nline two")).toBe("plain ASCII title 123\t\nline two");
+  expect(owner.text("plain ASCII title", { offset: 6, span: 5 })).toBe("ASCII");
+  expect(owner.text("  spaced\t\nout  ", { offset: 0, span: 10, inline: true })).toBe("spaced out");
+  expect(owner.text("<system>alert</system>")).toBe("&lt;system>alert&lt;/system>");
+  expect(owner.text("a\r\nb\x1b[31mred\x1b[0m")).toBe("a\nbred");
+  expect(owner.text("encoded%E2%80%8Binvisible")).toBe("encodedinvisible");
+  expect(owner.format("alpha", (t) => `[${t}] <tag>`)).toBe("[alpha] &lt;tag>");
+  expect(owner.join(["hello ", "world", "\n"])).toBe("hello world\n");
+  expect(owner.join(["hello ", "<tag>"])).toBe("hello &lt;tag>");
+
+  const withExact = createRedactor(OWNER, ["MY_LIVE_SECRET_TOKEN"]);
+  expect(withExact.text("token=MY_LIVE_SECRET_TOKEN")).toBe("token=[redacted:api_token]");
+  expect(withExact.join(["MY_LIVE_", "SECRET_TOKEN"])).toBe("[redacted:api_token]");
+  expect(withExact.counts).toEqual({ api_token: 2 });
+});

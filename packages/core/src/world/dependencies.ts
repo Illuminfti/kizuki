@@ -225,15 +225,15 @@ export function worldEvidenceCurrent(ctx: ServeContext, deps: WorldDependencies,
     const claim = authorizedClaimSql(ctx);
     const held = cutoff === undefined ? heldClaimSql("base", permitted!) : knownHeldSql(ctx, "base", cutoff);
     const retained = cutoff === undefined ? "base.status='live'" : `base.status<>'purged' AND EXISTS(SELECT 1 FROM claim_lifecycle_history kh WHERE kh.claim_id=base.claim_id AND kh.sequence<=${cutoffSequence(cutoff)})`;
-    const claims = ctx.db.query<{ n: number }, (string | number)[]>(`SELECT count(*) AS n FROM claims base WHERE base.claim_id IN (SELECT value FROM json_each(?))
-      AND ${retained} AND ${claim.sql} AND NOT ${held.sql}`)
+    const claims = ctx.db.query<{ n: number }, (string | number)[]>(`SELECT count(*) AS n FROM json_each(?) j CROSS JOIN claims base ON base.claim_id = j.value
+      WHERE ${retained} AND ${claim.sql} AND NOT ${held.sql}`)
       .get(JSON.stringify([...deps.claims]), ...claim.bindings, ...held.bindings);
     if (claims?.n !== deps.claims.size) return false;
   }
   if (deps.supports.size === 0) return true;
   const row = ctx.db.query<{ n: number }, (string | number)[]>(`
-    SELECT count(*) AS n FROM claim_v2_support s
-    WHERE s.support_key IN (SELECT value FROM json_each(?)) AND ${permitted!.sql}
+    SELECT count(*) AS n FROM json_each(?) j CROSS JOIN claim_v2_support s ON s.support_key = j.value
+    WHERE ${permitted!.sql}
   `).get(JSON.stringify([...deps.supports]), ...permitted!.bindings);
   return row?.n === deps.supports.size;
 }

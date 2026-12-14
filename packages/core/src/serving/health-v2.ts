@@ -2,11 +2,16 @@ import { countClaims, countPendingRetrievalOps } from "../claims/store";
 import { listConnections } from "../ledger/connections";
 import { count } from "../ledger/ledger";
 import { tableExists } from "../ledger/schema";
+import { sourcePolicyEpoch, type SourceGrantLookup } from "../ledger/source-grants";
+import { createSourceGrantLookup } from "./ledger";
 import { loadConfiguredRetrieval } from "../retrieval/config";
+import { lastExtractedAt } from "../serve/doctor-extraction";
+import { extractBacklog } from "../serve/doctor-rails";
+import { EXTRACT_BACKLOG_CAP } from "../serve/types";
 import { authorizedEventSql } from "../world/policy-sql";
 import type { Sensitivity, Tool } from "../agents";
-import type { CanonIndex } from "./canon";
-import { asSensitivity, asTaint, eligible, loadCanon, pageDecision } from "./canon";
+import type { CanonOverview } from "./canon";
+import { asSensitivity, asTaint, eligible, isUnconstrainedOwnerGrant, loadCanon, pageDecision } from "./canon";
 import type { MemtHealthSnapshot, ServeContext } from "./types";
 
 export interface HealthV2Rail {
@@ -52,22 +57,6 @@ export interface ScopedViewSummary {
   claims: number;
   connections: number;
   capped: boolean;
-}
-
-function readLastExtractedAt(ctx: ServeContext): string | null {
-  if (tableExists(ctx.db, "run_receipts")) {
-    const row = ctx.db.query<{ ts: string | null }, []>(
-      "SELECT MAX(finished_at) AS ts FROM run_receipts WHERE rail = 'extract' AND status IN ('ok', 'completed', 'partial', 'success')",
-    ).get();
-    if (typeof row?.ts === "string" && row.ts.length > 0) return row.ts;
-  }
-  if (tableExists(ctx.db, "extract_batches")) {
-    const row = ctx.db.query<{ ts: string | null }, []>(
-      "SELECT MAX(created_at) AS ts FROM extract_batches WHERE outcome = 'ok'",
-    ).get();
-    if (typeof row?.ts === "string" && row.ts.length > 0) return row.ts;
-  }
-  return null;
 }
 
 function readRailsV2(ctx: ServeContext): HealthV2Rail[] {
@@ -154,20 +143,26 @@ function readVectorLayer(ctx: ServeContext): HealthV2Data["vector_layer"] {
   };
 }
 
-function scopedPendingRetrievalOps(ctx: ServeContext, servablePageIds: readonly string[]): number {
+function scopedPendingRetrievalOps(
+  ctx: ServeContext, servablePageIds: readonly string[], verifySource: (key:string)=>void,
+): number {
   if (!tableExists(ctx.db, "retrieval_ops")) return 0;
   if (ctx.principal.kind === "owner") return countPendingRetrievalOps(ctx.db);
-  const permitted = authorizedEventSql(ctx);
+  const permitted = authorizedEventSql(ctx,true);
   const where = permitted.clauses.join(" AND ");
-  const eventPending = ctx.db.query<{ n: number }, (string | number)[]>(
-    `SELECT COUNT(*) AS n FROM retrieval_ops
-     WHERE state = 'pending'
-       AND doc_id LIKE 'event:%'
-       AND EXISTS (
-         SELECT 1 FROM events
-         WHERE events.event_id = substr(retrieval_ops.doc_id, 7) AND ${where}
-       )`,
-  ).get(...permitted.bindings)?.n ?? 0;
+  const bound = sourcePolicyEpoch(ctx.db)>0 && tableExists(ctx.db,"source_event_bindings");
+  const groups = ctx.db.query<{source_key:string|null; n:number},(string|number)[]>(
+    `SELECT ${bound ? "b.source_key" : "NULL"} AS source_key,count(*) AS n
+       FROM retrieval_ops op JOIN events ON events.event_id=substr(op.doc_id,7)
+       ${bound ? "LEFT JOIN source_event_bindings b ON b.event_id=events.event_id" : ""}
+      WHERE op.state='pending' AND op.doc_id LIKE 'event:%' AND ${where}
+      GROUP BY 1`,
+  ).iterate(...permitted.bindings);
+  let eventPending = 0;
+  for (const row of groups) {
+    if (row.source_key!==null) verifySource(row.source_key);
+    eventPending += row.n;
+  }
   const pagePending = servablePageIds.length === 0
     ? 0
     : (ctx.db.query<{ n: number }, [string]>(
@@ -179,31 +174,12 @@ function scopedPendingRetrievalOps(ctx: ServeContext, servablePageIds: readonly 
   return eventPending + pagePending;
 }
 
-function scopedExtractBacklog(ctx: ServeContext, lastExtractedAt: string | null): number {
-  if (!tableExists(ctx.db, "events")) return 0;
-  if (ctx.principal.kind === "owner") {
-    const row = lastExtractedAt === null
-      ? ctx.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM events WHERE deleted = 0").get()
-      : ctx.db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM events WHERE deleted = 0 AND accepted_at > ?").get(lastExtractedAt);
-    return row?.n ?? 0;
-  }
-  const permitted = authorizedEventSql(ctx);
-  const where = permitted.clauses.join(" AND ");
-  const row = lastExtractedAt === null
-    ? ctx.db.query<{ n: number }, (string | number)[]>(
-        `SELECT COUNT(*) AS n FROM events WHERE ${where}`,
-      ).get(...permitted.bindings)
-    : ctx.db.query<{ n: number }, (string | number)[]>(
-        `SELECT COUNT(*) AS n FROM events WHERE (${where}) AND events.accepted_at > ?`,
-      ).get(...permitted.bindings, lastExtractedAt);
-  return row?.n ?? 0;
-}
-
 export function buildHealthV2(
   ctx: ServeContext,
   viewSummary: ScopedViewSummary | null,
-  preloadedIndex?: CanonIndex,
+  preloadedIndex?: CanonOverview,
   precomputedServablePageIds?: readonly string[],
+  grantOf: SourceGrantLookup = createSourceGrantLookup(ctx.db),
 ): HealthV2Data {
   const index = preloadedIndex ?? loadCanon(ctx);
   const grant = ctx.principal.grant;
@@ -237,11 +213,21 @@ export function buildHealthV2(
         ...(viewSummary.capped ? { counts_capped: true as const } : {}),
       };
 
-  const lastExtractedAt = readLastExtractedAt(ctx);
-  const backlog = {
-    extract_events: scopedExtractBacklog(ctx, lastExtractedAt),
-    pending_retrieval_ops: scopedPendingRetrievalOps(ctx, servablePageIds),
+  const unrestricted = ctx.selection === undefined && isUnconstrainedOwnerGrant(ctx, grant);
+  // Narrow type or selection probes can already use their own indexes.
+  // Preserve their plans and the source receipts witnessing a capped count.
+  const scope = unrestricted ? undefined : {
+    ...authorizedEventSql(ctx, true),
+    prefilterBindings: grant.types === null && ctx.selection === undefined,
   };
+  const verifySource = (key:string) => {
+    if (grantOf(key)?.status !== "active") throw new Error("invalid backlog source");
+  };
+  const backlog = {
+    extract_events: extractBacklog(ctx.db, EXTRACT_BACKLOG_CAP, undefined, scope, scope ? verifySource : undefined),
+    pending_retrieval_ops: scopedPendingRetrievalOps(ctx, servablePageIds,verifySource),
+  };
+  if (backlog.extract_events >= EXTRACT_BACKLOG_CAP) counts.counts_capped = true;
   const rails = readRailsV2(ctx);
   const vectorLayer = readVectorLayer(ctx);
   const memt: MemtHealthSnapshot = ctx.memtHealth !== undefined
@@ -269,7 +255,8 @@ export function buildHealthV2(
     },
     counts,
     backlog,
-    last_extracted_at: lastExtractedAt,
+    // The latest model claim can belong to a source outside the caller's view.
+    last_extracted_at: unrestricted ? lastExtractedAt(ctx.db) : null,
     rails,
     vector_layer: vectorLayer,
     memt,

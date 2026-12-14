@@ -1,8 +1,8 @@
-import { isWorldWireToken, type ArtifactCard } from "@kizuki/core/world";
+import type { ArtifactCard } from "@kizuki/core/world";
 import { clean } from "../../../output";
 import { discoverCli } from "./discover";
 import { relationLines } from "./relation-render";
-import { KNOWN_BOUNDS, KNOWN_OPTIONS, coverageLine, temporalInput } from "./shared";
+import { isWorldWireToken, KNOWN_BOUNDS, KNOWN_OPTIONS, coverageLine, temporalInput } from "./shared";
 import type { WorldCliOp } from "./types";
 export const artifactCli: WorldCliOp<ArtifactCard> = {
   usage: "--ref TOKEN [--known-at TIME | --snapshot TOKEN] [--valid-at TIME] [--prior-view TOKEN] [--share]",

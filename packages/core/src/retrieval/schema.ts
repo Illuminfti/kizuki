@@ -50,8 +50,50 @@ CREATE TABLE IF NOT EXISTS retrieval_meta (
 ) STRICT;
 `;
 
+const FTS5_COMPANION_INDEXES_SCHEMA = `
+CREATE TABLE IF NOT EXISTS search_doc_subjects (
+  subject TEXT NOT NULL,
+  doc_id TEXT NOT NULL,
+  PRIMARY KEY (subject, doc_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS search_doc_subjects_doc_idx
+  ON search_doc_subjects(doc_id);
+CREATE TABLE IF NOT EXISTS search_doc_provenance (
+  prov TEXT NOT NULL,
+  doc_id TEXT NOT NULL,
+  PRIMARY KEY (prov, doc_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS search_doc_provenance_doc_idx
+  ON search_doc_provenance(doc_id);
+CREATE INDEX IF NOT EXISTS search_documents_scope_idx
+  ON search_documents(sensitivity, kind, authority, doc_id);
+`;
+
 const FTS5_COLUMNS = `doc_id, kind, title, text, sensitivity, taint, authority,
        subjects, provenance, occurred_at, updated_at`;
+
+function populateCompanionTables(db: Database): void {
+  db.exec("DELETE FROM search_doc_subjects; DELETE FROM search_doc_provenance;");
+  const insertSubj = db.query<never, [string, string]>(
+    "INSERT OR IGNORE INTO search_doc_subjects(subject, doc_id) VALUES (?, ?)",
+  );
+  const insertProv = db.query<never, [string, string]>(
+    "INSERT OR IGNORE INTO search_doc_provenance(prov, doc_id) VALUES (?, ?)",
+  );
+  const rows = db
+    .query<{ doc_id: string; subjects: string; provenance: string }, []>(
+      "SELECT doc_id, subjects, provenance FROM search_documents",
+    )
+    .all();
+  for (const row of rows) {
+    for (const subject of JSON.parse(row.subjects) as string[]) {
+      insertSubj.run(subject, row.doc_id);
+    }
+    for (const prov of JSON.parse(row.provenance) as string[]) {
+      insertProv.run(prov, row.doc_id);
+    }
+  }
+}
 
 export function initFts5RetrievalStore(db: Database): void {
   const legacy =
@@ -67,10 +109,24 @@ export function initFts5RetrievalStore(db: Database): void {
   db.exec(FTS5_DOCUMENTS_SCHEMA);
   db.exec(FTS5_RETRIEVAL_SCHEMA);
   db.exec(FTS5_META_SCHEMA);
-  if (legacy) {
-    db.exec(
-      `INSERT INTO search_docs (${FTS5_COLUMNS})
-       SELECT ${FTS5_COLUMNS} FROM search_documents`,
-    );
+  db.exec(FTS5_COMPANION_INDEXES_SCHEMA);
+
+  const aligned =
+    db
+      .query<{ value: string }, []>(
+        "SELECT value FROM retrieval_meta WHERE key = 'fts_rowid_aligned'",
+      )
+      .get()?.value === "1";
+
+  if (legacy || !aligned) {
+    db.transaction(() => {
+      db.exec("DELETE FROM search_docs");
+      db.exec(
+        `INSERT INTO search_docs (rowid, ${FTS5_COLUMNS})
+         SELECT rowid, ${FTS5_COLUMNS} FROM search_documents`,
+      );
+      populateCompanionTables(db);
+      db.query("INSERT OR REPLACE INTO retrieval_meta(key, value) VALUES ('fts_rowid_aligned', '1')").run();
+    }).immediate();
   }
 }

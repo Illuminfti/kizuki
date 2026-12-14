@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { isMainThread, workerData } from "node:worker_threads";
 import { writeSync } from "node:fs";
 import { UsageError, extractVault } from "./args";
 import { COMMANDS } from "./commands/index";
@@ -9,6 +10,12 @@ import {
   isRetiredOwnerGateVerb,
   retiredOwnerGateMessage,
 } from "./retired";
+
+// Compiled embedded-SQL workers enter this same executable. Load the private
+// worker bootstrap only on that worker thread so cold CLI runs pay zero cost.
+if (!isMainThread && (workerData as { kind?: unknown } | null)?.kind === "kizuki.embedded-sql/v1") {
+  await import("@kizuki/retrieval-pg/worker-entry");
+}
 
 /** Keep cold CLI startup free of @kizuki/tui and @kizuki/core until a command needs them. */
 function writeAll(fd: number, text: string): void {
@@ -201,7 +208,7 @@ async function dispatch(argv: string[]): Promise<number> {
     err(line) {
       writeAll(2, `${line}\n`);
     },
-    async readStdin(maxBytes) {
+    async readStdin(maxBytes, decoding) {
       if (process.stdin.isTTY === true) return "";
       const chunks: Uint8Array[] = [];
       let size = 0;
@@ -210,7 +217,15 @@ async function dispatch(argv: string[]): Promise<number> {
         size += chunk.byteLength;
         if (size > maxBytes) break;
       }
-      return Buffer.concat(chunks).subarray(0, maxBytes).toString("utf8");
+      const input = Buffer.concat(chunks).subarray(0, maxBytes);
+      if (decoding !== "strict-utf8") return input.toString("utf8");
+      try {
+        // Preserve a leading BOM as data. Never invent replacement bytes
+        // in private evidence, including across chunk boundaries.
+        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(input);
+      } catch {
+        throw new UsageError("verification input must be complete UTF-8");
+      }
     },
     async prompt(question, opts) {
       if (opts?.secret) {

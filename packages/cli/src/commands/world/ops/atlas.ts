@@ -1,7 +1,6 @@
-import { ATLAS_PANELS, ATLAS_OBJECT_OPERATIONS, type Atlas, type AtlasPanelName, type AtlasObjectOperation } from "@kizuki/core/world";
-import { isWorldWireToken } from "@kizuki/core";
+import { ATLAS_PANELS, ATLAS_OBJECT_OPERATIONS, type Atlas, type AtlasPanelName, type AtlasObjectOperation } from "../../../../../core/src/contracts/atlas";
 import { clean } from "../../../output";
-import { temporalInput, coverageLine, KNOWN_OPTIONS, KNOWN_BOUNDS } from "./shared";
+import { isWorldWireToken, temporalInput, coverageLine, KNOWN_OPTIONS, KNOWN_BOUNDS } from "./shared";
 import { relationLines } from "./relation-render";
 import type { WorldCliOp } from "./types";
 

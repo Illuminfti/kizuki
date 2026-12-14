@@ -40,7 +40,7 @@ function consecutiveTruncations(syncReceipts: readonly RunReceipt[]): number {
   return count;
 }
 
-function lastExtractedAt(db: Database): string | null {
+export function lastExtractedAt(db: Database): string | null {
   if (!tableExists(db, "claims")) return null;
   return (
     db

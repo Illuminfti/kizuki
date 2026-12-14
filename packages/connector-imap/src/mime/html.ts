@@ -1,33 +1,18 @@
 const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  "#39": "'",
-  apos: "'",
-  nbsp: " ",
+  amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", apos: "'", nbsp: " ",
 };
 
-/** A code point `String.fromCodePoint` accepts and that is not a lone surrogate. */
 function isScalarValue(code: number): boolean {
-  if (!Number.isInteger(code) || code <= 0 || code > 0x10ffff) return false;
-  return code < 0xd800 || code > 0xdfff;
+  return Number.isInteger(code) && code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff);
 }
 
 function decodeEntities(text: string): string {
   return text.replace(/&(#[xX]?[0-9a-fA-F]+|[a-zA-Z]+);/g, (whole, body: string) => {
-    // Own-property only: an object literal answers `constructor` and `toString`
-    // with function source, which a hostile message would inject into capture.
-    const named = Object.hasOwn(NAMED_ENTITIES, body) ? NAMED_ENTITIES[body] : undefined;
-    if (named !== undefined) return named;
-    // A malformed or out-of-range reference stays verbatim rather than throwing:
-    // one hostile message must not abort the capture of everything around it.
-    if (body.startsWith("#x") || body.startsWith("#X")) {
-      const code = Number.parseInt(body.slice(2), 16);
-      return isScalarValue(code) ? String.fromCodePoint(code) : whole;
-    }
+    // Own-property check avoids resolving prototype keys like `constructor` or `toString`.
+    if (Object.hasOwn(NAMED_ENTITIES, body)) return NAMED_ENTITIES[body]!;
     if (body.startsWith("#")) {
-      const code = Number.parseInt(body.slice(1), 10);
+      const hex = body[1] === "x" || body[1] === "X";
+      const code = Number.parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10);
       return isScalarValue(code) ? String.fromCodePoint(code) : whole;
     }
     return whole;
@@ -42,28 +27,16 @@ const DROPPED_CLOSE = {
   style: /<\s*\/\s*style\s*>/gi,
 };
 
-/**
- * A forward scan, not a paired pattern. One regex spanning an open and its
- * close backtracks to the end of the document for every open tag that has no
- * close, which is quadratic in the length of a message any stranger can send.
- * Each character here is looked at a fixed number of times instead.
- */
+/** Linear forward scan for `<script>`/`<style>` to avoid quadratic backtracking on unclosed tags. */
 function stripDropped(html: string): string {
   DROPPED_OPEN.lastIndex = 0;
   let out = "";
   let cursor = 0;
-  for (
-    let open = DROPPED_OPEN.exec(html);
-    open !== null;
-    open = DROPPED_OPEN.exec(html)
-  ) {
-    const name = (open[1] ?? "").toLowerCase();
-    const close = name === "style" ? DROPPED_CLOSE.style : DROPPED_CLOSE.script;
+  for (let open = DROPPED_OPEN.exec(html); open !== null; open = DROPPED_OPEN.exec(html)) {
+    const close = (open[1] ?? "").toLowerCase() === "style" ? DROPPED_CLOSE.style : DROPPED_CLOSE.script;
     close.lastIndex = DROPPED_OPEN.lastIndex;
     const end = close.exec(html);
     out += `${html.slice(cursor, open.index)} `;
-    // An element nobody closed swallows the rest of the document, the way a
-    // browser reads it; scanning on would put script source into capture.
     if (end === null) return out;
     cursor = end.index + end[0].length;
     DROPPED_OPEN.lastIndex = cursor;
@@ -71,16 +44,11 @@ function stripDropped(html: string): string {
   return out + html.slice(cursor);
 }
 
-/**
- * A readable-text approximation, not a renderer: enough to make an HTML-only
- * message searchable without pulling a DOM into the tree.
- */
 export function htmlToText(html: string): string {
-  const withoutDropped = stripDropped(html);
-  const withBreaks = withoutDropped
+  const stripped = stripDropped(html)
     .replace(LINE_BREAK, "\n")
-    .replace(BLOCK_END, "\n");
-  const stripped = withBreaks.replace(/<[^>]*>/g, "");
+    .replace(BLOCK_END, "\n")
+    .replace(/<[^>]*>/g, "");
   return decodeEntities(stripped)
     .replace(/\r\n?/g, "\n")
     .replace(/[ \t]+\n/g, "\n")

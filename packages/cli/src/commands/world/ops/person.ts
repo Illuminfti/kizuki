@@ -1,8 +1,8 @@
-import { isWorldWireToken, type PersonCard } from "@kizuki/core/world";
+import type { PersonCard } from "@kizuki/core/world";
 import { clean } from "../../../output";
 import { discoverCli } from "./discover";
 import { relationLines } from "./relation-render";
-import { KNOWN_BOUNDS, KNOWN_OPTIONS, coverageLine, temporalInput } from "./shared";
+import { isWorldWireToken, KNOWN_BOUNDS, KNOWN_OPTIONS, coverageLine, temporalInput } from "./shared";
 import type { WorldCliOp } from "./types";
 export const personCli: WorldCliOp<PersonCard> = {
   usage: "--ref TOKEN [--prior-view TOKEN] [--share] [--known-at TIME | --snapshot TOKEN] [--valid-at TIME]",

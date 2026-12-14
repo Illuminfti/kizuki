@@ -1,9 +1,9 @@
 import { collectRetrievalDomain, type RetrievalDomain, type RetrievalReleaseBounds } from "./retrieval-domain";
 import { sourcePolicyEpoch, isLocalSourcePort } from "../ledger/source-grants";
 import { DOCUMENT_SCOPE_CAPABILITY, validateGraphResult, validateRetrievalResult } from "../contracts/retrieval";
-import type { RetrievalDocKind, RetrievalPort, RetrievalQuery } from "../contracts/retrieval";
+import type { RetrievalDocKind, RetrievalDocumentScope, RetrievalPort, RetrievalQuery } from "../contracts/retrieval";
 import type { GraphEdge, GraphEdgeKind } from "../graph/graph";
-import { bareRetrievalId } from "../retrieval/ids";
+import { bareRetrievalId, isNamespacedRetrievalId } from "../retrieval/ids";
 import { loadEmbeddingSelection } from "../serve/config";
 import type { SearchOptions } from "../search/query";
 import type { ServeContext } from "./types";
@@ -41,6 +41,32 @@ function publicDegraded(engine: readonly string[]): string[] {
   return [...new Set(engine.map((label) => VECTOR_LABELS[label] ?? "retrieval-degraded"))];
 }
 
+/** Fast deep copy of RetrievalDocumentScope arrays to isolate provider input mutations. */
+function cloneDocumentScopes(docs: readonly RetrievalDocumentScope[]): RetrievalDocumentScope[] {
+  const out = new Array<RetrievalDocumentScope>(docs.length);
+  for (let i = 0; i < docs.length; i += 1) {
+    const entry = docs[i]!;
+    const meta = entry.metadata;
+    out[i] = {
+      doc_id: entry.doc_id,
+      title_sha256: entry.title_sha256,
+      text_sha256: entry.text_sha256,
+      metadata: {
+        doc_id: meta.doc_id,
+        kind: meta.kind,
+        sensitivity: meta.sensitivity,
+        taint: meta.taint,
+        authority: meta.authority,
+        subjects: [...meta.subjects],
+        provenance: [...meta.provenance],
+        occurred_at: meta.occurred_at,
+        updated_at: meta.updated_at,
+      },
+    };
+  }
+  return out;
+}
+
 /** A derived engine nominates identities. Its cached text never becomes served evidence. */
 export async function retrievalCandidates(
   ctx: ServeContext,
@@ -71,9 +97,11 @@ export async function retrievalCandidates(
   const domainLabels = domain?.partial ? ["retrieval-domain-partial"] : [];
   const unsupported = wanted === "hybrid" && !scoped ? ["retrieval-vector-unavailable"] : [];
   const request: RetrievalQuery = {
-    text: query, mode, scope: { kinds,
-      ...(domain === undefined ? {} : { documents: domain.documents }),
-      ...(options.subjects === undefined ? {} : { subjects: options.subjects }),
+    text: query, mode, scope: { kinds: [...kinds],
+      // Keep the publication proof and narrowed grant independent from
+      // mutable input handed to a provider, including nested metadata.
+      ...(domain === undefined ? {} : { documents: cloneDocumentScopes(domain.documents) }),
+      ...(options.subjects === undefined ? {} : { subjects: [...options.subjects] }),
       ...(options.since === undefined ? {} : { since: options.since }),
       ...(options.until === undefined ? {} : { until: options.until }),
     },
@@ -97,7 +125,11 @@ export async function retrievalCandidates(
       return { ids: [], ...(domain === undefined ? {} : { semantic: domain }), degraded: ["retrieval-unavailable", "retrieval-invalid-response", ...vectorUnavailable] };
     }
     return {
-      ids: validated.hits.map((hit) => hit.doc_id),
+      // A port nominates identities, never a broader corpus. Both its
+      // declared kind and the namespace must agree with the request.
+      ids: validated.hits
+        .filter((hit) => kinds.includes(hit.kind) && isNamespacedRetrievalId(hit.doc_id, hit.kind))
+        .map((hit) => hit.doc_id),
       ...(domain === undefined ? {} : { semantic: domain }),
       // Provider strings are not a public diagnostic channel.
       degraded: [
