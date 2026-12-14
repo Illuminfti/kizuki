@@ -321,6 +321,49 @@ CREATE TABLE IF NOT EXISTS engram_questions (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_engram_questions_open ON engram_questions(status, asked_at, id);
 
+CREATE TABLE IF NOT EXISTS engram_session_outcomes (
+  id TEXT PRIMARY KEY,
+  session_key TEXT NOT NULL,
+  idempotency_key TEXT,
+  request_fingerprint TEXT NOT NULL DEFAULT '',
+  outcome_kind TEXT NOT NULL CHECK (outcome_kind IN ('verified_win', 'user_correction', 'regression', 'rejected_draft')),
+  sensitivity TEXT NOT NULL CHECK (sensitivity IN (${SENS_LIST})),
+  domain TEXT NOT NULL DEFAULT '',
+  scope_key TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+  recorded_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_engram_session_outcomes_session
+  ON engram_session_outcomes(session_key, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_engram_session_outcomes_kind
+  ON engram_session_outcomes(outcome_kind, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_engram_session_outcomes_domain_scope
+  ON engram_session_outcomes(domain, scope_key, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_engram_session_outcomes_idempotency
+  ON engram_session_outcomes(session_key, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS engram_outcome_links (
+  outcome_id TEXT NOT NULL REFERENCES engram_session_outcomes(id) ON DELETE CASCADE,
+  experience_id TEXT NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+  effect TEXT NOT NULL CHECK (effect IN ('reinforced', 'demoted', 'flagged', 'neutral')),
+  confidence_before REAL NOT NULL CHECK (confidence_before >= 0.0 AND confidence_before <= 1.0),
+  confidence_after REAL NOT NULL CHECK (confidence_after >= 0.0 AND confidence_after <= 1.0),
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY (outcome_id, experience_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_engram_outcome_links_exp
+  ON engram_outcome_links(experience_id, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS engram_session_outcome_sources (
+  outcome_id TEXT NOT NULL REFERENCES engram_session_outcomes(id) ON DELETE CASCADE,
+  source_ref TEXT NOT NULL,
+  PRIMARY KEY (outcome_id, source_ref)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_engram_session_outcome_sources_ref
+  ON engram_session_outcome_sources(source_ref);
+
 CREATE TABLE IF NOT EXISTS collaboration_records (
   id TEXT PRIMARY KEY,
   person_id TEXT NOT NULL,
@@ -444,6 +487,16 @@ export function hasEngramSchema(db: Database): boolean {
   return cols?.n === 3;
 }
 
+export function hasSessionOutcomeSchema(db: Database): boolean {
+  const tables = db
+    .query<{ n: number }, []>(
+      `SELECT count(*) AS n FROM sqlite_master WHERE type = 'table'
+         AND name IN ('engram_session_outcomes', 'engram_outcome_links', 'engram_session_outcome_sources')`,
+    )
+    .get();
+  return tables?.n === 3;
+}
+
 function enforceFileMode0600(filePath: string): void {
   if (filePath === ":memory:" || filePath === "") return;
   for (const candidate of [filePath, `${filePath}-wal`, `${filePath}-shm`]) {
@@ -455,6 +508,80 @@ function enforceFileMode0600(filePath: string): void {
       }
     }
   }
+}
+
+function migrateSessionOutcomesTableIfNeeded(db: Database): void {
+  const row = db
+    .query<{ sql: string | null }, []>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'engram_session_outcomes'",
+    )
+    .get();
+  if (row === null || row.sql === null) return;
+  const cols = new Set(
+    db
+      .query<{ name: string }, []>("SELECT name FROM pragma_table_info('engram_session_outcomes')")
+      .all()
+      .map((c) => c.name),
+  );
+  const hasUniqueConstraint = /\bUNIQUE\b/i.test(row.sql);
+  if (hasUniqueConstraint) {
+    const fingerprintExpr = cols.has("request_fingerprint") ? "request_fingerprint" : "''";
+    db.exec("PRAGMA foreign_keys = OFF");
+    try {
+      db.transaction(() => {
+        db.exec(`
+          CREATE TABLE engram_session_outcomes_v2 (
+            id TEXT PRIMARY KEY,
+            session_key TEXT NOT NULL,
+            idempotency_key TEXT,
+            request_fingerprint TEXT NOT NULL DEFAULT '',
+            outcome_kind TEXT NOT NULL CHECK (outcome_kind IN ('verified_win', 'user_correction', 'regression', 'rejected_draft')),
+            sensitivity TEXT NOT NULL CHECK (sensitivity IN (${SENS_LIST})),
+            domain TEXT NOT NULL DEFAULT '',
+            scope_key TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+            recorded_at TEXT NOT NULL
+          ) STRICT;
+          INSERT INTO engram_session_outcomes_v2 (
+            id, session_key, idempotency_key, request_fingerprint, outcome_kind,
+            sensitivity, domain, scope_key, summary, evidence_refs_json, recorded_at
+          )
+          SELECT
+            id, session_key, idempotency_key, ${fingerprintExpr}, outcome_kind,
+            sensitivity, domain, scope_key, summary, evidence_refs_json, recorded_at
+          FROM engram_session_outcomes;
+          DROP TABLE engram_session_outcomes;
+          ALTER TABLE engram_session_outcomes_v2 RENAME TO engram_session_outcomes;
+          CREATE INDEX IF NOT EXISTS idx_engram_session_outcomes_session
+            ON engram_session_outcomes(session_key, recorded_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_engram_session_outcomes_kind
+            ON engram_session_outcomes(outcome_kind, recorded_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_engram_session_outcomes_domain_scope
+            ON engram_session_outcomes(domain, scope_key, recorded_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_engram_session_outcomes_idempotency
+            ON engram_session_outcomes(session_key, idempotency_key)
+            WHERE idempotency_key IS NOT NULL;
+        `);
+      })();
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON");
+    }
+    const fkErrors = db.query<unknown, []>("PRAGMA foreign_key_check(engram_outcome_links)").all();
+    const fkSourceErrors = db.query<unknown, []>("PRAGMA foreign_key_check(engram_session_outcome_sources)").all();
+    if (fkErrors.length > 0 || fkSourceErrors.length > 0) {
+      throw new Error("session outcomes migration violated foreign key integrity");
+    }
+    return;
+  }
+  if (!cols.has("request_fingerprint")) {
+    addMissingColumns(db, "engram_session_outcomes", ["request_fingerprint TEXT NOT NULL DEFAULT ''"]);
+  }
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_engram_session_outcomes_idempotency
+       ON engram_session_outcomes(session_key, idempotency_key)
+       WHERE idempotency_key IS NOT NULL`,
+  );
 }
 
 function backfillExperienceSourcesIfNeeded(db: Database): void {
@@ -515,6 +642,7 @@ export function openMemtRegistryDb(dbPath: string, options: OpenMemtRegistryOpti
     db.exec(REGISTRY_SCHEMA_SQL);
     addMissingColumns(db, "experiences", EXPERIENCE_ADDED_COLUMNS);
     db.exec(EXPERIENCE_ADDED_INDEXES_SQL);
+    migrateSessionOutcomesTableIfNeeded(db);
     backfillExperienceSourcesIfNeeded(db);
     enforceFileMode0600(dbPath);
     return db;
