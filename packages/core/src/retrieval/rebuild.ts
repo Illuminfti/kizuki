@@ -23,6 +23,7 @@ import { sha256Hex } from "../util/hash";
 import { isRfc3339 } from "../util/time";
 import { fatalCanonSkips, isLiveCanonPage, listCanonPagesReport, stringArray } from "../vault/pages";
 import { assessWalkEvidence } from "../vault/provenance";
+import { eventRetrievalText, parseEventAttachments } from "./attachments";
 
 /**
  * An explicit resource budget, not a product ceiling. The lexical floor streams
@@ -200,6 +201,7 @@ function readRebuildSnapshot(
         let effectiveSensitivity: Sensitivity = row.sensitivity_hint;
         let floor: Sensitivity | null = null;
         let parsedSubjects: { subject_id: string }[] | null = null;
+        let rawFields: { attachments: string; metadata: string } | null = null;
         if (epoch !== 0 && row.source_key !== null) {
           const grant = grantOf(row.source_key);
           if (grant === null || grant.status !== "active" || !grant.policy.purposes.includes("derive")) {
@@ -216,11 +218,11 @@ function readRebuildSnapshot(
           const checkAttachments = row.has_attachments !== 0 && !allowed.includes("attachments");
           const checkMetadata = row.has_metadata !== 0 && !allowed.includes("metadata");
           if (checkAttachments || checkMetadata) {
-            const raw = rawFieldsStmt.get(row.event_id);
-            if (raw === null) continue;
+            rawFields = rawFieldsStmt.get(row.event_id);
+            if (rawFields === null) continue;
             if (
-              (checkAttachments && Object.keys(JSON.parse(raw.attachments) as object).length > 0) ||
-              (checkMetadata && Object.keys(JSON.parse(raw.metadata) as object).length > 0)
+              (checkAttachments && Object.keys(JSON.parse(rawFields.attachments) as object).length > 0) ||
+              (checkMetadata && Object.keys(JSON.parse(rawFields.metadata) as object).length > 0)
             ) {
               continue;
             }
@@ -228,13 +230,28 @@ function readRebuildSnapshot(
           floor = grant.policy.sensitivity_floor;
           effectiveSensitivity = raiseSensitivity(effectiveSensitivity, floor);
         }
+        let indexedText = row.text;
+        if (row.has_attachments !== 0) {
+          const raw = rawFields ?? rawFieldsStmt.get(row.event_id);
+          if (raw !== null) {
+            const parsedAttachments = parseEventAttachments({
+              event_id: row.event_id,
+              connector_id: row.connector_id,
+              occurred_at: row.occurred_at,
+              text: row.text,
+              attachments: raw.attachments,
+              metadata: raw.metadata,
+            });
+            indexedText = eventRetrievalText(row.text, parsedAttachments);
+          }
+        }
         const subjects = row.subjects === "[]"
           ? []
           : (parsedSubjects ?? (JSON.parse(row.subjects) as { subject_id: string }[])).map(({ subject_id }) => subject_id);
         admittedEventFloor.set(row.event_id, floor);
         admit({
           doc_id: `event:${row.event_id}`, kind: "event", title: row.connector_id,
-          text: row.text, sensitivity: effectiveSensitivity, taint: "quoted",
+          text: indexedText, sensitivity: effectiveSensitivity, taint: "quoted",
           authority: "connector_evidence", subjects, provenance: [row.event_id],
           occurred_at: row.occurred_at, updated_at: row.observed_at,
         }, null);

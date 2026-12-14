@@ -22,9 +22,9 @@ export type TimelineArgsV2 = Omit<TimelineArgs, "subject" | "connector_id" | "ev
 export type GraphArgsV2 = Omit<GraphArgs, "id"> & { anchor: GraphAnchorV2 };
 export type PacketArgsV2 = Omit<ContextPacketArgs, "subjects" | "capabilities" | "retain_prefix" | "prior_hash" | "epoch" | "task_event_id"> & { subjects?: RawSubjectWireRef[]; priorView?: ViewToken; taskEventVersion?: ScopedRef<"event_version"> };
 const KEYS: Partial<Record<Tool, readonly string[]>> = {
-  search: ["query", "scope", "limit", "types", "subjects", "since", "until", "full_text"],
+  search: ["query", "scope", "limit", "types", "subjects", "since", "until", "full_text", "has_attachments", "media_type", "modality"],
   get_page: ["page"], query_entities: ["type", "name", "limit"],
-  timeline: ["day", "since", "until", "subject", "source", "kind", "limit", "eventVersion", "offset", "span", "integrity"],
+  timeline: ["day", "since", "until", "subject", "source", "kind", "limit", "eventVersion", "offset", "span", "integrity", "has_attachments", "media_type", "modality", "full_text"],
   graph_neighbors: ["anchor", "depth", "kinds"],
   context_packet: ["query", "subjects", "since", "until", "budget_tokens", "include", "purpose", "hooks", "taskEventVersion", "task_integrity", "priorView"],
 };

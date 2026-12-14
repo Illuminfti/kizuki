@@ -1,6 +1,8 @@
 export { scopedWriterRefusal } from "./v2/writer-refusal";
 export { ENVELOPE_SCHEMA, ServeError } from "./types";
 export type {
+  AttachmentModality,
+  AttachmentProvenance,
   CanonChunk,
   Denied,
   Envelope,
@@ -8,6 +10,7 @@ export type {
   QuotedChunk,
   QuotedPageChunk,
   ServeContext,
+  ServedAttachment,
   SubjectLabel,
   SubjectLabelDegradation,
 } from "./types";
@@ -20,6 +23,33 @@ export type { Served } from "./gate";
 
 export { serveSearch } from "./search";
 export type { SearchArgs, SearchData } from "./search";
+export { serveAttachments } from "./attachments";
+export type {
+  AttachmentRecallItem,
+  AttachmentsArgs,
+  AttachmentsData,
+  EventTimeBasis,
+  SortOrder,
+} from "./attachments";
+export {
+  DELTA_SECTIONS,
+  DELTA_TIME_BASES,
+  serveDeltaDrillDown,
+  serveThreadWindow,
+} from "./delta";
+export type {
+  DeltaCanonEntry,
+  DeltaClaimEntry,
+  DeltaCursor,
+  DeltaDrillDownArgs,
+  DeltaDrillDownData,
+  DeltaEventEntry,
+  DeltaSection,
+  DeltaTimeBasis,
+  ThreadWindowArgs,
+  ThreadWindowData,
+  ThreadWindowEntry,
+} from "./delta";
 export { serveGetPage } from "./page";
 export type { GetPageArgs } from "./page";
 export { ENTITY_TYPES, serveEntities } from "./entities";

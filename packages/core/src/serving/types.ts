@@ -4,8 +4,15 @@ import type { AuditDenial, DenyReason, Principal, Sensitivity, Tool } from "../a
 import type { AuthorityTier } from "../contracts/proposal";
 import type { RetrievalPort } from "../contracts/retrieval";
 import type { PageTaint } from "../vault/schema";
+import type {
+  AttachmentModality,
+  AttachmentProvenance,
+  ServedAttachment,
+} from "../retrieval/attachments";
 import type { RedactionCounts, Redactor } from "./redact";
 import type { WireRef } from "../world/references";
+
+export type { AttachmentModality, AttachmentProvenance, ServedAttachment };
 
 /** Compare full, freshly decoded authority across a suspension. A repair or
  * an older writer can change the stored grant without updating its epoch. */
@@ -110,6 +117,10 @@ export interface QuotedChunk {
   truncated?: true;
   tainted: true;
   subject_labels?: SubjectLabel[];
+  /** Present only when the capturing event carries attachments permitted by the caller's grant. */
+  attachments?: ServedAttachment[];
+  /** Present only when the capturing event belongs to an identifiable thread or conversation. */
+  thread_id?: string;
 }
 
 /** A quoted page keeps its page identity and provenance; it never poses as an event. */
