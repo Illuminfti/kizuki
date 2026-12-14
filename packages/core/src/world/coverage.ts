@@ -2,8 +2,9 @@ import type { Database } from "bun:sqlite";
 import { OWNER } from "../agents";
 import { auditRowChanges } from "../agents/audit";
 import type { ViewGap } from "../contracts/concept-card";
-import type { WorldKindPopulation } from "../contracts/world-kinds";
+import type { WorldKindPopulation, WorldRegistry } from "../contracts/world-kinds";
 import { activeWorldRegistry } from "../contracts/world-vocabulary";
+import { worldRegistryForProfile, type ExtractionProfileName } from "./extraction-profile";
 import { getCheckpoint, inspectConnections, LedgerError, type Checkpoint } from "../ledger/connections";
 import { LIVE_PREDICATE } from "../ledger/ledger";
 import type { ScanCoverage } from "../contracts/source-coverage";
@@ -315,16 +316,27 @@ export interface WorldKindCoverageReport {
   readonly kinds: readonly WorldKindCoverageEntry[];
 }
 
+export interface WorldKindCoverageOptions {
+  readonly profile?: ExtractionProfileName;
+  readonly registry?: WorldRegistry;
+}
+
 /**
  * Principal-scoped coverage metrics across every registered world kind.
  * Uses the exact same claim authorization, support admission, and source
  * visibility rules as world discovery so hidden claims or sources never alter
  * counts, state, or gaps.
  */
-export function readWorldKindCoverage(ctx: ServeContext): WorldKindCoverageReport {
+export function readWorldKindCoverage(
+  ctx: ServeContext,
+  options?: WorldKindCoverageOptions,
+): WorldKindCoverageReport {
   const { db } = ctx;
   const sourceGaps = sourceCoverage(ctx);
-  const registryKinds = [...activeWorldRegistry().kinds].sort((a, b) => a.id.localeCompare(b.id));
+  const registry =
+    options?.registry ??
+    (options?.profile !== undefined ? worldRegistryForProfile(options.profile) : activeWorldRegistry());
+  const registryKinds = [...registry.kinds].sort((a, b) => a.id.localeCompare(b.id));
   const hasWorldTables =
     tableExists(db, "claims") &&
     tableExists(db, "claim_v2_semantics") &&
@@ -463,6 +475,9 @@ export function readWorldKindCoverage(ctx: ServeContext): WorldKindCoverageRepor
 }
 
 /** Trusted local owner diagnostics across all registered world kinds. */
-export function inspectWorldKindCoverage(db: Database): WorldKindCoverageReport {
-  return readWorldKindCoverage({ db, vaultPath: "", principal: OWNER });
+export function inspectWorldKindCoverage(
+  db: Database,
+  options?: WorldKindCoverageOptions,
+): WorldKindCoverageReport {
+  return readWorldKindCoverage({ db, vaultPath: "", principal: OWNER }, options);
 }
